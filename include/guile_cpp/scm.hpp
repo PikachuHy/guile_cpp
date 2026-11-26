@@ -338,6 +338,7 @@ struct BoxObj : Obj {
 struct BytecodeObj : Obj {
     uint16_t arity_req = 0;
     bool has_rest = false;
+    bool has_loop = false;
     uint16_t max_locals = 0;
     uint16_t num_upvals = 0;
     SCM eval_closure = SCM_BOOL_F;
@@ -356,6 +357,7 @@ struct BytecodeObj : Obj {
     void* jit_code_int = nullptr; // Compiled native ARM64 int_entry pointer (or nullptr)
     uint64_t jit_epoch = 0;       // VM::jit_epoch when compiled
     uint32_t jit_calls = 0;       // Hotness counter (0xFFFFFFFFu = declined)
+    uint16_t jit_bailouts = 0;    // Consecutive/total non-exception bailouts (deopt if >= 4)
     BytecodeObj() : Obj(ObjTag::Bytecode) {}
 };
 

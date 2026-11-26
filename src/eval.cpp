@@ -1666,7 +1666,7 @@ SCM run_cek(VM& v, CekState& st) {
                     SCM ret_val = (nargs == 0) ? v.make_values(SCM_EOL)
                                 : (nargs == 1 ? st.args[0] : v.make_values(v.list_n(st.args.data(), nargs)));
                     if (k->has_vm_snap) {
-                        if (k->vm_depth > 0 && k->vm_depth <= v.bc_vm_depth) {
+                        if (k->vm_depth > 0 && v.is_bc_inv_active(k->vm_depth)) {
                             ContinuationEscape esc;
                             esc.target_cont = k->cont_frame;
                             esc.target_dw = k->dynwind_chain;

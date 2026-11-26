@@ -20,6 +20,7 @@ class VM;
 
 inline constexpr uint8_t OBJ_FLAG_FREE = 0x80;
 inline constexpr uint8_t OBJ_FLAG_JIT_CLOSURE = 0x02;
+inline constexpr uint8_t OBJ_FLAG_JIT_NURSERY = 0x04;
 
 template <typename T, size_t SlabCount>
 class SlabPool {
@@ -663,6 +664,15 @@ public:
     bool fast_callcc_ok = true;
     uint64_t jit_epoch = 1;
     int bc_vm_depth = 0;
+    int next_bc_inv_id = 0;
+    std::vector<int> active_bc_invs;
+
+    bool is_bc_inv_active(int inv_id) const noexcept {
+        for (int id : active_bc_invs) {
+            if (id == inv_id) return true;
+        }
+        return false;
+    }
 
     inline void notify_var_mutated(VariableObj* var) noexcept {
         if (var->flags & VAR_FLAG_FAST_ARITH)  fast_arith_ok = false;

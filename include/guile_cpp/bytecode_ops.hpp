@@ -58,6 +58,9 @@ enum Op : uint8_t {
     OP_ADD2,
     OP_SUB2,
     OP_MUL2,
+    OP_DIV2,
+    OP_ABS,
+    OP_ADDN,            // A = nargs (1 or 3..16), B = global idx
     OP_ADD1,
     OP_SUB1,
     OP_NUMEQ2,
@@ -79,6 +82,7 @@ enum Op : uint8_t {
     OP_REVERSE,
     OP_VEC_REF,
     OP_VEC_SET,
+    OP_MAKE_VEC,        // A = nargs (1 or 2), B = global idx
     OP_STRUCT_REF,
     OP_STRUCT_SET,
     OP_HASHV_REF,       // A = nargs (2 or 3), B = global idx

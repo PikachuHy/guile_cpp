@@ -11,6 +11,8 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <cmath>
+#include <exception>
 
 namespace guile {
 
@@ -44,6 +46,25 @@ static inline uint32_t closure_upvals_offset() noexcept {
     static const ClosureObj dummy{SCM_EOL, SCM_EOL, SCM_EOL};
     return static_cast<uint32_t>(
         reinterpret_cast<const char*>(&dummy.inline_upvals[0]) - reinterpret_cast<const char*>(&dummy));
+}
+static inline uint32_t real_val_offset() noexcept {
+    static const RealObj dummy{0.0};
+    return static_cast<uint32_t>(
+        reinterpret_cast<const char*>(&dummy.val) - reinterpret_cast<const char*>(&dummy));
+}
+static inline uint32_t vector_elts_offset() noexcept {
+    static const VectorObj dummy(3, SCM_BOOL_F);
+    return static_cast<uint32_t>(
+        reinterpret_cast<const char*>(&dummy.elts) - reinterpret_cast<const char*>(&dummy));
+}
+static inline bool vector_layout_verified() noexcept {
+    static const bool ok = []() {
+        VectorObj dummy(3, SCM_BOOL_F);
+        const auto* raw = reinterpret_cast<const uintptr_t*>(&dummy.elts);
+        return raw[0] == reinterpret_cast<uintptr_t>(dummy.elts.data()) &&
+               raw[1] == reinterpret_cast<uintptr_t>(dummy.elts.data() + 3);
+    }();
+    return ok;
 }
 
 // ============================================================================
@@ -104,8 +125,18 @@ static inline uint32_t make_jit_closure_tag_flags32(uint8_t arity_req) noexcept 
          | (static_cast<uint32_t>(jit_closure_flags(arity_req)) << 24);
 }
 
+static inline uint64_t make_nursery_pair_hdr1() noexcept {
+    return static_cast<uint64_t>(static_cast<uint16_t>(ObjTag::Pair))
+         | (static_cast<uint64_t>(OBJ_FLAG_JIT_NURSERY) << 24);
+}
+
+static inline uint64_t make_nursery_real_hdr1() noexcept {
+    return static_cast<uint64_t>(static_cast<uint16_t>(ObjTag::Real))
+         | (static_cast<uint64_t>(OBJ_FLAG_JIT_NURSERY) << 24);
+}
+
 // ============================================================================
-// Closed 2 x 2MB Cheney Copying Nursery for JIT Closures
+// Closed 2 x 2MB Cheney Copying Nursery (Closures, Pairs, Reals)
 // ============================================================================
 
 struct JitNursery {
@@ -138,14 +169,16 @@ static JitNursery& jit_nursery() {
 }
 
 struct JitCtx {
-    uintptr_t   stack_limit;    // +0
-    uint8_t*    nursery_ptr;    // +8
-    uint8_t*    nursery_end;    // +16
-    uintptr_t   ext_fp;         // +24
-    uint64_t    jit_epoch;      // +32
-    void*       scavenge_tramp; // +40
-    void*       resolve_tramp;  // +48
-    JitNursery* nursery;        // +56
+    uintptr_t          stack_limit;    // +0
+    uint8_t*           nursery_ptr;    // +8
+    uint8_t*           nursery_end;    // +16
+    uintptr_t          ext_fp;         // +24
+    uint64_t           jit_epoch;      // +32
+    void*              scavenge_tramp; // +40
+    void*              resolve_tramp;  // +48
+    void*              slow_op_tramp;  // +56
+    JitNursery*        nursery;        // +64
+    std::exception_ptr pending_exc;
 };
 
 static_assert(offsetof(JitCtx, stack_limit) == 0);
@@ -155,8 +188,9 @@ static_assert(offsetof(JitCtx, ext_fp) == 24);
 static_assert(offsetof(JitCtx, jit_epoch) == 32);
 static_assert(offsetof(JitCtx, scavenge_tramp) == 40);
 static_assert(offsetof(JitCtx, resolve_tramp) == 48);
+static_assert(offsetof(JitCtx, slow_op_tramp) == 56);
 
-// Exact Cheney minor scavenge of JIT closure nursery!
+// Exact Cheney minor scavenge of JIT nursery (JitClosure, PairObj, RealObj)!
 static void jit_nursery_scavenge_c(JitCtx* ctx, uint64_t* saved_regs, uint32_t live_mask,
                                    uintptr_t caller_fp, uint8_t* cur_ptr) noexcept {
     JitNursery* n = ctx->nursery;
@@ -173,20 +207,26 @@ static void jit_nursery_scavenge_c(JitCtx* ctx, uint64_t* saved_regs, uint32_t l
 
     auto evacuate = [&](uint64_t& word) noexcept {
         if (word < from_lo || word >= from_hi || (word & 7ULL) != 0) return;
-        auto* old = reinterpret_cast<JitClosure*>(word);
-        uintptr_t fwd = reinterpret_cast<uintptr_t>(old->jit_code);
+        auto* obj = reinterpret_cast<Obj*>(word);
+        uintptr_t fwd = reinterpret_cast<uintptr_t>(obj->gc_next);
         if ((fwd & 1ULL) != 0) {
             word = fwd & ~1ULL;
             return;
         }
-        uint16_t sz = old->alloc_size;
-        if (to_ptr + sz > to_end) {
-            // Overflowed to-space (shouldn't happen since from_space == to_space)
+        size_t sz = 0;
+        if (obj->tag == ObjTag::Closure) {
+            sz = reinterpret_cast<JitClosure*>(obj)->alloc_size;
+        } else if (obj->tag == ObjTag::Pair) {
+            sz = sizeof(PairObj);
+        } else if (obj->tag == ObjTag::Real) {
+            sz = sizeof(RealObj);
+        } else {
             return;
         }
-        std::memcpy(to_ptr, old, sz);
+        if (to_ptr + sz > to_end) return;
+        std::memcpy(to_ptr, obj, sz);
         uintptr_t new_addr = reinterpret_cast<uintptr_t>(to_ptr);
-        old->jit_code = reinterpret_cast<void*>(new_addr | 1ULL);
+        obj->gc_next = reinterpret_cast<Obj*>(new_addr | 1ULL);
         to_ptr += sz;
         word = new_addr;
     };
@@ -211,14 +251,24 @@ static void jit_nursery_scavenge_c(JitCtx* ctx, uint64_t* saved_regs, uint32_t l
         fp = prev_fp;
     }
 
-    // 3. Cheney BFS scan of evacuated closures in to_space
+    // 3. Cheney BFS scan of evacuated objects in to_space
     while (scan_ptr < to_ptr) {
-        auto* jc = reinterpret_cast<JitClosure*>(scan_ptr);
-        uint16_t nuv = jc->upval_cnt;
-        for (uint16_t i = 0; i < nuv; ++i) {
-            evacuate(jc->upvals[i].bits);
+        auto* obj = reinterpret_cast<Obj*>(scan_ptr);
+        if (obj->tag == ObjTag::Closure) {
+            auto* jc = reinterpret_cast<JitClosure*>(scan_ptr);
+            uint16_t nuv = jc->upval_cnt;
+            for (uint16_t i = 0; i < nuv; ++i) evacuate(jc->upvals[i].bits);
+            scan_ptr += jc->alloc_size;
+        } else if (obj->tag == ObjTag::Pair) {
+            auto* pr = reinterpret_cast<PairObj*>(scan_ptr);
+            evacuate(pr->car.bits);
+            evacuate(pr->cdr.bits);
+            scan_ptr += sizeof(PairObj);
+        } else if (obj->tag == ObjTag::Real) {
+            scan_ptr += sizeof(RealObj);
+        } else {
+            break;
         }
-        scan_ptr += jc->alloc_size;
     }
 
     // 4. Flip semi-spaces
@@ -234,7 +284,7 @@ static void jit_nursery_scavenge_c(JitCtx* ctx, uint64_t* saved_regs, uint32_t l
     }
 }
 
-// Promote an escaping nursery JitClosure (and any reachable nursery closures) to Heap ClosureObj!
+// Promote any escaping nursery object (JitClosure, PairObj, RealObj) to Heap!
 static SCM promote_nursery_scm(JitNursery& n, uintptr_t from_lo, uintptr_t from_hi,
                                uint64_t bits, std::unordered_map<uintptr_t, SCM>& memo) {
     if (bits < from_lo || bits >= from_hi || (bits & 7ULL) != 0) {
@@ -243,9 +293,27 @@ static SCM promote_nursery_scm(JitNursery& n, uintptr_t from_lo, uintptr_t from_
     auto it = memo.find(bits);
     if (it != memo.end()) return it->second;
 
+    auto* obj = reinterpret_cast<Obj*>(bits);
+    auto& v = vm();
+
+    if (obj->tag == ObjTag::Real) {
+        auto* r = reinterpret_cast<RealObj*>(obj);
+        SCM res = v.heap().alloc_scm<RealObj>(r->val);
+        memo[bits] = res;
+        return res;
+    }
+    if (obj->tag == ObjTag::Pair) {
+        auto* pr = reinterpret_cast<PairObj*>(obj);
+        auto* np = v.heap().alloc<PairObj>(SCM_BOOL_F, SCM_BOOL_F);
+        SCM res = SCM::from_obj(np);
+        memo[bits] = res;
+        np->car = promote_nursery_scm(n, from_lo, from_hi, pr->car.bits, memo);
+        np->cdr = promote_nursery_scm(n, from_lo, from_hi, pr->cdr.bits, memo);
+        return res;
+    }
+
     auto* jc = reinterpret_cast<JitClosure*>(bits);
     BytecodeObj* proto = jc->bc;
-    auto& v = vm();
     auto* ncl = v.heap().alloc<ClosureObj>(proto->source_formals, proto->source_body, proto->cached_env);
     ncl->bytecode = SCM::from_obj(proto);
     SCM res = SCM::from_obj(ncl);
@@ -267,6 +335,99 @@ static SCM promote_nursery_scm(JitNursery& n, uintptr_t from_lo, uintptr_t from_
         }
     }
     return res;
+}
+
+// Non-restarting slow-path fallback for side-effecting (OP_VEC_SET) JIT functions!
+// Executes exact Scheme op in C++ (catching any Scheme error into ctx->pending_exc for clean unwind).
+enum SlowOpKind : uint32_t {
+    SLOW_ADD2 = 1,
+    SLOW_SUB2,
+    SLOW_MUL2,
+    SLOW_DIV2,
+    SLOW_ADD1,
+    SLOW_SUB1,
+    SLOW_ABS,
+    SLOW_NUMEQ2,
+    SLOW_LT2,
+    SLOW_LE2,
+    SLOW_GT2,
+    SLOW_GE2,
+    SLOW_VEC_REF,
+    SLOW_VEC_SET,
+    SLOW_MAKE_VEC,
+};
+
+static uint64_t jit_slow_op_c(JitCtx* ctx, uint32_t kind, uint64_t a_bits, uint64_t b_bits, uint64_t c_bits) noexcept {
+    try {
+        auto& v = vm();
+        // If the JIT nursery currently holds live objects, disable major GC during this C call
+        // because Heap::collect() does not scan inside the JIT nursery for old-space references!
+        bool prev_gc = v.heap().is_enabled();
+        bool disable_gc = (ctx->nursery && ctx->nursery->from_base && ctx->nursery_ptr > ctx->nursery->from_base);
+        if (disable_gc) v.heap().set_enabled(false);
+        struct GcRestore { Heap& h; bool prev; bool active; ~GcRestore() { if (active) h.set_enabled(prev); } }
+            gc_guard{v.heap(), prev_gc, disable_gc};
+
+        auto promote_if_nursery = [&](SCM val) -> SCM {
+            if (ctx->nursery && ctx->nursery->from_base && ctx->nursery_ptr > ctx->nursery->from_base && val.is_heap()) {
+                uintptr_t lo = reinterpret_cast<uintptr_t>(ctx->nursery->from_base);
+                uintptr_t hi = reinterpret_cast<uintptr_t>(ctx->nursery_ptr);
+                if (val.bits >= lo && val.bits < hi) {
+                    std::unordered_map<uintptr_t, SCM> memo;
+                    return promote_nursery_scm(*ctx->nursery, lo, hi, val.bits, memo);
+                }
+            }
+            return val;
+        };
+
+        SCM a(a_bits), b(b_bits), c(c_bits);
+        switch (static_cast<SlowOpKind>(kind)) {
+        case SLOW_ADD2:   return scm_num_add(a, b).bits;
+        case SLOW_SUB2:   return scm_num_sub(a, b).bits;
+        case SLOW_MUL2:   return scm_num_mul(a, b).bits;
+        case SLOW_DIV2:   return scm_num_div(a, b).bits;
+        case SLOW_ADD1:   return scm_num_add(a, SCM::from_fixnum(1)).bits;
+        case SLOW_SUB1:   return scm_num_sub(a, SCM::from_fixnum(1)).bits;
+        case SLOW_ABS:    return (scm_num_cmp(a, SCM::from_fixnum(0)) == -1 ? scm_num_sub(SCM::from_fixnum(0), a) : a).bits;
+        case SLOW_NUMEQ2: return SCM::from_bool(scm_num_eq(a, b)).bits;
+        case SLOW_LT2:    return SCM::from_bool(scm_num_cmp(a, b) == -1).bits;
+        case SLOW_LE2:    { int cmp = scm_num_cmp(a, b); return SCM::from_bool(cmp == -1 || cmp == 0).bits; }
+        case SLOW_GT2:    return SCM::from_bool(scm_num_cmp(a, b) == 1).bits;
+        case SLOW_GE2:    { int cmp = scm_num_cmp(a, b); return SCM::from_bool(cmp == 1 || cmp == 0).bits; }
+        case SLOW_VEC_REF: {
+            if (!is_vector(a)) v.wrong_type_arg("vector-ref", 1, a, "vector");
+            if (!b.is_fixnum()) v.wrong_type_arg("vector-ref", 2, b, "integer");
+            int64_t k = b.to_fixnum();
+            auto* vo = as_obj<VectorObj>(a);
+            if (k < 0 || static_cast<size_t>(k) >= vo->elts.size()) {
+                v.out_of_range("vector-ref", b);
+            }
+            return vo->elts[static_cast<size_t>(k)].bits;
+        }
+        case SLOW_VEC_SET: {
+            if (!is_vector(a)) v.wrong_type_arg("vector-set!", 1, a, "vector");
+            if (!b.is_fixnum()) v.wrong_type_arg("vector-set!", 2, b, "integer");
+            int64_t k = b.to_fixnum();
+            auto* vo = as_obj<VectorObj>(a);
+            if (k < 0 || static_cast<size_t>(k) >= vo->elts.size()) {
+                v.out_of_range("vector-set!", b);
+            }
+            c = promote_if_nursery(c);
+            vo->elts[static_cast<size_t>(k)] = c;
+            return SCM_UNSPECIFIED.bits;
+        }
+        case SLOW_MAKE_VEC: {
+            int64_t n = scm_to_int64(a, "make-vector", 1);
+            if (n < 0) v.out_of_range("make-vector", a);
+            SCM fill = promote_if_nursery(b);
+            return v.make_vector(static_cast<size_t>(n), fill).bits;
+        }
+        }
+        return JIT_BAILOUT;
+    } catch (...) {
+        ctx->pending_exc = std::current_exception();
+        return JIT_BAILOUT;
+    }
 }
 
 // Entry-time upvalue cell/box bytecode checks (checked ONCE at ext_entry & jit_resolve_indirect_c)
@@ -509,6 +670,9 @@ struct Arm64Asm {
     void cmp_w_reg(Reg n, Reg m) {
         emit(0x6B00001Fu | (static_cast<uint32_t>(m) << 16) | (static_cast<uint32_t>(n) << 5));
     }
+    void cmp_reg_lsr3(Reg n, Reg m) {
+        emit(0xEB400C1Fu | (static_cast<uint32_t>(m) << 16) | (static_cast<uint32_t>(n) << 5));
+    }
     void cmp_sp_reg(Reg m) {
         emit(0xEB2063FFu | (static_cast<uint32_t>(m) << 16));
     }
@@ -520,6 +684,9 @@ struct Arm64Asm {
     }
     void tst_7(Reg n) {
         emit(0xF240081Fu | (static_cast<uint32_t>(n) << 5));
+    }
+    void tst_6(Reg n) {
+        emit(0xF27F041Fu | (static_cast<uint32_t>(n) << 5));
     }
     void asr_imm(Reg d, Reg n, uint8_t shift) {
         emit(0x9340FC00u | (static_cast<uint32_t>(shift & 63u) << 16) | (static_cast<uint32_t>(n) << 5) | d);
@@ -588,6 +755,40 @@ struct Arm64Asm {
     void ldrb_off(Reg t, Reg n, uint32_t bytes_off) {
         emit(0x39400000u | ((bytes_off & 0xFFFu) << 10) | (static_cast<uint32_t>(n) << 5) | t);
     }
+    void ldr_reg_lsl3(Reg t, Reg n, Reg m) {
+        emit(0xF8607800u | (static_cast<uint32_t>(m) << 16) | (static_cast<uint32_t>(n) << 5) | t);
+    }
+    void str_reg_lsl3(Reg t, Reg n, Reg m) {
+        emit(0xF8207800u | (static_cast<uint32_t>(m) << 16) | (static_cast<uint32_t>(n) << 5) | t);
+    }
+
+    // Floating-point (IEEE 754 double, D0..D7)
+    void ldr_d_off(uint8_t dt, Reg n, uint32_t bytes_off) {
+        uint32_t uimm = bytes_off / 8;
+        emit(0xFD400000u | ((uimm & 0xFFFu) << 10) | (static_cast<uint32_t>(n) << 5) | (dt & 31u));
+    }
+    void str_d_off(uint8_t dt, Reg n, uint32_t bytes_off) {
+        uint32_t uimm = bytes_off / 8;
+        emit(0xFD000000u | ((uimm & 0xFFFu) << 10) | (static_cast<uint32_t>(n) << 5) | (dt & 31u));
+    }
+    void scvtf_d_x(uint8_t dd, Reg n) {
+        emit(0x9E620000u | (static_cast<uint32_t>(n) << 5) | (dd & 31u));
+    }
+    void fadd_d(uint8_t dd, uint8_t dn, uint8_t dm) {
+        emit(0x1E602800u | (static_cast<uint32_t>(dm & 31u) << 16) | (static_cast<uint32_t>(dn & 31u) << 5) | (dd & 31u));
+    }
+    void fsub_d(uint8_t dd, uint8_t dn, uint8_t dm) {
+        emit(0x1E603800u | (static_cast<uint32_t>(dm & 31u) << 16) | (static_cast<uint32_t>(dn & 31u) << 5) | (dd & 31u));
+    }
+    void fmul_d(uint8_t dd, uint8_t dn, uint8_t dm) {
+        emit(0x1E600800u | (static_cast<uint32_t>(dm & 31u) << 16) | (static_cast<uint32_t>(dn & 31u) << 5) | (dd & 31u));
+    }
+    void fdiv_d(uint8_t dd, uint8_t dn, uint8_t dm) {
+        emit(0x1E601800u | (static_cast<uint32_t>(dm & 31u) << 16) | (static_cast<uint32_t>(dn & 31u) << 5) | (dd & 31u));
+    }
+    void fabs_d(uint8_t dd, uint8_t dn) {
+        emit(0x1E60C000u | (static_cast<uint32_t>(dn & 31u) << 5) | (dd & 31u));
+    }
 };
 
 // ============================================================================
@@ -597,6 +798,7 @@ struct Arm64Asm {
 struct JitTrampolines {
     void* scavenge = nullptr;
     void* resolve = nullptr;
+    void* slow_op = nullptr;
 
     void ensure_init() {
         if (scavenge) return;
@@ -604,11 +806,11 @@ struct JitTrampolines {
         // 1. nursery_scavenge_tramp:
         //    In: w17 = live_scm_mask (bits 0..15=x0..x15, 16..22=x19..x25),
         //        x26 = nursery_ptr, x28 = JitCtx*, x29 = caller_fp, x30 = ret pc
+        //    Preserves D0 (for FP RealObj allocation!) and all general registers.
         {
             Arm64Asm a;
-            // Frame = 224 bytes: [x29,x30] at +0, saved[0..22] at +16..+200
-            a.stp_pre(X29, X30, SP, -224);
-            // Save x0..x15 at sp+16..sp+144
+            // Frame = 240 bytes: [x29,x30] at +0, saved[0..22] at +16..+200, D0 at +208
+            a.stp_pre(X29, X30, SP, -240);
             a.stp_off(X0, X1, SP, 16);
             a.stp_off(X2, X3, SP, 32);
             a.stp_off(X4, X5, SP, 48);
@@ -617,11 +819,11 @@ struct JitTrampolines {
             a.stp_off(X10, X11, SP, 96);
             a.stp_off(X12, X13, SP, 112);
             a.stp_off(X14, X15, SP, 128);
-            // Save x19..x25 at sp+144..sp+200
             a.stp_off(X19, X20, SP, 144);
             a.stp_off(X21, X22, SP, 160);
             a.stp_off(X23, X24, SP, 176);
             a.str_off(X25, SP, 192);
+            a.str_d_off(0, SP, 208);
             // Call jit_nursery_scavenge_c(x0=ctx, x1=saved_regs, x2=live_mask, x3=caller_fp, x4=cur_ptr)
             a.mov(X0, X28);
             a.add_imm(X1, SP, 16);
@@ -630,8 +832,9 @@ struct JitTrampolines {
             a.mov(X4, X26);
             a.mov_imm64(X16, reinterpret_cast<uint64_t>(&jit_nursery_scavenge_c));
             a.blr(X16);
-            // Reload updated nursery_ptr/nursery_end and all saved regs
+            // Reload updated nursery_ptr/nursery_end and all saved regs + D0
             a.ldp_off(X26, X27, X28, static_cast<int32_t>(offsetof(JitCtx, nursery_ptr)));
+            a.ldr_d_off(0, SP, 208);
             a.ldp_off(X0, X1, SP, 16);
             a.ldp_off(X2, X3, SP, 32);
             a.ldp_off(X4, X5, SP, 48);
@@ -644,7 +847,7 @@ struct JitTrampolines {
             a.ldp_off(X21, X22, SP, 160);
             a.ldp_off(X23, X24, SP, 176);
             a.ldr_off(X25, SP, 192);
-            a.ldp_post(X29, X30, SP, 224);
+            a.ldp_post(X29, X30, SP, 240);
             a.ret();
             scavenge = jit_pool().emit_code(a.code.data(), a.code.size());
         }
@@ -683,6 +886,55 @@ struct JitTrampolines {
             a.ret();
             resolve = jit_pool().emit_code(a.code.data(), a.code.size());
         }
+
+        // 3. slow_op_tramp:
+        //    In:  [sp+16]=a, [sp+24]=b, [sp+32]=c, [sp+40]=kind (pushed by caller stub!)
+        //         x28 = JitCtx*, x30 = ret pc
+        //    Out: x15 = result SCM (or JIT_BAILOUT if pending_exc); x0..x14, x19..x28 preserved!
+        {
+            Arm64Asm a;
+            // Read args from caller stub's stack frame BEFORE decrementing SP!
+            // Save x0..x14 + x19..x25 + x29,x30 (24 regs = 192 bytes; caller frame is at SP + 192!)
+            a.stp_pre(X29, X30, SP, -208);
+            a.stp_off(X0, X1, SP, 16);
+            a.stp_off(X2, X3, SP, 32);
+            a.stp_off(X4, X5, SP, 48);
+            a.stp_off(X6, X7, SP, 64);
+            a.stp_off(X8, X9, SP, 80);
+            a.stp_off(X10, X11, SP, 96);
+            a.stp_off(X12, X13, SP, 112);
+            a.str_off(X14, SP, 128);
+            a.stp_off(X19, X20, SP, 136);
+            a.stp_off(X21, X22, SP, 152);
+            a.stp_off(X23, X24, SP, 168);
+            a.str_off(X25, SP, 184);
+            // Sync current nursery bump pointer so jit_slow_op_c knows exact [from_base, nursery_ptr)
+            a.str_off(X26, X28, static_cast<uint32_t>(offsetof(JitCtx, nursery_ptr)));
+            // Call jit_slow_op_c(x0=ctx, x1=kind, x2=a, x3=b, x4=c)
+            a.mov(X0, X28);
+            a.ldr_off(X1, SP, 208 + 40); // kind
+            a.ldr_off(X2, SP, 208 + 16); // a
+            a.ldr_off(X3, SP, 208 + 24); // b
+            a.ldr_off(X4, SP, 208 + 32); // c
+            a.mov_imm64(X16, reinterpret_cast<uint64_t>(&jit_slow_op_c));
+            a.blr(X16);
+            a.mov(X15, X0); // result in X15!
+            a.ldp_off(X0, X1, SP, 16);
+            a.ldp_off(X2, X3, SP, 32);
+            a.ldp_off(X4, X5, SP, 48);
+            a.ldp_off(X6, X7, SP, 64);
+            a.ldp_off(X8, X9, SP, 80);
+            a.ldp_off(X10, X11, SP, 96);
+            a.ldp_off(X12, X13, SP, 112);
+            a.ldr_off(X14, SP, 128);
+            a.ldp_off(X19, X20, SP, 136);
+            a.ldp_off(X21, X22, SP, 152);
+            a.ldp_off(X23, X24, SP, 168);
+            a.ldr_off(X25, SP, 184);
+            a.ldp_post(X29, X30, SP, 208);
+            a.ret();
+            slow_op = jit_pool().emit_code(a.code.data(), a.code.size());
+        }
     }
 };
 
@@ -715,7 +967,8 @@ struct CallInfo {
 struct PrepassInfo {
     bool ok = false;
     bool has_non_tail_call = false;
-    bool has_make_closure = false;
+    bool has_nursery_alloc = false;
+    bool has_side_effect = false;
     int max_sd = 0;
     std::vector<int> sd_at;           // compacted stack depth before instruction pc (-1 = unreachable)
     std::vector<CallInfo> call_at;    // for OP_CALL / OP_TAIL_CALL
@@ -746,7 +999,8 @@ static bool run_prepass(ClosureObj* root_cl, BytecodeObj* bc, int my_cluster_idx
     info.skip_op_at.assign(n, false);
     info.max_sd = 0;
     info.has_non_tail_call = false;
-    info.has_make_closure = false;
+    info.has_nursery_alloc = false;
+    info.has_side_effect = false;
     info.guarded_vars.clear();
 
     // Abstract stack entry
@@ -867,7 +1121,7 @@ static bool run_prepass(ClosureObj* root_cl, BytecodeObj* bc, int my_cluster_idx
                 if (ci >= bc->consts.size() || !is_bytecode(bc->consts[ci])) return false;
                 auto* child_bc = as_obj<BytecodeObj>(bc->consts[ci]);
                 if (cluster_map.find(child_bc) == cluster_map.end()) return false;
-                info.has_make_closure = true;
+                info.has_nursery_alloc = true;
                 push_val();
                 break;
             }
@@ -920,6 +1174,39 @@ static bool run_prepass(ClosureObj* root_cl, BytecodeObj* bc, int my_cluster_idx
             case OP_ADD2:
             case OP_SUB2:
             case OP_MUL2:
+            case OP_DIV2:
+                if (!pop_val(2)) return false;
+                info.has_nursery_alloc = true; // FP path may bump-alloc a 24-byte RealObj
+                push_val();
+                break;
+            case OP_ADDN: {
+                uint8_t na = dec_a(insn);
+                if (na == 0 || na > 16 || !pop_val(na)) return false;
+                if (na >= 3) info.has_nursery_alloc = true;
+                push_val();
+                break;
+            }
+            case OP_CONS:
+                if (!pop_val(2)) return false;
+                info.has_nursery_alloc = true;
+                push_val();
+                break;
+            case OP_VEC_REF:
+                if (!vector_layout_verified() || !pop_val(2)) return false;
+                push_val();
+                break;
+            case OP_VEC_SET:
+                if (!vector_layout_verified() || !pop_val(3)) return false;
+                info.has_side_effect = true;
+                push_val();
+                break;
+            case OP_MAKE_VEC: {
+                uint8_t na = dec_a(insn);
+                if (na < 1 || na > 2 || !pop_val(na)) return false;
+                info.has_side_effect = true;
+                push_val();
+                break;
+            }
             case OP_NUMEQ2:
             case OP_LT2:
             case OP_LE2:
@@ -927,6 +1214,11 @@ static bool run_prepass(ClosureObj* root_cl, BytecodeObj* bc, int my_cluster_idx
             case OP_GE2:
             case OP_EQ:
                 if (!pop_val(2)) return false;
+                push_val();
+                break;
+            case OP_ABS:
+                if (!pop_val(1)) return false;
+                info.has_nursery_alloc = true;
                 push_val();
                 break;
             case OP_ADD1:
@@ -1217,6 +1509,8 @@ struct Arm64FnEmitter {
 
     Label tail_entry_lbl;
     Label epilogue_ret_lbl;
+    Label ret_false_lbl;
+    bool has_ret_false_lbl = false;
     Label bailout_leaf_lbl;
     Label bailout_frame_lbl;
     std::vector<Label> pc_labels;
@@ -1234,12 +1528,52 @@ struct Arm64FnEmitter {
         bool is_tail;
         int dst_vslot;
     };
+    struct FpBinopStub {
+        Label stub_lbl;
+        Label cont_lbl;
+        uint8_t op; // OP_ADD2, OP_SUB2, OP_MUL2
+        int a_vslot;
+        int b_vslot;
+        int dst_vslot;
+        uint32_t live_mask;
+        // snapshot of aliases for a_vslot / b_vslot at emit time
+        int a_alias;
+        int b_alias;
+    };
+    struct FpAddnStub {
+        Label stub_lbl;
+        Label cont_lbl;
+        uint8_t na;
+        int base_sd;
+        uint32_t live_mask;
+        int arg_aliases[16];
+    };
+    struct SlowOpStub {
+        Label stub_lbl;
+        Label cont_lbl;
+        SlowOpKind kind;
+        int a_vslot;
+        int b_vslot; // -1 if unused, -2 if b_imm
+        int c_vslot; // -1 if unused
+        uint64_t b_imm;
+        int dst_vslot; // -1 if fused branch
+        int a_alias;
+        int b_alias;
+        int c_alias;
+        // For fused cmp+jump slow path:
+        bool is_branch;
+        bool jump_if_true; // true => jump if result != #f, false => jump if result == #f
+        size_t branch_tgt_pc;
+    };
     struct Lit64 {
         Label lbl;
         uint64_t val;
     };
     std::vector<ScavengeStub> scavenge_stubs;
     std::vector<IndirectSlowStub> icall_stubs;
+    std::vector<FpBinopStub> fp_binop_stubs;
+    std::vector<FpAddnStub> fp_addn_stubs;
+    std::vector<SlowOpStub> slow_op_stubs;
     std::vector<Lit64> literals;
     std::vector<int> alias; // per-vslot: -1 = canonical slot_reg/spill, >=0 = aliased to Reg(alias[v])
 
@@ -1475,7 +1809,7 @@ struct Arm64FnEmitter {
             }
         }
         // Initialize any uninitialized spill/padding slots to SCM_BOOL_F for exact GC!
-        if (info.has_make_closure && frame_bytes > off) {
+        if (info.has_nursery_alloc && frame_bytes > off) {
             a.movz(X16, static_cast<uint16_t>(SCM_BOOL_F.bits), 0);
             for (int p = off; p < frame_bytes; p += 8) {
                 a.str_off(X16, SP, static_cast<uint32_t>(p));
@@ -1525,6 +1859,48 @@ struct Arm64FnEmitter {
         if (self_slot >= 0) {
             write_slot(self_slot, X6);
         }
+    }
+
+    // Helper: load a fixnum or RealObj SCM from `src` into FP register `dreg` (clobbers X16), else branch to `on_fail`!
+    void emit_load_double(Reg src, uint8_t dreg, Label& on_fail) {
+        Label not_fix, loaded;
+        a.tbz(src, 1, not_fix);
+        a.asr_imm(X16, src, 2);
+        a.scvtf_d_x(dreg, X16);
+        a.b(loaded);
+        a.bind(not_fix);
+        a.cbz(src, on_fail);
+        a.tst_7(src);
+        a.b_cond(COND_NE, on_fail);
+        a.ldrb_off(X16, src, static_cast<uint32_t>(offsetof(Obj, tag)));
+        a.cmp_imm(X16, static_cast<uint16_t>(ObjTag::Real));
+        a.b_cond(COND_NE, on_fail);
+        a.ldr_d_off(dreg, src, real_val_offset());
+        a.bind(loaded);
+    }
+
+    // Helper: bump-allocate a 24-byte nursery RealObj holding D0, write into `dst_vslot`!
+    void emit_alloc_real_d0(int dst_vslot, uint32_t live_mask) {
+        size_t sidx = scavenge_stubs.size();
+        scavenge_stubs.push_back({Label{}, Label{}, live_mask});
+        a.bind(scavenge_stubs[sidx].retry_lbl);
+        a.add_imm(X16, X26, static_cast<uint16_t>(sizeof(RealObj)));
+        a.cmp_reg(X16, X27);
+        a.b_cond(COND_HI, scavenge_stubs[sidx].stub_lbl);
+        a.movz(X15, 0, 0);
+        a.ldr_lit(X17, add_lit64(make_nursery_real_hdr1()));
+        a.stp_off(X15, X17, X26, 0);
+        a.str_d_off(0, X26, real_val_offset());
+        write_slot(dst_vslot, X26);
+        a.mov(X26, X16);
+    }
+
+    // Helper: read a vslot using a previously captured alias snapshot (for out-of-line stubs)
+    Reg read_slot_snap(int vslot, int snap_alias, Reg scratch) {
+        if (snap_alias >= 0) return static_cast<Reg>(snap_alias);
+        if (slot_in_reg(vslot)) return slot_reg(vslot);
+        a.ldr_off(scratch, SP, slot_off(vslot));
+        return scratch;
     }
 
     void emit_cmp_bool_result(Cond c, int dst_slot) {
@@ -1646,8 +2022,8 @@ struct Arm64FnEmitter {
                 continue;
             }
 
-            // Peephole: fuse <cmp> [+ OP_NOT] + OP_JUMP_IF_FALSE/TRUE
-            if (op == OP_LT2 || op == OP_LE2 || op == OP_GT2 || op == OP_GE2 || op == OP_NUMEQ2 || op == OP_EQ) {
+            // Peephole 1: fuse OP_NULLP [+ OP_NOT] + OP_JUMP_IF_FALSE/TRUE
+            if (op == OP_NULLP) {
                 size_t jpc = next_pc;
                 bool neg = false;
                 if (jpc < n && dec_op(code[jpc]) == OP_NOT && !is_jtarget[jpc]) {
@@ -1656,27 +2032,82 @@ struct Arm64FnEmitter {
                 }
                 if (jpc < n && (dec_op(code[jpc]) == OP_JUMP_IF_FALSE || dec_op(code[jpc]) == OP_JUMP_IF_TRUE) &&
                     !is_jtarget[jpc]) {
-                    Reg ra = read_slot(stack_slot(sd - 2), X15);
-                    Reg rb = read_slot(stack_slot(sd - 1), X16);
-                    materialize_stack_aliases(sd - 2);
-                    if (op != OP_EQ) {
-                        a.and_reg(X17, ra, rb);
-                        a.tbz(X17, 1, bail_lbl());
-                    } else {
-                        emit_eq_keyword_guard(ra, rb);
-                    }
-                    a.cmp_reg(ra, rb);
-                    Cond c = (op == OP_LT2) ? COND_LT
-                           : (op == OP_LE2) ? COND_LE
-                           : (op == OP_GT2) ? COND_GT
-                           : (op == OP_GE2) ? COND_GE
-                           : COND_EQ;
-                    if (neg) c = invert_cond(c);
-                    if (dec_op(code[jpc]) == OP_JUMP_IF_FALSE) c = invert_cond(c);
+                    Reg ra = read_slot(stack_slot(sd - 1), X15);
+                    materialize_stack_aliases(sd - 1);
                     size_t tgt = static_cast<size_t>(static_cast<int32_t>(jpc + 1) + dec_s16(code[jpc]));
+                    bool jif = (dec_op(code[jpc]) == OP_JUMP_IF_FALSE);
+                    a.cmp_imm(ra, static_cast<uint16_t>(SCM_EOL.bits));
+                    Cond c = COND_EQ;
+                    if (neg) c = invert_cond(c);
+                    if (jif) c = invert_cond(c);
                     a.b_cond(c, pc_labels[tgt]);
                     pc = jpc + 1;
                     continue;
+                }
+            }
+
+            // Peephole 2: fuse <cmp> [+ OP_NOT] + OP_JUMP_IF_FALSE/TRUE (and tail OP_JUMP_IF_FALSE_KEEP -> OP_RETURN)
+            if (op == OP_LT2 || op == OP_LE2 || op == OP_GT2 || op == OP_GE2 || op == OP_NUMEQ2 || op == OP_EQ) {
+                size_t jpc = next_pc;
+                bool neg = false;
+                if (jpc < n && dec_op(code[jpc]) == OP_NOT && !is_jtarget[jpc]) {
+                    neg = true;
+                    ++jpc;
+                }
+                if (jpc < n && !is_jtarget[jpc] &&
+                    (dec_op(code[jpc]) == OP_JUMP_IF_FALSE || dec_op(code[jpc]) == OP_JUMP_IF_TRUE ||
+                     (!info.has_side_effect && dec_op(code[jpc]) == OP_JUMP_IF_FALSE_KEEP))) {
+                    uint8_t jop = dec_op(code[jpc]);
+                    size_t tgt = static_cast<size_t>(static_cast<int32_t>(jpc + 1) + dec_s16(code[jpc]));
+                    bool is_tail_jfk = (jop == OP_JUMP_IF_FALSE_KEEP);
+                    if (!is_tail_jfk || (tgt < n && dec_op(code[tgt]) == OP_RETURN)) {
+                        int avs = stack_slot(sd - 2), bvs = stack_slot(sd - 1);
+                        int a_al = alias[static_cast<size_t>(avs)], b_al = alias[static_cast<size_t>(bvs)];
+                        Reg ra = read_slot(avs, X15);
+                        Reg rb = read_slot(bvs, X16);
+                        materialize_stack_aliases(sd - 2);
+                        bool jif = (jop != OP_JUMP_IF_TRUE);
+                        if (op != OP_EQ) {
+                            a.and_reg(X17, ra, rb);
+                            if (info.has_side_effect) {
+                                SlowOpKind sk = (op == OP_LT2) ? SLOW_LT2 : (op == OP_LE2) ? SLOW_LE2
+                                              : (op == OP_GT2) ? SLOW_GT2 : (op == OP_GE2) ? SLOW_GE2 : SLOW_NUMEQ2;
+                                bool jump_if_true = (jif == neg);
+                                size_t si = slow_op_stubs.size();
+                                slow_op_stubs.push_back({Label{}, Label{}, sk, avs, bvs, -1, 0, -1, a_al, b_al, -1,
+                                                         true, jump_if_true, tgt});
+                                a.tbz(X17, 1, slow_op_stubs[si].stub_lbl);
+                                a.cmp_reg(ra, rb);
+                                Cond c = (op == OP_LT2) ? COND_LT : (op == OP_LE2) ? COND_LE
+                                       : (op == OP_GT2) ? COND_GT : (op == OP_GE2) ? COND_GE : COND_EQ;
+                                if (neg) c = invert_cond(c);
+                                if (jif) c = invert_cond(c);
+                                a.b_cond(c, pc_labels[tgt]);
+                                a.bind(slow_op_stubs[si].cont_lbl);
+                                pc = jpc + 1;
+                                continue;
+                            }
+                            a.tbz(X17, 1, bail_lbl());
+                        } else {
+                            emit_eq_keyword_guard(ra, rb);
+                        }
+                        a.cmp_reg(ra, rb);
+                        Cond c = (op == OP_LT2) ? COND_LT
+                               : (op == OP_LE2) ? COND_LE
+                               : (op == OP_GT2) ? COND_GT
+                               : (op == OP_GE2) ? COND_GE
+                               : COND_EQ;
+                        if (neg) c = invert_cond(c);
+                        if (jif) c = invert_cond(c);
+                        if (is_tail_jfk) {
+                            has_ret_false_lbl = true;
+                            a.b_cond(c, ret_false_lbl);
+                        } else {
+                            a.b_cond(c, pc_labels[tgt]);
+                        }
+                        pc = jpc + 1;
+                        continue;
+                    }
                 }
             }
 
@@ -1864,11 +2295,25 @@ struct Arm64FnEmitter {
             case OP_LOCAL_ADD_IMM: {
                 int sl = dec_a(insn);
                 int16_t imm = dec_s16(insn);
-                Reg ra = read_slot(local_slot(sl), X15);
-                a.tbz(ra, 1, bail_lbl());
+                int lvs = local_slot(sl);
+                Reg ra = read_slot(lvs, X15);
                 int dvs = stack_slot(sd);
-                Reg d = dst_reg(dvs);
                 int64_t delta = static_cast<int64_t>(imm) * 4;
+                if (info.has_side_effect) {
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_ADD2, lvs, -2, -1,
+                                             SCM::from_fixnum(imm).bits, dvs, -1, -1, -1, false, false, 0});
+                    a.tbz(ra, 1, slow_op_stubs[si].stub_lbl);
+                    if (delta >= 0 && delta < 4096) a.adds_imm(X15, ra, static_cast<uint16_t>(delta));
+                    else if (delta < 0 && -delta < 4096) a.subs_imm(X15, ra, static_cast<uint16_t>(-delta));
+                    else { a.mov_imm64(X16, static_cast<uint64_t>(delta)); a.adds_reg(X15, ra, X16); }
+                    a.b_cond(COND_VS, slow_op_stubs[si].stub_lbl);
+                    write_slot(dvs, X15);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
+                a.tbz(ra, 1, bail_lbl());
+                Reg d = dst_reg(dvs);
                 if (delta >= 0 && delta < 4096) {
                     a.adds_imm(d, ra, static_cast<uint16_t>(delta));
                 } else if (delta < 0 && -delta < 4096) {
@@ -1881,37 +2326,63 @@ struct Arm64FnEmitter {
                 finish_write(dvs, d);
                 break;
             }
-            case OP_ADD2: {
-                Reg ra = read_slot(stack_slot(sd - 2), X15);
-                Reg rb = read_slot(stack_slot(sd - 1), X16);
-                a.and_reg(X17, ra, rb);
-                a.tbz(X17, 1, bail_lbl());
-                a.sub_imm(X17, rb, 2);
-                int dvs = stack_slot(sd - 2);
-                Reg d = dst_reg(dvs);
-                a.adds_reg(d, ra, X17);
-                a.b_cond(COND_VS, bail_lbl());
-                finish_write(dvs, d);
-                break;
-            }
+            case OP_ADD2:
             case OP_SUB2: {
-                Reg ra = read_slot(stack_slot(sd - 2), X15);
-                Reg rb = read_slot(stack_slot(sd - 1), X16);
+                int avs = stack_slot(sd - 2), bvs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)], b_al = alias[static_cast<size_t>(bvs)];
+                Reg ra = read_slot(avs, X15);
+                Reg rb = read_slot(bvs, X16);
                 a.and_reg(X17, ra, rb);
-                a.tbz(X17, 1, bail_lbl());
+                if (info.has_side_effect) {
+                    SlowOpKind sk = (op == OP_ADD2) ? SLOW_ADD2 : SLOW_SUB2;
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, sk, avs, bvs, -1, 0, avs, a_al, b_al, -1, false, false, 0});
+                    a.tbz(X17, 1, slow_op_stubs[si].stub_lbl);
+                    a.sub_imm(X17, rb, 2);
+                    if (op == OP_ADD2) a.adds_reg(X15, ra, X17);
+                    else a.subs_reg(X15, ra, X17);
+                    a.b_cond(COND_VS, slow_op_stubs[si].stub_lbl);
+                    write_slot(avs, X15);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
+                size_t fpi = fp_binop_stubs.size();
+                fp_binop_stubs.push_back({Label{}, Label{}, op, avs, bvs, avs, compute_live_mask(sd - 2), a_al, b_al});
+                a.tbz(X17, 1, fp_binop_stubs[fpi].stub_lbl);
                 a.sub_imm(X17, rb, 2);
-                int dvs = stack_slot(sd - 2);
-                Reg d = dst_reg(dvs);
-                a.subs_reg(d, ra, X17);
+                Reg d = dst_reg(avs);
+                if (op == OP_ADD2) a.adds_reg(d, ra, X17);
+                else a.subs_reg(d, ra, X17);
                 a.b_cond(COND_VS, bail_lbl());
-                finish_write(dvs, d);
+                finish_write(avs, d);
+                a.bind(fp_binop_stubs[fpi].cont_lbl);
                 break;
             }
             case OP_MUL2: {
-                Reg ra = read_slot(stack_slot(sd - 2), X15);
-                Reg rb = read_slot(stack_slot(sd - 1), X16);
+                int avs = stack_slot(sd - 2), bvs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)], b_al = alias[static_cast<size_t>(bvs)];
+                Reg ra = read_slot(avs, X15);
+                Reg rb = read_slot(bvs, X16);
                 a.and_reg(X17, ra, rb);
-                a.tbz(X17, 1, bail_lbl());
+                if (info.has_side_effect) {
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_MUL2, avs, bvs, -1, 0, avs, a_al, b_al, -1, false, false, 0});
+                    a.tbz(X17, 1, slow_op_stubs[si].stub_lbl);
+                    a.asr_imm(X16, ra, 2);
+                    a.sub_imm(X17, rb, 2);
+                    a.mul_reg(X15, X16, X17);
+                    a.smulh_reg(X16, X16, X17);
+                    a.asr_imm(X17, X15, 63);
+                    a.cmp_reg(X16, X17);
+                    a.b_cond(COND_NE, slow_op_stubs[si].stub_lbl);
+                    a.add_imm(X15, X15, 2);
+                    write_slot(avs, X15);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
+                size_t fpi = fp_binop_stubs.size();
+                fp_binop_stubs.push_back({Label{}, Label{}, OP_MUL2, avs, bvs, avs, compute_live_mask(sd - 2), a_al, b_al});
+                a.tbz(X17, 1, fp_binop_stubs[fpi].stub_lbl);
                 a.asr_imm(X16, ra, 2);
                 a.sub_imm(X17, rb, 2);
                 a.mul_reg(X15, X16, X17);
@@ -1919,30 +2390,269 @@ struct Arm64FnEmitter {
                 a.asr_imm(X17, X15, 63);
                 a.cmp_reg(X16, X17);
                 a.b_cond(COND_NE, bail_lbl());
-                int dvs = stack_slot(sd - 2);
-                Reg d = dst_reg(dvs);
+                Reg d = dst_reg(avs);
                 a.add_imm(d, X15, 2);
-                finish_write(dvs, d);
+                finish_write(avs, d);
+                a.bind(fp_binop_stubs[fpi].cont_lbl);
+                break;
+            }
+            case OP_DIV2: {
+                int avs = stack_slot(sd - 2), bvs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)], b_al = alias[static_cast<size_t>(bvs)];
+                Reg ra = read_slot(avs, X15);
+                Reg rb = read_slot(bvs, X16);
+                if (info.has_side_effect) {
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_DIV2, avs, bvs, -1, 0, avs, a_al, b_al, -1, false, false, 0});
+                    a.b(slow_op_stubs[si].stub_lbl);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
+                // Fast FP division: requires at least one RealObj, and b != exact 0!
+                a.and_reg(X17, ra, rb);
+                a.tbnz(X17, 1, bail_lbl()); // both fixnums -> exact rational division in bytecode!
+                a.cmp_imm(rb, static_cast<uint16_t>(SCM::from_fixnum(0).bits));
+                a.b_cond(COND_EQ, bail_lbl()); // exact 0 divisor -> Numerical overflow in bytecode!
+                emit_load_double(ra, 0, bail_lbl());
+                emit_load_double(rb, 1, bail_lbl());
+                a.fdiv_d(0, 0, 1);
+                emit_alloc_real_d0(avs, compute_live_mask(sd - 2));
+                break;
+            }
+            case OP_ABS: {
+                int avs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)];
+                Reg ra = read_slot(avs, X15);
+                if (info.has_side_effect) {
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_ABS, avs, -1, -1, 0, avs, a_al, -1, -1, false, false, 0});
+                    a.tbz(ra, 1, slow_op_stubs[si].stub_lbl);
+                    a.movz(X16, 4, 0);
+                    a.subs_reg(X17, X16, ra); // X17 = -ra (tagged); V=1 iff ra == most-negative-fixnum
+                    a.b_cond(COND_VS, slow_op_stubs[si].stub_lbl);
+                    a.cmp_imm(ra, 0);
+                    Reg d = dst_reg(avs);
+                    a.csel(d, ra, X17, COND_GE);
+                    finish_write(avs, d);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
+                Label not_fix, abs_done;
+                a.tbz(ra, 1, not_fix);
+                a.movz(X16, 4, 0);
+                a.subs_reg(X17, X16, ra); // X17 = -ra (tagged); V=1 iff ra == most-negative-fixnum
+                a.b_cond(COND_VS, bail_lbl());
+                a.cmp_imm(ra, 0);
+                {
+                    Reg d = dst_reg(avs);
+                    a.csel(d, ra, X17, COND_GE);
+                    finish_write(avs, d);
+                }
+                a.b(abs_done);
+                a.bind(not_fix);
+                a.cbz(ra, bail_lbl());
+                a.tst_7(ra);
+                a.b_cond(COND_NE, bail_lbl());
+                a.ldrb_off(X16, ra, static_cast<uint32_t>(offsetof(Obj, tag)));
+                a.cmp_imm(X16, static_cast<uint16_t>(ObjTag::Real));
+                a.b_cond(COND_NE, bail_lbl());
+                a.ldr_d_off(0, ra, real_val_offset());
+                a.fabs_d(0, 0);
+                emit_alloc_real_d0(avs, compute_live_mask(sd - 1));
+                a.bind(abs_done);
+                break;
+            }
+            case OP_ADDN: {
+                uint8_t na = dec_a(insn);
+                int base_sd = sd - static_cast<int>(na);
+                if (na == 1) {
+                    Reg ra = read_slot(stack_slot(base_sd), X15);
+                    Label ok1;
+                    a.tbnz(ra, 1, ok1);
+                    a.cbz(ra, bail_lbl());
+                    a.tst_7(ra);
+                    a.b_cond(COND_NE, bail_lbl());
+                    a.ldrb_off(X16, ra, static_cast<uint32_t>(offsetof(Obj, tag)));
+                    a.cmp_imm(X16, static_cast<uint16_t>(ObjTag::Real));
+                    a.b_cond(COND_NE, bail_lbl());
+                    a.bind(ok1);
+                    break;
+                }
+                if (info.has_side_effect) return false; // rare; let bytecode handle
+                // Capture aliases and emit fast fixnum sum with out-of-line FP accumulator stub!
+                FpAddnStub fst;
+                fst.na = na;
+                fst.base_sd = base_sd;
+                fst.live_mask = compute_live_mask(base_sd);
+                for (uint8_t i = 0; i < na; ++i) {
+                    fst.arg_aliases[i] = alias[static_cast<size_t>(stack_slot(base_sd + i))];
+                }
+                size_t fpi = fp_addn_stubs.size();
+                fp_addn_stubs.push_back(std::move(fst));
+
+                // Check all operands are fixnums; if any is not, jump to FP accumulator stub!
+                Reg acc = read_slot(stack_slot(base_sd), X15);
+                a.tbz(acc, 1, fp_addn_stubs[fpi].stub_lbl);
+                a.mov(X15, acc);
+                for (uint8_t i = 1; i < na; ++i) {
+                    Reg ri = read_slot(stack_slot(base_sd + i), X16);
+                    a.tbz(ri, 1, fp_addn_stubs[fpi].stub_lbl);
+                    a.sub_imm(X17, ri, 2);
+                    a.adds_reg(X15, X15, X17);
+                    a.b_cond(COND_VS, bail_lbl());
+                }
+                write_slot(stack_slot(base_sd), X15);
+                a.bind(fp_addn_stubs[fpi].cont_lbl);
+                break;
+            }
+            case OP_CONS: {
+                int avs = stack_slot(sd - 2), bvs = stack_slot(sd - 1);
+                size_t stub_idx = scavenge_stubs.size();
+                scavenge_stubs.push_back({Label{}, Label{}, compute_live_mask(sd)});
+
+                a.bind(scavenge_stubs[stub_idx].retry_lbl);
+                a.add_imm(X16, X26, static_cast<uint16_t>(sizeof(PairObj)));
+                a.cmp_reg(X16, X27);
+                a.b_cond(COND_HI, scavenge_stubs[stub_idx].stub_lbl);
+
+                a.movz(X15, 0, 0);
+                a.ldr_lit(X17, add_lit64(make_nursery_pair_hdr1()));
+                a.stp_off(X15, X17, X26, 0);
+                Reg ra = read_slot(avs, X15);
+                Reg rb = read_slot(bvs, X17);
+                a.stp_off(ra, rb, X26, static_cast<int32_t>(pair_car_offset()));
+                write_slot(avs, X26);
+                a.mov(X26, X16);
+                break;
+            }
+            case OP_VEC_REF: {
+                int vvs = stack_slot(sd - 2), ivs = stack_slot(sd - 1);
+                int v_al = alias[static_cast<size_t>(vvs)], i_al = alias[static_cast<size_t>(ivs)];
+                Reg rv = read_slot(vvs, X15);
+                Reg ri = read_slot(ivs, X16);
+                Label* fail_lbl = &bail_lbl();
+                size_t si = 0;
+                if (info.has_side_effect) {
+                    si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_VEC_REF, vvs, ivs, -1, 0, vvs, v_al, i_al, -1, false, false, 0});
+                    fail_lbl = &slow_op_stubs[si].stub_lbl;
+                }
+                a.cbz(rv, *fail_lbl);
+                a.tst_7(rv);
+                a.b_cond(COND_NE, *fail_lbl);
+                a.ldrb_off(X17, rv, static_cast<uint32_t>(offsetof(Obj, tag)));
+                a.cmp_imm(X17, static_cast<uint16_t>(ObjTag::Vector));
+                a.b_cond(COND_NE, *fail_lbl);
+                a.tbz(ri, 1, *fail_lbl);
+                a.asr_imm(X17, ri, 2); // signed k
+                a.ldp_off(X15, X16, rv, static_cast<int32_t>(vector_elts_offset())); // X15=begin, X16=end
+                a.subs_reg(X16, X16, X15); // byte_len
+                a.cmp_reg_lsr3(X17, X16);  // unsigned k >= len ?
+                a.b_cond(COND_CS, *fail_lbl);
+                if (info.has_side_effect) {
+                    a.ldr_reg_lsl3(X15, X15, X17);
+                    write_slot(vvs, X15);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                } else {
+                    Reg d = dst_reg(vvs);
+                    a.ldr_reg_lsl3(d, X15, X17);
+                    finish_write(vvs, d);
+                }
+                break;
+            }
+            case OP_VEC_SET: {
+                int vvs = stack_slot(sd - 3), ivs = stack_slot(sd - 2), wvs = stack_slot(sd - 1);
+                int v_al = alias[static_cast<size_t>(vvs)], i_al = alias[static_cast<size_t>(ivs)], w_al = alias[static_cast<size_t>(wvs)];
+                size_t si = slow_op_stubs.size();
+                slow_op_stubs.push_back({Label{}, Label{}, SLOW_VEC_SET, vvs, ivs, wvs, 0, vvs, v_al, i_al, w_al, false, false, 0});
+                Label& fail_lbl = slow_op_stubs[si].stub_lbl;
+
+                Reg rv = read_slot(vvs, X15);
+                a.cbz(rv, fail_lbl);
+                a.tst_7(rv);
+                a.b_cond(COND_NE, fail_lbl);
+                a.ldrb_off(X17, rv, static_cast<uint32_t>(offsetof(Obj, tag)));
+                a.cmp_imm(X17, static_cast<uint16_t>(ObjTag::Vector));
+                a.b_cond(COND_NE, fail_lbl);
+                Reg ri = read_slot(ivs, X16);
+                a.tbz(ri, 1, fail_lbl);
+                a.asr_imm(X17, ri, 2); // k
+                a.ldp_off(X15, X16, rv, static_cast<int32_t>(vector_elts_offset())); // X15=begin, X16=end
+                a.subs_reg(X16, X16, X15);
+                a.cmp_reg_lsr3(X17, X16);
+                a.b_cond(COND_CS, fail_lbl);
+
+                // Nursery write barrier on val: if val is a heap ptr with OBJ_FLAG_JIT_CLOSURE|OBJ_FLAG_JIT_NURSERY -> slow_op promotes it!
+                Reg rw = read_slot(wvs, X16);
+                Label val_ok;
+                a.cbz(rw, val_ok);
+                a.tst_7(rw);
+                a.b_cond(COND_NE, val_ok);
+                a.ldrb_off(X16, rw, static_cast<uint32_t>(offsetof(Obj, flags)));
+                a.tst_6(X16);
+                a.b_cond(COND_NE, fail_lbl);
+                a.bind(val_ok);
+                rw = read_slot(wvs, X16);
+                a.str_reg_lsl3(rw, X15, X17);
+                a.mov_imm64(X15, SCM_UNSPECIFIED.bits);
+                write_slot(vvs, X15);
+                a.bind(slow_op_stubs[si].cont_lbl);
+                break;
+            }
+            case OP_MAKE_VEC: {
+                uint8_t na = dec_a(insn);
+                int kvs = stack_slot(sd - static_cast<int>(na));
+                int k_al = alias[static_cast<size_t>(kvs)];
+                int fvs = (na == 2) ? stack_slot(sd - 1) : -2;
+                int f_al = (na == 2) ? alias[static_cast<size_t>(fvs)] : -1;
+                size_t si = slow_op_stubs.size();
+                slow_op_stubs.push_back({Label{}, Label{}, SLOW_MAKE_VEC, kvs, fvs, -1,
+                                         SCM_UNSPECIFIED.bits, kvs, k_al, f_al, -1, false, false, 0});
+                a.b(slow_op_stubs[si].stub_lbl);
+                a.bind(slow_op_stubs[si].cont_lbl);
+                alias[static_cast<size_t>(kvs)] = -1;
                 break;
             }
             case OP_ADD1: {
-                Reg ra = read_slot(stack_slot(sd - 1), X15);
+                int avs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)];
+                Reg ra = read_slot(avs, X15);
+                if (info.has_side_effect) {
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_ADD1, avs, -1, -1, 0, avs, a_al, -1, -1, false, false, 0});
+                    a.tbz(ra, 1, slow_op_stubs[si].stub_lbl);
+                    a.adds_imm(X15, ra, 4);
+                    a.b_cond(COND_VS, slow_op_stubs[si].stub_lbl);
+                    write_slot(avs, X15);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
                 a.tbz(ra, 1, bail_lbl());
-                int dvs = stack_slot(sd - 1);
-                Reg d = dst_reg(dvs);
+                Reg d = dst_reg(avs);
                 a.adds_imm(d, ra, 4);
                 a.b_cond(COND_VS, bail_lbl());
-                finish_write(dvs, d);
+                finish_write(avs, d);
                 break;
             }
             case OP_SUB1: {
-                Reg ra = read_slot(stack_slot(sd - 1), X15);
+                int avs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)];
+                Reg ra = read_slot(avs, X15);
+                if (info.has_side_effect) {
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, SLOW_SUB1, avs, -1, -1, 0, avs, a_al, -1, -1, false, false, 0});
+                    a.tbz(ra, 1, slow_op_stubs[si].stub_lbl);
+                    a.subs_imm(X15, ra, 4);
+                    a.b_cond(COND_VS, slow_op_stubs[si].stub_lbl);
+                    write_slot(avs, X15);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
                 a.tbz(ra, 1, bail_lbl());
-                int dvs = stack_slot(sd - 1);
-                Reg d = dst_reg(dvs);
+                Reg d = dst_reg(avs);
                 a.subs_imm(d, ra, 4);
                 a.b_cond(COND_VS, bail_lbl());
-                finish_write(dvs, d);
+                finish_write(avs, d);
                 break;
             }
             case OP_NUMEQ2:
@@ -1950,9 +2660,24 @@ struct Arm64FnEmitter {
             case OP_LE2:
             case OP_GT2:
             case OP_GE2: {
-                Reg ra = read_slot(stack_slot(sd - 2), X15);
-                Reg rb = read_slot(stack_slot(sd - 1), X16);
+                int avs = stack_slot(sd - 2), bvs = stack_slot(sd - 1);
+                int a_al = alias[static_cast<size_t>(avs)], b_al = alias[static_cast<size_t>(bvs)];
+                Reg ra = read_slot(avs, X15);
+                Reg rb = read_slot(bvs, X16);
                 a.and_reg(X17, ra, rb);
+                if (info.has_side_effect) {
+                    SlowOpKind sk = (op == OP_LT2) ? SLOW_LT2 : (op == OP_LE2) ? SLOW_LE2
+                                  : (op == OP_GT2) ? SLOW_GT2 : (op == OP_GE2) ? SLOW_GE2 : SLOW_NUMEQ2;
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, sk, avs, bvs, -1, 0, avs, a_al, b_al, -1, false, false, 0});
+                    a.tbz(X17, 1, slow_op_stubs[si].stub_lbl);
+                    a.cmp_reg(ra, rb);
+                    Cond c = (op == OP_LT2) ? COND_LT : (op == OP_LE2) ? COND_LE
+                           : (op == OP_GT2) ? COND_GT : (op == OP_GE2) ? COND_GE : COND_EQ;
+                    emit_cmp_bool_result(c, avs);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
                 a.tbz(X17, 1, bail_lbl());
                 a.cmp_reg(ra, rb);
                 Cond c = (op == OP_LT2) ? COND_LT
@@ -1960,7 +2685,7 @@ struct Arm64FnEmitter {
                        : (op == OP_GT2) ? COND_GT
                        : (op == OP_GE2) ? COND_GE
                        : COND_EQ;
-                emit_cmp_bool_result(c, stack_slot(sd - 2));
+                emit_cmp_bool_result(c, avs);
                 break;
             }
             case OP_EVENP:
@@ -2057,7 +2782,26 @@ struct Arm64FnEmitter {
                 int sl = dec_a(insn);
                 int16_t imm = dec_s16(insn);
                 int16_t delta = static_cast<int16_t>(code[pc + 1] & 0xFFFFu);
-                Reg ra = read_slot(local_slot(sl), X15);
+                size_t tgt = static_cast<size_t>(static_cast<int32_t>(next_pc) + delta);
+                int lvs = local_slot(sl);
+                Reg ra = read_slot(lvs, X15);
+                if (info.has_side_effect) {
+                    SlowOpKind sk = (op == OP_LOCAL_LT_IMM_JF) ? SLOW_LT2 : SLOW_NUMEQ2;
+                    size_t si = slow_op_stubs.size();
+                    slow_op_stubs.push_back({Label{}, Label{}, sk, lvs, -2, -1,
+                                             SCM::from_fixnum(imm).bits, -1, -1, -1, -1, true, false, tgt});
+                    a.tbz(ra, 1, slow_op_stubs[si].stub_lbl);
+                    uint64_t imm_tag = SCM::from_fixnum(imm).bits;
+                    if (imm_tag < 4096ULL) {
+                        a.cmp_imm(ra, static_cast<uint16_t>(imm_tag));
+                    } else {
+                        a.mov_imm64(X16, imm_tag);
+                        a.cmp_reg(ra, X16);
+                    }
+                    a.b_cond(op == OP_LOCAL_LT_IMM_JF ? COND_GE : COND_NE, pc_labels[tgt]);
+                    a.bind(slow_op_stubs[si].cont_lbl);
+                    break;
+                }
                 a.tbz(ra, 1, bail_lbl());
                 uint64_t imm_tag = SCM::from_fixnum(imm).bits;
                 if (imm_tag < 4096ULL) {
@@ -2066,7 +2810,6 @@ struct Arm64FnEmitter {
                     a.mov_imm64(X16, imm_tag);
                     a.cmp_reg(ra, X16);
                 }
-                size_t tgt = static_cast<size_t>(static_cast<int32_t>(next_pc) + delta);
                 a.b_cond(op == OP_LOCAL_LT_IMM_JF ? COND_GE : COND_NE, pc_labels[tgt]);
                 break;
             }
@@ -2204,6 +2947,12 @@ struct Arm64FnEmitter {
         }
 
         // 4. Shared Epilogue & Bailout Stubs
+        if (has_ret_false_lbl) {
+            a.bind(ret_false_lbl);
+            a.mov_imm64(X0, SCM_BOOL_F.bits);
+            if (zero_frame) a.ret();
+            else emit_epilogue();
+        }
         if (!zero_frame) {
             a.bind(epilogue_ret_lbl);
             emit_epilogue();
@@ -2216,6 +2965,76 @@ struct Arm64FnEmitter {
         a.bind(bailout_leaf_lbl);
         a.movz(X0, static_cast<uint16_t>(JIT_BAILOUT), 0);
         a.ret();
+
+        // 4b. Cold Out-of-Line FP Binary Op Stubs (emitted BEFORE scavenge_stubs so RealObj allocs register scavenges!)
+        for (auto& fp : fp_binop_stubs) {
+            a.bind(fp.stub_lbl);
+            Reg ra = read_slot_snap(fp.a_vslot, fp.a_alias, X15);
+            if (fp.op == OP_MUL2) {
+                // Guile 1.8 / R5RS exact-zero rule: (* 0 1.0) => exact 0, (* 0 +inf.0) => +nan.0
+                a.cmp_imm(ra, static_cast<uint16_t>(SCM::from_fixnum(0).bits));
+                a.b_cond(COND_EQ, bail_lbl());
+            }
+            emit_load_double(ra, 0, bail_lbl());
+            Reg rb = read_slot_snap(fp.b_vslot, fp.b_alias, X15);
+            if (fp.op == OP_MUL2) {
+                a.cmp_imm(rb, static_cast<uint16_t>(SCM::from_fixnum(0).bits));
+                a.b_cond(COND_EQ, bail_lbl());
+            }
+            emit_load_double(rb, 1, bail_lbl());
+            if (fp.op == OP_ADD2) a.fadd_d(0, 0, 1);
+            else if (fp.op == OP_SUB2) a.fsub_d(0, 0, 1);
+            else a.fmul_d(0, 0, 1);
+            emit_alloc_real_d0(fp.dst_vslot, fp.live_mask);
+            a.b(fp.cont_lbl);
+        }
+
+        // 4c. Cold Out-of-Line FP Multi-Arg Add Stubs (OP_ADDN)
+        for (auto& fp : fp_addn_stubs) {
+            a.bind(fp.stub_lbl);
+            Reg r0 = read_slot_snap(stack_slot(fp.base_sd), fp.arg_aliases[0], X15);
+            emit_load_double(r0, 0, bail_lbl());
+            for (uint8_t i = 1; i < fp.na; ++i) {
+                Reg ri = read_slot_snap(stack_slot(fp.base_sd + i), fp.arg_aliases[i], X15);
+                emit_load_double(ri, 1, bail_lbl());
+                a.fadd_d(0, 0, 1);
+            }
+            emit_alloc_real_d0(stack_slot(fp.base_sd), fp.live_mask);
+            a.b(fp.cont_lbl);
+        }
+
+        // 4d. Cold Out-of-Line Side-Effect-Safe SlowOp Stubs (never restart after vector-set!)
+        for (auto& st : slow_op_stubs) {
+            a.bind(st.stub_lbl);
+            auto read_shifted = [&](int vs, int al, Reg scratch) -> Reg {
+                if (vs < 0) { a.movz(scratch, 0, 0); return scratch; }
+                if (al >= 0) return static_cast<Reg>(al);
+                if (slot_in_reg(vs)) return slot_reg(vs);
+                a.ldr_off(scratch, SP, slot_off(vs) + 48u);
+                return scratch;
+            };
+            a.stp_pre(X29, X30, SP, -48);
+            Reg ra = read_shifted(st.a_vslot, st.a_alias, X15);
+            Reg rb;
+            if (st.b_vslot == -2) { a.mov_imm64(X16, st.b_imm); rb = X16; }
+            else rb = read_shifted(st.b_vslot, st.b_alias, X16);
+            a.stp_off(ra, rb, SP, 16);
+            Reg rc = read_shifted(st.c_vslot, st.c_alias, X15);
+            a.movz_w(X17, static_cast<uint16_t>(st.kind), 0);
+            a.stp_off(rc, X17, SP, 32);
+            a.ldr_off(X16, X28, static_cast<uint32_t>(offsetof(JitCtx, slow_op_tramp)));
+            a.blr(X16); // result in X15!
+            a.ldp_post(X29, X30, SP, 48);
+            a.tbnz(X15, 0, bail_lbl()); // exception pending -> unwind cleanly to jit_invoke!
+            if (st.is_branch) {
+                a.cmp_imm(X15, static_cast<uint16_t>(SCM_BOOL_F.bits));
+                a.b_cond(st.jump_if_true ? COND_NE : COND_EQ, pc_labels[st.branch_tgt_pc]);
+                a.b(st.cont_lbl);
+            } else {
+                write_slot(st.dst_vslot, X15);
+                a.b(st.cont_lbl);
+            }
+        }
 
         // 5. Cold Out-of-Line Nursery Scavenge Stubs
         for (auto& st : scavenge_stubs) {
@@ -2284,7 +3103,7 @@ bool jit_try_compile(ClosureObj* cl, BytecodeObj* root_bc) {
     }
 
     jit_tramps().ensure_init();
-    if (!jit_tramps().scavenge || !jit_tramps().resolve) {
+    if (!jit_tramps().scavenge || !jit_tramps().resolve || !jit_tramps().slow_op) {
         root_bc->jit_calls = 0xFFFFFFFFu;
         return false;
     }
@@ -2368,6 +3187,31 @@ bool jit_try_compile(ClosureObj* cl, BytecodeObj* root_bc) {
                         members[static_cast<size_t>(cidx)].upval_hint_bc[u] = members[qi].upval_hint_bc[idx];
                     }
                 }
+            } else if (op == OP_GLOBAL_REF) {
+                // Lazily bytecode-compile global 0-upval callee closures and pull uncompiled ones into this cluster!
+                uint32_t gi = dec_u24(code[pc]);
+                if (gi < cur->globals.size() && is_variable(cur->globals[gi])) {
+                    SCM val = as_obj<VariableObj>(cur->globals[gi])->value;
+                    if (is_closure(val)) {
+                        auto* tcl = as_obj<ClosureObj>(val);
+                        if (tcl->bytecode.is_false()) {
+                            bool prev_gc = v.heap().is_enabled();
+                            v.heap().set_enabled(false);
+                            struct GcRestore { Heap& h; bool prev; ~GcRestore() { h.set_enabled(prev); } }
+                                gc_guard{v.heap(), prev_gc};
+                            bytecode_compile_closure(tcl);
+                        }
+                        if (is_bytecode(tcl->bytecode)) {
+                            auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
+                            if (tbc->num_upvals == 0 && !tbc->has_rest && tbc->arity_req <= 6 &&
+                                tbc->max_locals <= 32 && tbc->code.size() <= 4096 &&
+                                tbc->jit_calls != 0xFFFFFFFFu &&
+                                !(tbc->jit_code_int && tbc->jit_epoch == v.jit_epoch)) {
+                                add_member(tbc);
+                            }
+                        }
+                    }
+                }
             }
             pc += is_two_word_op(op) ? 2 : 1;
         }
@@ -2383,6 +3227,7 @@ bool jit_try_compile(ClosureObj* cl, BytecodeObj* root_bc) {
     }
 
     // Phase 2: Pre-pass every member in the cluster
+    bool cluster_has_side_effect = false;
     for (size_t i = 0; i < members.size(); ++i) {
         ClosureObj* mcl = (i == 0) ? cl : nullptr;
         if (!run_prepass(mcl, members[i].bc, static_cast<int>(i), cluster_map,
@@ -2391,6 +3236,10 @@ bool jit_try_compile(ClosureObj* cl, BytecodeObj* root_bc) {
             root_bc->jit_calls = 0xFFFFFFFFu;
             return false;
         }
+        if (members[i].info.has_side_effect) cluster_has_side_effect = true;
+    }
+    if (cluster_has_side_effect) {
+        for (auto& m : members) m.info.has_side_effect = true;
     }
 
     // Phase 3: Emit all cluster members into ONE contiguous ARM64 code buffer!
@@ -2468,6 +3317,7 @@ uint64_t jit_invoke(ClosureObj* cl, BytecodeObj* bc, const SCM* args, size_t nar
     ctx.jit_epoch = vm().jit_epoch;
     ctx.scavenge_tramp = tr.scavenge;
     ctx.resolve_tramp = tr.resolve;
+    ctx.slow_op_tramp = tr.slow_op;
     ctx.nursery = owns_nursery ? &n : nullptr;
 
     uint64_t a0 = nargs > 0 ? args[0].bits : 0;
@@ -2485,15 +3335,30 @@ uint64_t jit_invoke(ClosureObj* cl, BytecodeObj* bc, const SCM* args, size_t nar
     uint64_t res = fn(a0, a1, a2, a3, a4, a5, self_bits, ctx_bits);
 
     if (owns_nursery) {
-        if ((res & 1ULL) == 0 && ctx.nursery_ptr > n.from_base) {
+        if (!ctx.pending_exc && (res & 1ULL) == 0 && ctx.nursery_ptr > n.from_base) {
             uintptr_t from_lo = reinterpret_cast<uintptr_t>(n.from_base);
             uintptr_t from_hi = reinterpret_cast<uintptr_t>(ctx.nursery_ptr);
             if (res >= from_lo && res < from_hi && (res & 7ULL) == 0) {
+                auto& v = vm();
+                bool prev_gc = v.heap().is_enabled();
+                v.heap().set_enabled(false);
+                struct GcRestore { Heap& h; bool prev; ~GcRestore() { h.set_enabled(prev); } }
+                    gc_guard{v.heap(), prev_gc};
                 std::unordered_map<uintptr_t, SCM> memo;
                 res = promote_nursery_scm(n, from_lo, from_hi, res, memo).bits;
             }
         }
         n.in_use = false;
+    }
+
+    if (ctx.pending_exc) {
+        std::rethrow_exception(ctx.pending_exc);
+    }
+
+    if (res == JIT_BAILOUT && ++bc->jit_bailouts >= 4) {
+        // Repeated bailouts (e.g. live set > nursery or deep non-tail stack > 2MB): deopt cleanly to bytecode!
+        bc->jit_code = nullptr;
+        bc->jit_calls = 0xFFFFFFFFu;
     }
 
     return res;

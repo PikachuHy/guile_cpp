@@ -316,6 +316,118 @@ int main() {
                   (list a b c)))
               (list (run-even-odd 1000) (run-even-odd 1001) (test-mut-letrec)))
         )", "((#t #f) (#f #t) (10 10 401))");
+
+        check_eval("jit nqueens & nursery cons list promotion across GC", R"(
+            (begin
+              (define (safe? row dist placed)
+                (if (null? placed)
+                    #t
+                    (and (not (= (car placed) row))
+                         (not (= (abs (- (car placed) row)) dist))
+                         (safe? row (+ dist 1) (cdr placed)))))
+              (define (queens n)
+                (define (solve k placed)
+                  (if (= k n)
+                      1
+                      (let loop ((i 0) (total 0))
+                        (if (= i n)
+                            total
+                            (loop (+ i 1)
+                                  (+ total (if (safe? i 1 placed)
+                                               (solve (+ k 1) (cons i placed))
+                                               0)))))))
+                (solve 0 '()))
+              (define (build-list n acc)
+                (if (= n 0) acc (build-list (- n 1) (cons n acc))))
+              (define big (build-list 5000 '()))
+              (gc)
+              (list (queens 8) (queens 10) (length big) (car big) (car (reverse big))))
+        )", "(92 724 5000 1 5000)");
+
+        check_eval("jit sieve, vector-set! write barrier & non-restarting exceptions", R"(
+            (begin
+              (define (sieve n)
+                (let ((v (make-vector (+ n 1) #t)))
+                  (let loop ((i 2) (count 0))
+                    (if (> i n)
+                        count
+                        (if (vector-ref v i)
+                            (begin
+                              (let clear ((j (* i i)))
+                                (if (<= j n)
+                                    (begin (vector-set! v j #f) (clear (+ j i)))))
+                              (loop (+ i 1) (+ count 1)))
+                            (loop (+ i 1) count))))))
+              ;; Nursery write barrier: store nursery pairs & closures into a heap vector!
+              (define (fill-nursery-vals v)
+                (let loop ((i 0))
+                  (if (= i (vector-length v))
+                      v
+                      (begin
+                        (vector-set! v i (cons i (lambda (x) (+ x i))))
+                        (loop (+ i 1))))))
+              (define nv (fill-nursery-vals (make-vector 20 #f)))
+              (gc)
+              ;; Out-of-bounds vector-set! must throw cleanly WITHOUT re-running prior side effects!
+              (define log-v (make-vector 3 0))
+              (define (mut-then-oob v)
+                (let loop ((i 0))
+                  (vector-set! v i (+ (vector-ref v i) 1))
+                  (loop (+ i 1))))
+              (define err-key (catch #t (lambda () (mut-then-oob log-v) 'ok) (lambda (k . a) k)))
+              ;; Negative make-vector must throw out-of-range cleanly from JIT!
+              (define (mk-bad n)
+                (let loop ((i 0)) (if (< i 1) (make-vector n #t) (loop (+ i 1)))))
+              (define mk-err (catch #t (lambda () (mk-bad -5) 'ok) (lambda (k . a) k)))
+              (list (sieve 10000)
+                    (car (vector-ref nv 17))
+                    ((cdr (vector-ref nv 17)) 100)
+                    err-key
+                    (vector-ref log-v 0) (vector-ref log-v 1) (vector-ref log-v 2)
+                    mk-err))
+        )", "(1229 17 117 out-of-range 1 1 1 out-of-range)");
+
+        check_eval("jit spectral-norm FP, div/0, exact-zero mul, abs & addn edge cases", R"(
+            (begin
+              (define (A i j)
+                (/ 1.0 (+ (/ (* (+ i j) (+ i j 1)) 2) i 1)))
+              (define (eval-av n u v)
+                (let loop ((i 0))
+                  (if (< i n)
+                      (begin
+                        (let inner ((j 0) (sum 0.0))
+                          (if (< j n)
+                              (inner (+ j 1) (+ sum (* (A i j) (vector-ref u j))))
+                              (vector-set! v i sum)))
+                        (loop (+ i 1))))))
+              (define u (make-vector 20 1.0))
+              (define v (make-vector 20 0.0))
+              (eval-av 20 u v)
+              (define (test-div a b) (/ a b))
+              (define (test-mul a b) (* a b))
+              (define (test-abs x) (abs x))
+              (define (test-add5 a b c d e) (+ a b c d e))
+              (define (test-add1 x) (+ x))
+              ;; Warm up JIT for each helper
+              (test-div 1.0 2.0) (test-div 1.0 4.0)
+              (test-mul 2.0 3.0) (test-mul 4.0 5.0)
+              (test-abs -5) (test-abs -7)
+              (test-add5 1 2 3 4 5) (test-add5 1.0 2 3 4 5)
+              (test-add1 42) (test-add1 3.5)
+              (define div0-err (catch #t (lambda () (test-div 1.0 0) 'ok) (lambda (k . a) k)))
+              (define min-fix (- (expt 2 61)))
+              (list (> (vector-ref v 0) 2.0)
+                    div0-err
+                    (test-div 1 2)
+                    (exact? (test-mul 0 1.0))
+                    (exact? (test-mul 1.0 0))
+                    (= (test-mul 0 1.0) 0)
+                    (= (test-abs min-fix) (expt 2 61))
+                    (= (test-abs -3.5) 3.5)
+                    (test-add5 1 2 3 4 5)
+                    (= (test-add5 1.5 2 3 4 5) 15.5)
+                    (test-add1 99)))
+        )", "(#t numerical-overflow 1/2 #t #t #t #t #t 15 #t 99)");
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";

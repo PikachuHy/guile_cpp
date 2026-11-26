@@ -1,6 +1,7 @@
 #include "guile_cpp/vm.hpp"
 #include "guile_cpp/bytecode_ops.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,6 +18,8 @@ enum FastBuiltinId : uint8_t {
     FB_ADD,
     FB_SUB,
     FB_MUL,
+    FB_DIV,
+    FB_ABS,
     FB_ADD1,
     FB_SUB1,
     FB_NUMEQ,
@@ -37,6 +40,7 @@ enum FastBuiltinId : uint8_t {
     FB_REVERSE,
     FB_VEC_REF,
     FB_VEC_SET,
+    FB_MAKE_VEC,
     FB_STRUCT_REF,
     FB_STRUCT_SET,
     FB_HASHV_REF,
@@ -57,6 +61,8 @@ void VM::init_bytecode_builtins() {
     reg("+", FB_ADD, VAR_FLAG_FAST_ARITH);
     reg("-", FB_SUB, VAR_FLAG_FAST_ARITH);
     reg("*", FB_MUL, VAR_FLAG_FAST_ARITH);
+    reg("/", FB_DIV, VAR_FLAG_FAST_ARITH);
+    reg("abs", FB_ABS, VAR_FLAG_FAST_ARITH);
     reg("1+", FB_ADD1, VAR_FLAG_FAST_ARITH);
     reg("1-", FB_SUB1, VAR_FLAG_FAST_ARITH);
     reg("=", FB_NUMEQ, VAR_FLAG_FAST_ARITH);
@@ -77,6 +83,7 @@ void VM::init_bytecode_builtins() {
     reg("reverse", FB_REVERSE, VAR_FLAG_FAST_CORE);
     reg("vector-ref", FB_VEC_REF, VAR_FLAG_FAST_CORE);
     reg("vector-set!", FB_VEC_SET, VAR_FLAG_FAST_CORE);
+    reg("make-vector", FB_MAKE_VEC, VAR_FLAG_FAST_CORE);
     reg("struct-ref", FB_STRUCT_REF, VAR_FLAG_FAST_CORE);
     reg("struct-set!", FB_STRUCT_SET, VAR_FLAG_FAST_CORE);
     reg("hashv-ref", FB_HASHV_REF, VAR_FLAG_FAST_CORE);
@@ -976,6 +983,7 @@ struct FnCompiler {
 
                             // Check if we can compile as ZERO-OVERHEAD INLINE LOOP!
                             if (can_inline_named_let(loop_sym, names.size(), body, true)) {
+                                bc->has_loop = true;
                                 // Evaluate all inits in outer scope
                                 for (SCM init_e : inits) {
                                     if (!compile_expr(init_e, false)) return false;
@@ -1391,8 +1399,11 @@ struct FnCompiler {
                 };
 
                 if (fb == FB_ADD && na == 2) return emit_fast(OP_ADD2);
+                if (fb == FB_ADD && (na == 1 || (na >= 3 && na <= 16))) return emit_fast(OP_ADDN, static_cast<uint8_t>(na));
                 if (fb == FB_SUB && na == 2) return emit_fast(OP_SUB2);
                 if (fb == FB_MUL && na == 2) return emit_fast(OP_MUL2);
+                if (fb == FB_DIV && na == 2) return emit_fast(OP_DIV2);
+                if (fb == FB_ABS && na == 1) return emit_fast(OP_ABS);
                 if (fb == FB_ADD1 && na == 1) return emit_fast(OP_ADD1);
                 if (fb == FB_SUB1 && na == 1) return emit_fast(OP_SUB1);
                 if (fb == FB_NUMEQ && na == 2) return emit_fast(OP_NUMEQ2);
@@ -1412,6 +1423,7 @@ struct FnCompiler {
                 if (fb == FB_REVERSE && na == 1) return emit_fast(OP_REVERSE);
                 if (fb == FB_VEC_REF && na == 2) return emit_fast(OP_VEC_REF);
                 if (fb == FB_VEC_SET && na == 3) return emit_fast(OP_VEC_SET);
+                if (fb == FB_MAKE_VEC && (na == 1 || na == 2)) return emit_fast(OP_MAKE_VEC, static_cast<uint8_t>(na));
                 if (fb == FB_STRUCT_REF && na == 2) return emit_fast(OP_STRUCT_REF);
                 if (fb == FB_STRUCT_SET && na == 3) return emit_fast(OP_STRUCT_SET);
                 if (fb == FB_HASHV_REF && (na == 2 || na == 3)) return emit_fast(OP_HASHV_REF, static_cast<uint8_t>(na));
@@ -1709,6 +1721,21 @@ static inline void fast_hash_store(SCM ht_scm, HashTableObj* ht, SCM key, SCM va
     return v.apply(proc, args, na);
 }
 
+[[gnu::noinline]] static SCM bc_slow_global_call_n(VM& v, BytecodeObj* bc, uint16_t gi,
+                                                   const SCM* args_p, size_t na) {
+    SCM gvar = bc->globals[gi];
+    if (!is_variable(gvar)) {
+        gvar = v.sym2var(bc->global_syms[gi], bc->eval_closure, false);
+        if (is_variable(gvar)) bc->globals[gi] = gvar;
+        else v.error(v.sym_unbound_variable, nullptr, "Unbound variable: ~S", v.list1(bc->global_syms[gi]), SCM_BOOL_F);
+    }
+    SCM proc = as_obj<VariableObj>(gvar)->value;
+    if (proc.is_undefined()) v.error(v.sym_unbound_variable, nullptr, "Unbound variable: ~S", v.list1(bc->global_syms[gi]), SCM_BOOL_F);
+    SCM tmp[16];
+    for (size_t i = 0; i < na; ++i) tmp[i] = args_p[i];
+    return v.apply(proc, tmp, na);
+}
+
 // Out-of-line helper so temporary SCM arrays (tmp[16]) don't linger on run_bytecode_loop's C++ stack across GC!
 [[gnu::noinline]] static SCM call_subr_padded(VM& v, SubrObj* sb, const SCM* args, size_t nargs) {
     int req = sb->req, opt = sb->opt;
@@ -1736,7 +1763,9 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
 
     const size_t entry_sp = eng.active_sp;
     const size_t entry_fp = eng.active_fp;
-    const int my_vm_depth = ++v.bc_vm_depth;
+    const int my_vm_depth = ++v.next_bc_inv_id;
+    ++v.bc_vm_depth;
+    v.active_bc_invs.push_back(my_vm_depth);
 
     struct DepthGuard {
         VM& vm_ref;
@@ -1745,6 +1774,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         ~DepthGuard() {
             eng_ref.active_sp = esp;
             eng_ref.active_fp = efp;
+            vm_ref.active_bc_invs.pop_back();
             --vm_ref.bc_vm_depth;
         }
     } dguard{v, eng, entry_sp, entry_fp};
@@ -1836,10 +1866,10 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         &&L_GLOBAL_REF, &&L_GLOBAL_SET,
         &&L_JUMP, &&L_JUMP_IF_FALSE, &&L_JUMP_IF_TRUE, &&L_JUMP_IF_FALSE_KEEP, &&L_JUMP_IF_TRUE_KEEP,
         &&L_MAKE_CLOSURE, &&L_CALL, &&L_TAIL_CALL, &&L_RETURN,
-        &&L_ADD2, &&L_SUB2, &&L_MUL2, &&L_ADD1, &&L_SUB1,
+        &&L_ADD2, &&L_SUB2, &&L_MUL2, &&L_DIV2, &&L_ABS, &&L_ADDN, &&L_ADD1, &&L_SUB1,
         &&L_NUMEQ2, &&L_LT2, &&L_LE2, &&L_GT2, &&L_GE2, &&L_EVENP, &&L_ODDP,
         &&L_EQ, &&L_NULLP, &&L_PAIRP, &&L_NOT, &&L_CAR, &&L_CDR, &&L_CONS, &&L_REVERSE,
-        &&L_VEC_REF, &&L_VEC_SET, &&L_STRUCT_REF, &&L_STRUCT_SET,
+        &&L_VEC_REF, &&L_VEC_SET, &&L_MAKE_VEC, &&L_STRUCT_REF, &&L_STRUCT_SET,
         &&L_HASHV_REF, &&L_HASHV_SET, &&L_HASHQ_REF, &&L_HASHQ_SET, &&L_CALLCC,
         &&L_LOCAL_ADD_IMM, &&L_LOCAL_LT_IMM_JF, &&L_LOCAL_EQ_IMM_JF, &&L_CLEAR_LOCALS,
         &&L_DYNWIND_PUSH, &&L_DYNWIND_POP,
@@ -2098,9 +2128,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                     sp_idx = fn_slot + 1;
                                     DISPATCH();
                                 }
-                            } else if (tbc->jit_calls != 0xFFFFFFFFu && ++tbc->jit_calls >= 2) {
-                                if (jit_try_compile(tcl, tbc)) {
-                                    sync_gc();
+                            } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 2 || tbc->has_loop)) {
+                                sync_gc();
+                                bool compiled = jit_try_compile(tcl, tbc);
+                                RELOAD_STK();
+                                if (compiled) {
                                     uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
                                     RELOAD_STK();
                                     if ((jr & 1ULL) == 0) [[likely]] {
@@ -2307,7 +2339,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     sp_idx = entry_sp + sn;
                     stk[sp_idx++] = rval;
                     DISPATCH();
-                } else if (k->has_vm_snap && k->vm_depth > 0 && k->vm_depth < my_vm_depth) {
+                } else if (k->has_vm_snap && k->vm_depth > 0 && v.is_bc_inv_active(k->vm_depth)) {
                     ContinuationEscape esc;
                     esc.target_cont = k->cont_frame;
                     esc.target_dw = k->dynwind_chain;
@@ -2355,9 +2387,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                     stk[sp_idx++] = SCM(jr);
                                     goto L_RETURN;
                                 }
-                            } else if (tbc->jit_calls != 0xFFFFFFFFu && ++tbc->jit_calls >= 2) {
-                                if (jit_try_compile(tcl, tbc)) {
-                                    sync_gc();
+                            } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 2 || tbc->has_loop)) {
+                                sync_gc();
+                                bool compiled = jit_try_compile(tcl, tbc);
+                                RELOAD_STK();
+                                if (compiled) {
                                     uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
                                     RELOAD_STK();
                                     if ((jr & 1ULL) == 0) [[likely]] {
@@ -2556,7 +2590,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     sp_idx = entry_sp + sn;
                     stk[sp_idx++] = rval;
                     DISPATCH();
-                } else if (k->has_vm_snap && k->vm_depth > 0 && k->vm_depth < my_vm_depth) {
+                } else if (k->has_vm_snap && k->vm_depth > 0 && v.is_bc_inv_active(k->vm_depth)) {
                     ContinuationEscape esc;
                     esc.target_cont = k->cont_frame;
                     esc.target_dw = k->dynwind_chain;
@@ -2610,6 +2644,14 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     --sp_idx;
                     DISPATCH();
                 }
+            } else if (v.fast_arith_ok && (is_real_obj(a) || is_real_obj(b)) &&
+                       (is_real_obj(a) || a.is_fixnum()) && (is_real_obj(b) || b.is_fixnum())) {
+                double da = is_real_obj(a) ? as_obj<RealObj>(a)->val : static_cast<double>(a.to_fixnum());
+                double db = is_real_obj(b) ? as_obj<RealObj>(b)->val : static_cast<double>(b.to_fixnum());
+                sync_gc();
+                stk[sp_idx - 2] = v.heap().alloc_scm<RealObj>(da + db);
+                --sp_idx;
+                DISPATCH();
             }
             SCM args[2] = {a, b};
             stk[sp_idx - 2] = slow_global_call(dec_b(insn), args, 2);
@@ -2627,6 +2669,14 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     --sp_idx;
                     DISPATCH();
                 }
+            } else if (v.fast_arith_ok && (is_real_obj(a) || is_real_obj(b)) &&
+                       (is_real_obj(a) || a.is_fixnum()) && (is_real_obj(b) || b.is_fixnum())) {
+                double da = is_real_obj(a) ? as_obj<RealObj>(a)->val : static_cast<double>(a.to_fixnum());
+                double db = is_real_obj(b) ? as_obj<RealObj>(b)->val : static_cast<double>(b.to_fixnum());
+                sync_gc();
+                stk[sp_idx - 2] = v.heap().alloc_scm<RealObj>(da - db);
+                --sp_idx;
+                DISPATCH();
             }
             SCM args[2] = {a, b};
             stk[sp_idx - 2] = slow_global_call(dec_b(insn), args, 2);
@@ -2646,6 +2696,16 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                         DISPATCH();
                     }
                 }
+                if ((is_real_obj(a) || is_real_obj(b)) &&
+                    (is_real_obj(a) || (a.is_fixnum() && a != SCM::from_fixnum(0))) &&
+                    (is_real_obj(b) || (b.is_fixnum() && b != SCM::from_fixnum(0)))) {
+                    double da = is_real_obj(a) ? as_obj<RealObj>(a)->val : static_cast<double>(a.to_fixnum());
+                    double db = is_real_obj(b) ? as_obj<RealObj>(b)->val : static_cast<double>(b.to_fixnum());
+                    sync_gc();
+                    stk[sp_idx - 2] = v.heap().alloc_scm<RealObj>(da * db);
+                    --sp_idx;
+                    DISPATCH();
+                }
                 if (is_number(a) && is_number(b)) {
                     sync_gc();
                     stk[sp_idx - 2] = scm_num_mul(a, b);
@@ -2658,6 +2718,99 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             stk[sp_idx - 2] = slow_global_call(dec_b(insn), args, 2);
             RELOAD_STK();
             --sp_idx;
+            DISPATCH();
+        }
+
+        L_DIV2: {
+            SCM b = stk[sp_idx - 1], a = stk[sp_idx - 2];
+            if (v.fast_arith_ok && (is_real_obj(a) || is_real_obj(b)) &&
+                (is_real_obj(a) || a.is_fixnum()) &&
+                (is_real_obj(b) || (b.is_fixnum() && b.to_fixnum() != 0))) [[likely]] {
+                double da = is_real_obj(a) ? as_obj<RealObj>(a)->val : static_cast<double>(a.to_fixnum());
+                double db = is_real_obj(b) ? as_obj<RealObj>(b)->val : static_cast<double>(b.to_fixnum());
+                sync_gc();
+                stk[sp_idx - 2] = v.heap().alloc_scm<RealObj>(da / db);
+                --sp_idx;
+                DISPATCH();
+            }
+            SCM args[2] = {a, b};
+            stk[sp_idx - 2] = slow_global_call(dec_b(insn), args, 2);
+            RELOAD_STK();
+            --sp_idx;
+            DISPATCH();
+        }
+
+        L_ABS: {
+            SCM a = stk[sp_idx - 1];
+            if (a.is_fixnum() && v.fast_arith_ok) [[likely]] {
+                int64_t x = a.to_fixnum();
+                if (x >= 0) { DISPATCH(); }
+                int64_t r = -x;
+                if (SCM::fits_fixnum(r)) [[likely]] {
+                    stk[sp_idx - 1] = SCM::from_fixnum(r);
+                    DISPATCH();
+                }
+            } else if (is_real_obj(a) && v.fast_arith_ok) {
+                double d = as_obj<RealObj>(a)->val;
+                if (d >= 0.0 && !std::signbit(d)) { DISPATCH(); }
+                sync_gc();
+                stk[sp_idx - 1] = v.heap().alloc_scm<RealObj>(std::fabs(d));
+                DISPATCH();
+            }
+            stk[sp_idx - 1] = slow_global_call(dec_b(insn), &a, 1);
+            RELOAD_STK();
+            DISPATCH();
+        }
+
+        L_ADDN: {
+            uint8_t na = dec_a(insn);
+            size_t base_a = sp_idx - na;
+            if (v.fast_arith_ok) [[likely]] {
+                if (na == 1) {
+                    SCM a = stk[base_a];
+                    if (a.is_fixnum() || is_real_obj(a)) [[likely]] { DISPATCH(); }
+                } else {
+                    int64_t acc_i = 0;
+                    double acc_d = 0.0;
+                    bool is_fl = false;
+                    bool ok = true;
+                    for (uint8_t i = 0; i < na; ++i) {
+                        SCM x = stk[base_a + i];
+                        if (x.is_fixnum()) {
+                            int64_t xi = x.to_fixnum();
+                            if (is_fl) {
+                                acc_d += static_cast<double>(xi);
+                            } else {
+                                int64_t r;
+                                if (__builtin_add_overflow(acc_i, xi, &r) || !SCM::fits_fixnum(r)) {
+                                    ok = false; break;
+                                }
+                                acc_i = r;
+                            }
+                        } else if (is_real_obj(x)) {
+                            if (!is_fl) { acc_d = static_cast<double>(acc_i); is_fl = true; }
+                            acc_d += as_obj<RealObj>(x)->val;
+                        } else {
+                            ok = false; break;
+                        }
+                    }
+                    if (ok) [[likely]] {
+                        if (is_fl) {
+                            sync_gc();
+                            stk[base_a] = v.heap().alloc_scm<RealObj>(acc_d);
+                        } else {
+                            stk[base_a] = SCM::from_fixnum(acc_i);
+                        }
+                        sp_idx = base_a + 1;
+                        DISPATCH();
+                    }
+                }
+            }
+            sync_gc();
+            SCM r = bc_slow_global_call_n(v, bc, dec_b(insn), stk + base_a, na);
+            RELOAD_STK();
+            stk[base_a] = r;
+            sp_idx = base_a + 1;
             DISPATCH();
         }
 
@@ -2902,6 +3055,27 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             stk[sp_idx - 3] = slow_global_call(dec_b(insn), args, 3);
             RELOAD_STK();
             sp_idx -= 2;
+            DISPATCH();
+        }
+
+        L_MAKE_VEC: {
+            uint8_t na = dec_a(insn);
+            SCM k_val = stk[sp_idx - na];
+            SCM fill = (na == 2) ? stk[sp_idx - 1] : SCM_UNSPECIFIED;
+            if (k_val.is_fixnum() && v.fast_core_ok) [[likely]] {
+                int64_t k = k_val.to_fixnum();
+                if (k >= 0) [[likely]] {
+                    sync_gc();
+                    stk[sp_idx - na] = v.make_vector(static_cast<size_t>(k), fill);
+                    RELOAD_STK();
+                    sp_idx -= (na - 1);
+                    DISPATCH();
+                }
+            }
+            SCM args[2] = {k_val, fill};
+            stk[sp_idx - na] = slow_global_call(dec_b(insn), args, na);
+            RELOAD_STK();
+            sp_idx -= (na - 1);
             DISPATCH();
         }
 
@@ -3323,7 +3497,7 @@ SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs) {
         if (bc->jit_code && bc->jit_epoch == v.jit_epoch) {
             uint64_t jr = jit_invoke(cl, bc, args, nargs);
             if ((jr & 1ULL) == 0) [[likely]] return SCM(jr);
-        } else if (bc->jit_calls != 0xFFFFFFFFu && ++bc->jit_calls >= 2) {
+        } else if (bc->jit_calls != 0xFFFFFFFFu && (++bc->jit_calls >= 2 || bc->has_loop)) {
             if (jit_try_compile(cl, bc)) {
                 uint64_t jr = jit_invoke(cl, bc, args, nargs);
                 if ((jr & 1ULL) == 0) [[likely]] return SCM(jr);
