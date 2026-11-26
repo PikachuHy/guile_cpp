@@ -168,6 +168,10 @@ public:
             return box_pool_.alloc(std::forward<Args>(args)...);
         } else if constexpr (std::is_same_v<T, EvalClosureObj>) {
             return eval_closure_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, DynWindObj>) {
+            return dynwind_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, ContinuationObj>) {
+            return continuation_pool_.alloc(std::forward<Args>(args)...);
         } else {
             T* obj = new T(std::forward<Args>(args)...);
             obj->gc_next = head_;
@@ -234,6 +238,8 @@ private:
     SlabPool<BignumObj, 1024> bignum_pool_;
     SlabPool<BoxObj, 2048> box_pool_;
     SlabPool<EvalClosureObj, 256> eval_closure_pool_;
+    SlabPool<DynWindObj, 2048> dynwind_pool_;
+    SlabPool<ContinuationObj, 1024> continuation_pool_;
 
     std::vector<uintptr_t> non_slab_ptrs_;
     std::vector<SCM*> explicit_roots_;

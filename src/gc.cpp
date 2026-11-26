@@ -172,6 +172,9 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
         mark_scm(c->props, worklist);
         mark_scm(c->bytecode, worklist);
         mark_scm(c->upvals, worklist);
+        for (uint8_t i = 0; i < c->inline_upval_cnt; ++i) {
+            mark_scm(c->inline_upvals[i], worklist);
+        }
         break;
     }
     case ObjTag::Box: {
@@ -182,6 +185,7 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
     case ObjTag::Bytecode: {
         auto* bc = static_cast<BytecodeObj*>(obj);
         mark_scm(bc->eval_closure, worklist);
+        mark_scm(bc->cached_env, worklist);
         mark_scm(bc->source_formals, worklist);
         mark_scm(bc->source_body, worklist);
         for (SCM v : bc->consts) mark_scm(v, worklist);
@@ -287,10 +291,14 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
         auto* k = static_cast<ContinuationObj*>(obj);
         mark_scm(k->cont_frame, worklist);
         mark_scm(k->dynwind_chain, worklist);
-        for (SCM v : k->vm_stack_snap) mark_scm(v, worklist);
-        for (const auto& f : k->vm_frames_snap) {
-            mark_scm(f.closure, worklist);
-            mark_scm(f.bytecode, worklist);
+        const SCM* sp = k->snap_stack_data();
+        size_t sn = k->snap_stack_size();
+        for (size_t i = 0; i < sn; ++i) mark_scm(sp[i], worklist);
+        const VmFrameSnap* fp = k->snap_frames_data();
+        size_t fn = k->snap_frames_size();
+        for (size_t i = 0; i < fn; ++i) {
+            mark_scm(fp[i].closure, worklist);
+            mark_scm(fp[i].bytecode, worklist);
         }
         break;
     }
@@ -587,6 +595,8 @@ void Heap::sweep() {
     freed += bignum_pool_.sweep();
     freed += box_pool_.sweep();
     freed += eval_closure_pool_.sweep();
+    freed += dynwind_pool_.sweep();
+    freed += continuation_pool_.sweep();
 
     Obj** pp = &head_;
     while (*pp) {
@@ -637,6 +647,8 @@ void Heap::collect() {
         if (bignum_pool_.contains_live(w)) return true;
         if (box_pool_.contains_live(w)) return true;
         if (eval_closure_pool_.contains_live(w)) return true;
+        if (dynwind_pool_.contains_live(w)) return true;
+        if (continuation_pool_.contains_live(w)) return true;
         if (w >= ns_lo && w <= ns_hi) {
             return std::binary_search(non_slab_ptrs_.begin(), non_slab_ptrs_.end(), w);
         }

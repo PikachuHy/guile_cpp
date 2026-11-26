@@ -341,6 +341,7 @@ struct BytecodeObj : Obj {
     uint16_t max_locals = 0;
     uint16_t num_upvals = 0;
     SCM eval_closure = SCM_BOOL_F;
+    SCM cached_env = SCM_EOL;     // pre-consed (eval_closure) or EOL to avoid PairObj alloc per OP_MAKE_CLOSURE
     SCM source_formals = SCM_EOL;
     SCM source_body = SCM_EOL;
     std::vector<uint32_t> code;
@@ -354,12 +355,15 @@ struct BytecodeObj : Obj {
 };
 
 struct ClosureObj : Obj {
+    static constexpr size_t INLINE_UPVAL_CAP = 4;
     SCM formals;   // e.g. (a b . rest) or sym or ()
     SCM body;      // list of body expressions
     SCM env;       // lexical environment: ((vars . vals) ... . (eval-closure))
     SCM props = SCM_EOL;
     SCM bytecode = SCM_BOOL_F; // BytecodeObj*, SCM_BOOL_F = uncompiled, SCM_BOOL_T = CEK fallback
-    SCM upvals = SCM_BOOL_F;   // VectorObj of captured values/boxes, or SCM_BOOL_F
+    SCM upvals = SCM_BOOL_F;   // VectorObj of captured values/boxes when > INLINE_UPVAL_CAP, else SCM_BOOL_F
+    uint8_t inline_upval_cnt = 0;
+    SCM inline_upvals[INLINE_UPVAL_CAP];
 
     ClosureObj(SCM f, SCM b, SCM e) noexcept
         : Obj(ObjTag::Closure), formals(f), body(b), env(e) {}
@@ -610,15 +614,60 @@ struct VmFrameSnap {
 };
 
 struct ContinuationObj : Obj {
+    static constexpr size_t INLINE_STACK_CAP = 8;
+    static constexpr size_t INLINE_FRAME_CAP = 4;
+
     SCM cont_frame;    // saved ContFrameObj
     SCM dynwind_chain; // saved DynWindObj chain
     int cek_depth = -1;
     int vm_depth = -1;
     bool has_vm_snap = false;
+    uint16_t inline_stack_len = 0;
+    uint16_t inline_frame_len = 0;
+    SCM inline_stack[INLINE_STACK_CAP];
+    VmFrameSnap inline_frames[INLINE_FRAME_CAP];
     std::vector<SCM> vm_stack_snap;
     std::vector<VmFrameSnap> vm_frames_snap;
+
     ContinuationObj(SCM cf, SCM dw, int cd = -1) noexcept
         : Obj(ObjTag::Continuation), cont_frame(cf), dynwind_chain(dw), cek_depth(cd) {}
+
+    size_t snap_stack_size() const noexcept {
+        return vm_stack_snap.empty() ? inline_stack_len : vm_stack_snap.size();
+    }
+    const SCM* snap_stack_data() const noexcept {
+        return vm_stack_snap.empty() ? inline_stack : vm_stack_snap.data();
+    }
+    size_t snap_frames_size() const noexcept {
+        return vm_frames_snap.empty() ? inline_frame_len : vm_frames_snap.size();
+    }
+    const VmFrameSnap* snap_frames_data() const noexcept {
+        return vm_frames_snap.empty() ? inline_frames : vm_frames_snap.data();
+    }
+    void set_stack_snap(const SCM* src, size_t n) {
+        if (n <= INLINE_STACK_CAP) {
+            for (size_t i = 0; i < n; ++i) inline_stack[i] = src[i];
+            inline_stack_len = static_cast<uint16_t>(n);
+        } else {
+            inline_stack_len = 0;
+            vm_stack_snap.assign(src, src + n);
+        }
+    }
+    void reserve_frames_snap(size_t n) {
+        if (n > INLINE_FRAME_CAP) vm_frames_snap.reserve(n);
+    }
+    void push_frame_snap(const VmFrameSnap& f) {
+        if (vm_frames_snap.empty()) {
+            if (inline_frame_len < INLINE_FRAME_CAP) {
+                inline_frames[inline_frame_len++] = f;
+                return;
+            }
+            vm_frames_snap.reserve(INLINE_FRAME_CAP * 2);
+            vm_frames_snap.insert(vm_frames_snap.end(), inline_frames, inline_frames + inline_frame_len);
+            inline_frame_len = 0;
+        }
+        vm_frames_snap.push_back(f);
+    }
 };
 
 struct PromiseObj : Obj {

@@ -23,6 +23,8 @@ enum FastBuiltinId : uint8_t {
     FB_LE,
     FB_GT,
     FB_GE,
+    FB_EVENP,
+    FB_ODDP,
     // Core group (guarded by VM::fast_core_ok)
     FB_EQ,
     FB_NULLP,
@@ -61,6 +63,8 @@ void VM::init_bytecode_builtins() {
     reg("<=", FB_LE, VAR_FLAG_FAST_ARITH);
     reg(">", FB_GT, VAR_FLAG_FAST_ARITH);
     reg(">=", FB_GE, VAR_FLAG_FAST_ARITH);
+    reg("even?", FB_EVENP, VAR_FLAG_FAST_ARITH);
+    reg("odd?", FB_ODDP, VAR_FLAG_FAST_ARITH);
 
     reg("eq?", FB_EQ, VAR_FLAG_FAST_CORE);
     reg("null?", FB_NULLP, VAR_FLAG_FAST_CORE);
@@ -145,6 +149,8 @@ enum Op : uint8_t {
     OP_LE2,
     OP_GT2,
     OP_GE2,
+    OP_EVENP,
+    OP_ODDP,
 
     // Fast inlined core ops (arg B = global cache idx for slow fallback)
     OP_EQ,
@@ -170,6 +176,8 @@ enum Op : uint8_t {
     OP_LOCAL_LT_IMM_JF, // A = local_slot, B = int16_t imm; next word = jump offset (if !(base[A] < imm) jump!)
     OP_LOCAL_EQ_IMM_JF, // A = local_slot, B = int16_t imm; next word = jump offset (if !(base[A] == imm) jump!)
     OP_CLEAR_LOCALS,    // A = start_slot, B = count (set base[A..A+B) to SCM_UNSPECIFIED for GC!)
+    OP_DYNWIND_PUSH,    // internal helper op for dynamic-wind: push Wind(base[0], base[2]) -> base[3]
+    OP_DYNWIND_POP,     // internal helper op for dynamic-wind: pop v.current_dynwind = base[3]->parent
     OP_NUM_OPS
 };
 
@@ -1461,6 +1469,8 @@ struct FnCompiler {
                 if (fb == FB_LE && na == 2) return emit_fast(OP_LE2);
                 if (fb == FB_GT && na == 2) return emit_fast(OP_GT2);
                 if (fb == FB_GE && na == 2) return emit_fast(OP_GE2);
+                if (fb == FB_EVENP && na == 1) return emit_fast(OP_EVENP);
+                if (fb == FB_ODDP && na == 1) return emit_fast(OP_ODDP);
                 if (fb == FB_EQ && na == 2) return emit_fast(OP_EQ);
                 if (fb == FB_NULLP && na == 1) return emit_fast(OP_NULLP);
                 if (fb == FB_PAIRP && na == 1) return emit_fast(OP_PAIRP);
@@ -1499,6 +1509,7 @@ struct FnCompiler {
                                              const std::vector<OuterCekBinding>* cek_outer = nullptr) {
         auto* bc = vm().heap().alloc<BytecodeObj>();
         bc->eval_closure = parent_c ? parent_c->eval_closure : eval_clo;
+        bc->cached_env = bc->eval_closure.is_true() ? vm().list1(bc->eval_closure) : SCM_EOL;
         bc->source_formals = formals;
         bc->source_body = body;
 
@@ -1568,10 +1579,41 @@ struct BytecodeEngine {
     size_t active_fp = 0;
     SCM foreach1_helper = SCM_BOOL_F;
     SCM map1_helper = SCM_BOOL_F;
+    SCM dynwind_helper = SCM_BOOL_F;
 
     BytecodeEngine() {
         stack.resize(131072, SCM_UNSPECIFIED);
         frames.resize(16384);
+    }
+
+    SCM get_dynwind_helper() {
+        if (is_closure(dynwind_helper)) return dynwind_helper;
+        auto& v = vm();
+        auto* dbc = v.heap().alloc<BytecodeObj>();
+        dbc->arity_req = 3;
+        dbc->has_rest = false;
+        dbc->max_locals = 5; // 0=before, 1=thunk, 2=after, 3=dw, 4=res
+        dbc->num_upvals = 0;
+        // (begin (before) (push-dw) (let ((res (thunk))) (pop-dw) (after) res))
+        dbc->code = {
+            enc_u24(OP_LOCAL_REF, 0),
+            enc_u24(OP_CALL, 0),
+            enc0(OP_POP),
+            enc0(OP_DYNWIND_PUSH),
+            enc_u24(OP_LOCAL_REF, 1),
+            enc_u24(OP_CALL, 0),
+            enc_u24(OP_LOCAL_SET, 4),
+            enc0(OP_DYNWIND_POP),
+            enc_u24(OP_LOCAL_REF, 2),
+            enc_u24(OP_CALL, 0),
+            enc0(OP_POP),
+            enc_u24(OP_LOCAL_REF, 4),
+            enc0(OP_RETURN),
+        };
+        auto* dcl = v.heap().alloc<ClosureObj>(SCM_EOL, SCM_EOL, SCM_EOL);
+        dcl->bytecode = SCM::from_obj(dbc);
+        dynwind_helper = SCM::from_obj(dcl);
+        return dynwind_helper;
     }
 
     SCM get_foreach1_helper() {
@@ -1792,7 +1834,9 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
     auto load_frame_regs = [&](ClosureObj* new_cl, BytecodeObj* new_bc) noexcept {
         cl = new_cl;
         bc = new_bc;
-        upvals_ptr = is_vector(cl->upvals) ? as_obj<VectorObj>(cl->upvals)->elts.data() : nullptr;
+        upvals_ptr = cl->inline_upval_cnt > 0
+            ? cl->inline_upvals
+            : (is_vector(cl->upvals) ? as_obj<VectorObj>(cl->upvals)->elts.data() : nullptr);
     };
 
     auto setup_closure_args = [&](ClosureObj* target_cl, BytecodeObj* target_bc,
@@ -1817,16 +1861,17 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
     };
 
     if (resume_k) {
-        size_t sn = resume_k->vm_stack_snap.size();
-        size_t fn = resume_k->vm_frames_snap.size();
+        size_t sn = resume_k->snap_stack_size();
+        size_t fn = resume_k->snap_frames_size();
         if (fn == 0) {
             return resume_val;
         }
         eng.ensure_stack(entry_sp + sn + 64);
         eng.ensure_frames(entry_fp + fn + 16);
-        std::memcpy(eng.stack.data() + entry_sp, resume_k->vm_stack_snap.data(), sn * sizeof(SCM));
+        std::memcpy(eng.stack.data() + entry_sp, resume_k->snap_stack_data(), sn * sizeof(SCM));
+        const VmFrameSnap* fd = resume_k->snap_frames_data();
         for (size_t i = 0; i < fn; ++i) {
-            const auto& sf = resume_k->vm_frames_snap[i];
+            const auto& sf = fd[i];
             auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
             eng.frames[entry_fp + i] = {
                 sf.closure, sf.bytecode, fbc->code.data() + sf.pc_off,
@@ -1860,11 +1905,12 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         &&L_JUMP, &&L_JUMP_IF_FALSE, &&L_JUMP_IF_TRUE, &&L_JUMP_IF_FALSE_KEEP, &&L_JUMP_IF_TRUE_KEEP,
         &&L_MAKE_CLOSURE, &&L_CALL, &&L_TAIL_CALL, &&L_RETURN,
         &&L_ADD2, &&L_SUB2, &&L_MUL2, &&L_ADD1, &&L_SUB1,
-        &&L_NUMEQ2, &&L_LT2, &&L_LE2, &&L_GT2, &&L_GE2,
+        &&L_NUMEQ2, &&L_LT2, &&L_LE2, &&L_GT2, &&L_GE2, &&L_EVENP, &&L_ODDP,
         &&L_EQ, &&L_NULLP, &&L_PAIRP, &&L_NOT, &&L_CAR, &&L_CDR, &&L_CONS, &&L_REVERSE,
         &&L_VEC_REF, &&L_VEC_SET, &&L_STRUCT_REF, &&L_STRUCT_SET,
         &&L_HASHV_REF, &&L_HASHV_SET, &&L_HASHQ_REF, &&L_HASHQ_SET, &&L_CALLCC,
         &&L_LOCAL_ADD_IMM, &&L_LOCAL_LT_IMM_JF, &&L_LOCAL_EQ_IMM_JF, &&L_CLEAR_LOCALS,
+        &&L_DYNWIND_PUSH, &&L_DYNWIND_POP,
     };
 
     auto slow_global_call = [&](uint16_t gi, const SCM* args_p, size_t na) -> SCM {
@@ -2074,19 +2120,28 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             sync_gc();
             SCM proto_scm = bc->consts[dec_u24(insn)];
             auto* proto = as_obj<BytecodeObj>(proto_scm);
-            SCM cl_env = proto->eval_closure.is_true() ? v.list1(proto->eval_closure) : SCM_EOL;
-            auto* ncl = v.heap().alloc<ClosureObj>(proto->source_formals, proto->source_body, cl_env);
+            auto* ncl = v.heap().alloc<ClosureObj>(proto->source_formals, proto->source_body, proto->cached_env);
             ncl->bytecode = proto_scm;
-            if (proto->num_upvals > 0) {
-                auto* uv = v.heap().alloc<VectorObj>(proto->num_upvals, SCM_BOOL_F);
-                for (size_t i = 0; i < proto->num_upvals; ++i) {
-                    uint32_t desc = proto->upval_descs[i];
-                    uint32_t kind = desc >> 16;
-                    uint32_t idx = desc & 0xFFFFu;
-                    if (kind == 1) uv->elts[i] = stk[base_off + idx];
-                    else uv->elts[i] = upvals_ptr[idx];
+            uint16_t nuv = proto->num_upvals;
+            if (nuv > 0) {
+                if (nuv <= ClosureObj::INLINE_UPVAL_CAP) [[likely]] {
+                    ncl->inline_upval_cnt = static_cast<uint8_t>(nuv);
+                    for (uint16_t i = 0; i < nuv; ++i) {
+                        uint32_t desc = proto->upval_descs[i];
+                        uint32_t kind = desc >> 16;
+                        uint32_t idx = desc & 0xFFFFu;
+                        ncl->inline_upvals[i] = (kind == 1) ? stk[base_off + idx] : upvals_ptr[idx];
+                    }
+                } else {
+                    auto* uv = v.heap().alloc<VectorObj>(nuv, SCM_BOOL_F);
+                    for (uint16_t i = 0; i < nuv; ++i) {
+                        uint32_t desc = proto->upval_descs[i];
+                        uint32_t kind = desc >> 16;
+                        uint32_t idx = desc & 0xFFFFu;
+                        uv->elts[i] = (kind == 1) ? stk[base_off + idx] : upvals_ptr[idx];
+                    }
+                    ncl->upvals = SCM::from_obj(uv);
                 }
-                ncl->upvals = SCM::from_obj(uv);
             }
             stk[sp_idx++] = SCM::from_obj(ncl);
             DISPATCH();
@@ -2161,20 +2216,20 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     auto* k = v.heap().alloc<ContinuationObj>(v.current_cont, v.current_dynwind, v.trampoline_depth);
                     k->vm_depth = my_vm_depth;
                     k->has_vm_snap = true;
-                    k->vm_stack_snap.assign(stk + entry_sp, stk + fn_slot);
+                    k->set_stack_snap(stk + entry_sp, fn_slot - entry_sp);
                     size_t n_frames = fp_idx - entry_fp;
-                    k->vm_frames_snap.reserve(n_frames + 1);
+                    k->reserve_frames_snap(n_frames + 1);
                     for (size_t i = 0; i < n_frames; ++i) {
                         const auto& fr = eng.frames[entry_fp + i];
                         auto* fbc = as_obj<BytecodeObj>(fr.bytecode);
-                        k->vm_frames_snap.push_back({
+                        k->push_frame_snap({
                             fr.closure, fr.bytecode,
                             static_cast<uint32_t>(fr.pc - fbc->code.data()),
                             static_cast<uint32_t>(fr.base_off - entry_sp),
                             static_cast<uint32_t>(fr.ret_slot - entry_sp)
                         });
                     }
-                    k->vm_frames_snap.push_back({
+                    k->push_frame_snap({
                         SCM::from_obj(cl), SCM::from_obj(bc),
                         static_cast<uint32_t>(pc - bc->code.data()),
                         static_cast<uint32_t>(base_off - entry_sp),
@@ -2185,6 +2240,13 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     stk[fn_slot + 1] = k_scm;
                     sp_idx = fn_slot + 2;
                     insn = enc_u24(OP_CALL, 1);
+                    goto L_CALL;
+                } else if (sb->special == SpecialSubr::DynamicWind) {
+                    if (nargs != 3) { sync_gc(); v.wrong_num_args("dynamic-wind", callee); }
+                    sync_gc();
+                    SCM h = eng.get_dynwind_helper();
+                    RELOAD_STK();
+                    stk[fn_slot] = h;
                     goto L_CALL;
                 } else if (sb->special == SpecialSubr::Apply) {
                     if (nargs < 2) { sync_gc(); v.wrong_num_args("apply", callee); }
@@ -2263,17 +2325,18 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 if (k->has_vm_snap && k->vm_depth == my_vm_depth) [[likely]] {
                     sync_gc();
                     switch_dynwind_pub(k->dynwind_chain);
-                    size_t sn = k->vm_stack_snap.size();
-                    size_t fn = k->vm_frames_snap.size();
+                    size_t sn = k->snap_stack_size();
+                    size_t fn = k->snap_frames_size();
                     if (fn == 0) {
                         return rval;
                     }
                     eng.ensure_stack(entry_sp + sn + 64);
                     eng.ensure_frames(entry_fp + fn + 16);
                     RELOAD_STK();
-                    std::memcpy(stk + entry_sp, k->vm_stack_snap.data(), sn * sizeof(SCM));
+                    std::memcpy(stk + entry_sp, k->snap_stack_data(), sn * sizeof(SCM));
+                    const VmFrameSnap* fd = k->snap_frames_data();
                     for (size_t i = 0; i < fn; ++i) {
-                        const auto& sf = k->vm_frames_snap[i];
+                        const auto& sf = fd[i];
                         auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
                         eng.frames[entry_fp + i] = {
                             sf.closure, sf.bytecode, fbc->code.data() + sf.pc_off,
@@ -2388,12 +2451,12 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     size_t n_frames = fp_idx - entry_fp;
                     if (n_frames > 0) {
                         const auto& caller = eng.frames[fp_idx - 1];
-                        k->vm_stack_snap.assign(stk + entry_sp, stk + caller.ret_slot);
-                        k->vm_frames_snap.reserve(n_frames);
+                        k->set_stack_snap(stk + entry_sp, caller.ret_slot - entry_sp);
+                        k->reserve_frames_snap(n_frames);
                         for (size_t i = 0; i < n_frames; ++i) {
                             const auto& fr = eng.frames[entry_fp + i];
                             auto* fbc = as_obj<BytecodeObj>(fr.bytecode);
-                            k->vm_frames_snap.push_back({
+                            k->push_frame_snap({
                                 fr.closure, fr.bytecode,
                                 static_cast<uint32_t>(fr.pc - fbc->code.data()),
                                 static_cast<uint32_t>(fr.base_off - entry_sp),
@@ -2407,6 +2470,13 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     stk[fn_slot + 1] = k_scm;
                     sp_idx = fn_slot + 2;
                     insn = enc_u24(OP_TAIL_CALL, 1);
+                    goto L_TAIL_CALL;
+                } else if (sb->special == SpecialSubr::DynamicWind) {
+                    if (nargs != 3) { sync_gc(); v.wrong_num_args("dynamic-wind", callee); }
+                    sync_gc();
+                    SCM h = eng.get_dynwind_helper();
+                    RELOAD_STK();
+                    stk[fn_slot] = h;
                     goto L_TAIL_CALL;
                 } else if (sb->special == SpecialSubr::Apply) {
                     if (nargs < 2) { sync_gc(); v.wrong_num_args("apply", callee); }
@@ -2483,17 +2553,18 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 if (k->has_vm_snap && k->vm_depth == my_vm_depth) [[likely]] {
                     sync_gc();
                     switch_dynwind_pub(k->dynwind_chain);
-                    size_t sn = k->vm_stack_snap.size();
-                    size_t fn = k->vm_frames_snap.size();
+                    size_t sn = k->snap_stack_size();
+                    size_t fn = k->snap_frames_size();
                     if (fn == 0) {
                         return rval;
                     }
                     eng.ensure_stack(entry_sp + sn + 64);
                     eng.ensure_frames(entry_fp + fn + 16);
                     RELOAD_STK();
-                    std::memcpy(stk + entry_sp, k->vm_stack_snap.data(), sn * sizeof(SCM));
+                    std::memcpy(stk + entry_sp, k->snap_stack_data(), sn * sizeof(SCM));
+                    const VmFrameSnap* fd = k->snap_frames_data();
                     for (size_t i = 0; i < fn; ++i) {
-                        const auto& sf = k->vm_frames_snap[i];
+                        const auto& sf = fd[i];
                         auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
                         eng.frames[entry_fp + i] = {
                             sf.closure, sf.bytecode, fbc->code.data() + sf.pc_off,
@@ -2703,6 +2774,28 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             stk[sp_idx - 2] = slow_global_call(dec_b(insn), args, 2);
             RELOAD_STK();
             --sp_idx;
+            DISPATCH();
+        }
+
+        L_EVENP: {
+            SCM a = stk[sp_idx - 1];
+            if (a.is_fixnum() && v.fast_arith_ok) [[likely]] {
+                stk[sp_idx - 1] = SCM::from_bool((a.to_fixnum() & 1) == 0);
+                DISPATCH();
+            }
+            stk[sp_idx - 1] = slow_global_call(dec_b(insn), &a, 1);
+            RELOAD_STK();
+            DISPATCH();
+        }
+
+        L_ODDP: {
+            SCM a = stk[sp_idx - 1];
+            if (a.is_fixnum() && v.fast_arith_ok) [[likely]] {
+                stk[sp_idx - 1] = SCM::from_bool((a.to_fixnum() & 1) != 0);
+                DISPATCH();
+            }
+            stk[sp_idx - 1] = slow_global_call(dec_b(insn), &a, 1);
+            RELOAD_STK();
             DISPATCH();
         }
 
@@ -2956,14 +3049,14 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             k->has_vm_snap = true;
             // Snapshot stack below `proc` (caller expects 1 value pushed onto stack at sp_idx - 1!)
             size_t snap_sp = sp_idx - 1;
-            k->vm_stack_snap.assign(stk + entry_sp, stk + snap_sp);
+            k->set_stack_snap(stk + entry_sp, snap_sp - entry_sp);
             // Snapshot active frames plus current frame!
             size_t n_frames = fp_idx - entry_fp;
-            k->vm_frames_snap.reserve(n_frames + 1);
+            k->reserve_frames_snap(n_frames + 1);
             for (size_t i = 0; i < n_frames; ++i) {
                 const auto& fr = eng.frames[entry_fp + i];
                 auto* fbc = as_obj<BytecodeObj>(fr.bytecode);
-                k->vm_frames_snap.push_back({
+                k->push_frame_snap({
                     fr.closure, fr.bytecode,
                     static_cast<uint32_t>(fr.pc - fbc->code.data()),
                     static_cast<uint32_t>(fr.base_off - entry_sp),
@@ -2972,29 +3065,12 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             }
             // Current frame resumes right after OP_CALLCC (or at OP_RETURN if tail!)
             uint32_t cur_pc_off = static_cast<uint32_t>(pc - bc->code.data());
-            if (is_tail) {
-                // If tail, invoking k returns directly from current frame -> snap only caller frames!
-                // Actually: easiest & 100% uniform: if is_tail and fp_idx > entry_fp, pop current frame into snap!
-                // Wait: what if fp_idx == entry_fp and is_tail? We need a synthetic return!
-                // Simplest: push current frame with pc pointing to a return, OR push OP_RETURN after OP_CALLCC!
-                // Actually, in compiler, if is_tail, we emitted OP_CALLCC(tail=1) with NO OP_RETURN after it —
-                // so let's make OP_CALLCC always capture current frame with pc_off; if is_tail, resume jumps to L_RETURN!
-                // Even cleaner: only emit OP_CALLCC with is_tail = 0 (followed by OP_RETURN when tail)!
-                // Wait: if we emit OP_CALLCC(tail=0) followed by OP_RETURN, then pc ALWAYS points at OP_RETURN!
-                k->vm_frames_snap.push_back({
-                    SCM::from_obj(cl), SCM::from_obj(bc),
-                    cur_pc_off,
-                    static_cast<uint32_t>(base_off - entry_sp),
-                    0
-                });
-            } else {
-                k->vm_frames_snap.push_back({
-                    SCM::from_obj(cl), SCM::from_obj(bc),
-                    cur_pc_off,
-                    static_cast<uint32_t>(base_off - entry_sp),
-                    0
-                });
-            }
+            k->push_frame_snap({
+                SCM::from_obj(cl), SCM::from_obj(bc),
+                cur_pc_off,
+                static_cast<uint32_t>(base_off - entry_sp),
+                0
+            });
 
             // Now call (proc k)!
             SCM k_scm = SCM::from_obj(k);
@@ -3095,22 +3171,37 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             DISPATCH();
         }
 
+        L_DYNWIND_PUSH: {
+            sync_gc();
+            SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::Wind, stk[base_off + 0], stk[base_off + 2],
+                                                    SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
+            v.current_dynwind = dw;
+            stk[base_off + 3] = dw;
+            DISPATCH();
+        }
+
+        L_DYNWIND_POP: {
+            v.current_dynwind = as_obj<DynWindObj>(stk[base_off + 3])->parent;
+            DISPATCH();
+        }
+
         } catch (const ContinuationEscape& esc) {
             if (esc.target_vm_depth == my_vm_depth && is_continuation(esc.target_k_obj)) {
                 auto* k = as_obj<ContinuationObj>(esc.target_k_obj);
                 sync_gc();
                 switch_dynwind_pub(k->dynwind_chain);
-                size_t sn = k->vm_stack_snap.size();
-                size_t fn = k->vm_frames_snap.size();
+                size_t sn = k->snap_stack_size();
+                size_t fn = k->snap_frames_size();
                 if (fn == 0) {
                     return esc.return_val;
                 }
                 eng.ensure_stack(entry_sp + sn + 64);
                 eng.ensure_frames(entry_fp + fn + 16);
                 RELOAD_STK();
-                std::memcpy(stk + entry_sp, k->vm_stack_snap.data(), sn * sizeof(SCM));
+                std::memcpy(stk + entry_sp, k->snap_stack_data(), sn * sizeof(SCM));
+                const VmFrameSnap* fd = k->snap_frames_data();
                 for (size_t i = 0; i < fn; ++i) {
-                    const auto& sf = k->vm_frames_snap[i];
+                    const auto& sf = fd[i];
                     auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
                     eng.frames[entry_fp + i] = {
                         sf.closure, sf.bytecode, fbc->code.data() + sf.pc_off,
@@ -3230,12 +3321,20 @@ bool bytecode_compile_closure(ClosureObj* cl) {
     cl->bytecode = SCM::from_obj(bc);
     cl->body = bc->source_body;
     if (bc->num_upvals > 0) {
-        auto* uv = vm().heap().alloc<VectorObj>(bc->num_upvals, SCM_BOOL_F);
-        for (size_t i = 0; i < bc->num_upvals; ++i) {
-            uint32_t idx = bc->upval_descs[i] & 0xFFFFu;
-            uv->elts[i] = cek_outer[idx].cell;
+        if (bc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP) {
+            cl->inline_upval_cnt = static_cast<uint8_t>(bc->num_upvals);
+            for (size_t i = 0; i < bc->num_upvals; ++i) {
+                uint32_t idx = bc->upval_descs[i] & 0xFFFFu;
+                cl->inline_upvals[i] = cek_outer[idx].cell;
+            }
+        } else {
+            auto* uv = vm().heap().alloc<VectorObj>(bc->num_upvals, SCM_BOOL_F);
+            for (size_t i = 0; i < bc->num_upvals; ++i) {
+                uint32_t idx = bc->upval_descs[i] & 0xFFFFu;
+                uv->elts[i] = cek_outer[idx].cell;
+            }
+            cl->upvals = SCM::from_obj(uv);
         }
-        cl->upvals = SCM::from_obj(uv);
     }
     return true;
 }
@@ -3252,6 +3351,7 @@ void bytecode_mark_roots(std::function<void(SCM)>& mark) {
     auto& eng = bc_engine();
     mark(eng.foreach1_helper);
     mark(eng.map1_helper);
+    mark(eng.dynwind_helper);
     for (size_t i = 0; i < eng.active_sp; ++i) {
         mark(eng.stack[i]);
     }

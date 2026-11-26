@@ -356,6 +356,34 @@ void switch_dynwind(SCM target_dw) {
     SCM cur = vm().current_dynwind;
     if (cur == target_dw) return;
 
+    // Fast path: unwinding a single dynwind frame (99.9% of call/cc escapes inside dynamic-wind!)
+    if (is_a<DynWindObj>(cur, ObjTag::DynWind) && as_obj<DynWindObj>(cur)->parent == target_dw) [[likely]] {
+        auto* dw = as_obj<DynWindObj>(cur);
+        vm().current_dynwind = target_dw;
+        if (dw->kind == DynWindKind::Wind) {
+            SCM after = dw->b;
+            if (is_closure(after)) [[likely]] {
+                auto* acl = as_obj<ClosureObj>(after);
+                if (is_bytecode(acl->bytecode)) [[likely]] {
+                    bytecode_run_closure(acl, nullptr, 0);
+                    return;
+                }
+                if (acl->bytecode.is_false() && bytecode_should_compile(acl) && bytecode_compile_closure(acl)) {
+                    bytecode_run_closure(acl, nullptr, 0);
+                    return;
+                }
+            }
+            vm().call0(after);
+        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState) {
+            swap_fluid_node(dw, true);
+        } else if (dw->kind == DynWindKind::FlagReset) {
+            if (is_a<DynWindObj>(dw->a, ObjTag::DynWind)) {
+                as_obj<DynWindObj>(dw->a)->flags &= ~1U;
+            }
+        }
+        return;
+    }
+
     // Collect ancestors of target_dw
     std::vector<SCM> target_path;
     SCM t = target_dw;
@@ -2820,14 +2848,15 @@ void VM::init_eval() {
     define_proc("procedure-environment", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (is_closure(a[0])) {
             auto* cl = as_obj<ClosureObj>(a[0]);
-            if (is_bytecode(cl->bytecode) && is_vector(cl->upvals)) {
+            if (is_bytecode(cl->bytecode) && (cl->inline_upval_cnt > 0 || is_vector(cl->upvals))) {
                 auto* bc = as_obj<BytecodeObj>(cl->bytecode);
-                auto* uv = as_obj<VectorObj>(cl->upvals);
-                if (!bc->upval_syms.empty() && bc->upval_syms.size() == uv->elts.size()) {
+                const SCM* uv_data = cl->inline_upval_cnt > 0 ? cl->inline_upvals : as_obj<VectorObj>(cl->upvals)->elts.data();
+                size_t uv_len = cl->inline_upval_cnt > 0 ? static_cast<size_t>(cl->inline_upval_cnt) : as_obj<VectorObj>(cl->upvals)->elts.size();
+                if (!bc->upval_syms.empty() && bc->upval_syms.size() == uv_len) {
                     SCM names_h = SCM_EOL, names_t = SCM_EOL;
                     SCM vals_h = SCM_EOL, vals_t = SCM_EOL;
                     for (size_t i = 0; i < bc->upval_syms.size(); ++i) {
-                        SCM val = uv->elts[i];
+                        SCM val = uv_data[i];
                         uint8_t k = i < bc->upval_kinds.size() ? bc->upval_kinds[i] : 0;
                         if (k == 1 && is_box(val)) val = as_obj<BoxObj>(val)->val;
                         else if (k == 2 && is_pair(val)) val = car(val);
@@ -2943,13 +2972,15 @@ void VM::init_eval() {
         if (is_continuation(a[0])) {
             auto* k = as_obj<ContinuationObj>(a[0]);
             SCM stk_scm = build_stack_from_cont(k->cont_frame, a[0]);
-            if (k->has_vm_snap && !k->vm_frames_snap.empty()) {
+            if (k->has_vm_snap && k->snap_frames_size() > 0) {
                 auto* st = as_obj<StackObj>(stk_scm);
+                const VmFrameSnap* fd = k->snap_frames_data();
+                size_t fn = k->snap_frames_size();
                 std::vector<SCM> combined;
-                combined.reserve(k->vm_frames_snap.size() + st->frames.size());
-                for (size_t i = k->vm_frames_snap.size(); i > 0; --i) {
+                combined.reserve(fn + st->frames.size());
+                for (size_t i = fn; i > 0; --i) {
                     auto* fr = heap_.alloc<FrameObj>();
-                    fr->proc = k->vm_frames_snap[i - 1].closure;
+                    fr->proc = fd[i - 1].closure;
                     fr->is_proc = true;
                     combined.push_back(SCM::from_obj(fr));
                 }
