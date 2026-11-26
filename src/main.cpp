@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <cstdlib>
 #include <unistd.h>
 
 using namespace guile;
@@ -19,6 +20,8 @@ static void print_usage() {
         "  -L DIRECTORY   add DIRECTORY to the front of the module load path\n"
         "  --use-srfi=LS  load SRFI modules (comma-separated numbers)\n"
         "  --debug        start with debugging evaluator and backtraces\n"
+        "  --jit          enable ARM64 native JIT compiler (default; env GUILE_JIT=1)\n"
+        "  --no-jit       disable ARM64 native JIT compiler (bytecode VM only; env GUILE_JIT=0)\n"
         "  -q             inhibit loading of user init file\n"
         "  -h, --help     display this help and exit\n"
         "  -v, --version  display version information and exit\n";
@@ -101,6 +104,16 @@ int main(int argc, char** argv) {
     std::string script_file;
     std::string entry_point;
     bool debug_mode = false;
+    bool jit_enabled = true;
+    if (const char* env_jit = std::getenv("GUILE_JIT")) {
+        if (std::strcmp(env_jit, "0") == 0 || std::strcmp(env_jit, "off") == 0 ||
+            std::strcmp(env_jit, "false") == 0 || std::strcmp(env_jit, "no") == 0) {
+            jit_enabled = false;
+        } else if (std::strcmp(env_jit, "1") == 0 || std::strcmp(env_jit, "on") == 0 ||
+                   std::strcmp(env_jit, "true") == 0 || std::strcmp(env_jit, "yes") == 0) {
+            jit_enabled = true;
+        }
+    }
     std::vector<std::string> script_args;
 
     for (int i = 1; i < argc; ++i) {
@@ -110,6 +123,8 @@ int main(int argc, char** argv) {
         if (arg == "-q") continue;
         if (arg == "--no-boot") { do_boot = false; continue; }
         if (arg == "--debug") { debug_mode = true; continue; }
+        if (arg == "--no-jit") { jit_enabled = false; continue; }
+        if (arg == "--jit") { jit_enabled = true; continue; }
         if (arg == "-L" && i + 1 < argc) { load_paths.push_back(argv[++i]); continue; }
         if (arg == "-l" && i + 1 < argc) { preload_files.push_back(argv[++i]); continue; }
         if (arg == "-e" && i + 1 < argc) { entry_point = argv[++i]; continue; }
@@ -155,6 +170,7 @@ int main(int argc, char** argv) {
     }
 
     try {
+        v.jit_enabled = jit_enabled;
         v.init(const_cast<int*>(&stack_anchor), do_boot);
 
         // Set program arguments

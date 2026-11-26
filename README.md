@@ -54,6 +54,11 @@ This produces:
 
 # Run a script file
 ./build/guile -s path/to/script.scm
+
+# Disable / enable the ARM64 native JIT (bytecode VM only vs JIT)
+./build/guile --no-jit -q benchmarks/sieve.scm
+GUILE_JIT=0 ./build/guile -q benchmarks/sieve.scm
+GUILE_JIT=0 ./build/guile --jit -q benchmarks/sieve.scm  # CLI flag overrides GUILE_JIT
 ```
 
 ## Verification & Test Results
@@ -64,7 +69,7 @@ This produces:
 ./build/guile_cpp_tests
 ```
 
-- **50 / 50 passed, 0 failed**: covers fixnum/bignum/fraction/complex arithmetic, IEEE 754 rounding, 100k-iteration proper tail recursion, multi-shot `call/cc` + `dynamic-wind`, `catch`/`throw`, `values`, fluids, structs, hash tables, regex, ports, booting `ice-9/boot-9.scm`, `defmacro`, modules, `format`, SRFI-61 `cond`, first-class environments, GOOPS classes/generics/class-redefinition, IPv6 socket helpers, 200k-object GC stress testing, and ARM64 JIT correctness/bailout/CPS/Cheney-nursery/escaping-closure-&-pair-promotion/vector-write-barrier/FP-arithmetic/epoch-invalidation tests.
+- **52 / 52 passed, 0 failed**: covers fixnum/bignum/fraction/complex arithmetic, IEEE 754 rounding, 100k-iteration proper tail recursion, multi-shot `call/cc` + `dynamic-wind`, `catch`/`throw`, `values`, fluids, structs, hash tables, regex, ports, booting `ice-9/boot-9.scm`, `defmacro`, modules, `format`, SRFI-61 `cond`, first-class environments, GOOPS classes/generics/class-redefinition, IPv6 socket helpers, 200k-object GC stress testing, and ARM64 JIT correctness/toggle/bailout/CPS/Cheney-nursery/escaping-closure-&-pair-promotion/vector-write-barrier/FP-arithmetic/epoch-invalidation tests.
 
 ### 2. Official GNU Guile 1.8.8 Scheme Test Suite (`test-suite/tests/*.test`)
 
@@ -98,14 +103,18 @@ Measured on Apple Silicon (arm64, macOS, Clang `-O3`) using median of 5–15 war
 | `goops-dispatch(20k)` (60k generic method calls) | 2.20 ms | **1.17 ms** | **1.87x** |
 | Official test suite (`numbers` + `srfi-1` + `goops`) | 179.68 ms | **178.95 ms** | **1.00x** |
 
-### Script Benchmarks (`benchmarks/*.scm`, vs Guile 1.8.8 & Chez Scheme)
+### Script Benchmarks (`benchmarks/*.scm`, `--no-jit` vs ARM64 JIT vs Chez Scheme & Guile 1.8.8)
 
-| Benchmark | Reference | `guile_cpp` (C++20 + ARM64 JIT) | Speedup |
-|---|---|---:|---:|
-| `benchmarks/tak.scm` (`tak 30 21 10`) | **Chez Scheme**: 444.09 ms (Guile 1.8.8: 23,924 ms) | **253.98 ms** (min 253.56 ms) | **1.75x vs Chez** (**94.2x vs Guile 1.8.8**) |
-| `benchmarks/cpstak.scm` (`cpstak 29 20 10`) | **Chez Scheme**: 184.05 ms (Guile 1.8.8: 10,442 ms) | **137.80 ms** (min 133.07 ms) | **1.34x vs Chez** (**75.8x vs Guile 1.8.8**) |
-| `benchmarks/nqueens.scm` (`queens 12`) | **Chez Scheme**: 238.50 ms (Guile 1.8.8: 7,088.86 ms) | **171.60 ms** (min 167.71 ms) | **1.39x vs Chez** (**41.3x vs Guile 1.8.8**) |
-| `benchmarks/sieve.scm` (`sieve 2000000`) | **Chez Scheme**: 57.76 ms (Guile 1.8.8: 1,286.68 ms) | **23.64 ms** (min 22.29 ms) | **2.44x vs Chez** (**54.4x vs Guile 1.8.8**) |
-| `benchmarks/spectral-norm.scm` (`n = 550`) | **Chez Scheme**: 55.03 ms (Guile 1.8.8: 100.58 ms) | **12.09 ms** (min 11.42 ms) | **4.55x vs Chez** (**8.32x vs Guile 1.8.8**) |
-| `benchmarks/dynamic.scm` | Guile 1.8.8: 1,589.52 ms | **46.12 ms** (min 43.77 ms) | **34.5x vs Guile 1.8.8** |
-| `benchmarks/boyer.scm` | Guile 1.8.8: Stack overflow | **21.41 ms** (min 20.39 ms) | — |
+Median wall-clock time (with min in parentheses) on Apple Silicon ARM64 (`./build/guile -q --no-jit` vs `./build/guile -q --jit` vs `chez --script`, 3–5 runs each):
+
+| Benchmark | Guile 1.8.8 (C) | `guile_cpp --no-jit` (Bytecode VM) | `guile_cpp` (ARM64 JIT) | Chez Scheme | `--no-jit` vs Chez | JIT vs Chez | JIT Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `benchmarks/tak.scm` (`tak 30 21 10`) | 23,924 ms | 4,349.16 ms (4,263.2) | **263.00 ms** (257.0) | 471.19 ms (442.5) | 9.23x slower | **1.79x faster** | **16.54x** |
+| `benchmarks/cpstak.scm` (`cpstak 29 20 10`) | 10,442 ms | 2,742.39 ms (2,701.1) | **142.73 ms** (140.6) | 186.21 ms (184.5) | 14.73x slower | **1.30x faster** | **19.21x** |
+| `benchmarks/nqueens.scm` (`queens 12`) | 7,088.86 ms | 1,561.69 ms (1,538.0) | **180.83 ms** (174.6) | 253.83 ms (250.2) | 6.15x slower | **1.40x faster** | **8.64x** |
+| `benchmarks/sieve.scm` (`sieve 2000000`) | 1,286.68 ms | 143.58 ms (135.3) | **24.41 ms** (23.4) | 56.25 ms (56.2) | 2.55x slower | **2.30x faster** | **5.88x** |
+| `benchmarks/spectral-norm.scm` (`n = 550`) | 100.58 ms | 35.61 ms (30.8) | **14.86 ms** (13.1) | 54.18 ms (52.5) | **1.52x faster** | **3.65x faster** | **2.40x** |
+| `benchmarks/dynamic.scm` | 1,589.52 ms | **44.92 ms** (43.1) | 48.20 ms (45.5) | 51.88 ms (48.6) | **1.15x faster** | **1.08x faster** | 0.93x |
+| `benchmarks/boyer.scm` | Stack overflow | 26.87 ms (24.7) | **23.41 ms** (22.1) | 45.53 ms (44.2) | **1.69x faster** | **1.94x faster** | 1.15x |
+
+> Note: Cold process startup for `guile_cpp -q` is ~9 ms vs ~41 ms for `chez --script`, so on shorter/VM-bound scripts (`spectral-norm.scm`, `dynamic.scm`, `boyer.scm`) even `--no-jit` finishes ahead of Chez Scheme, while on compute-heavy benchmarks (`tak`, `cpstak`, `nqueens`, `sieve`) the ARM64 JIT delivers a **5.9×–19.2×** speedup over the bytecode VM to overtake Chez Scheme by **1.3×–2.3×**.

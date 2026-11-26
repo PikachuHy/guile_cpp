@@ -428,6 +428,31 @@ int main() {
                     (= (test-add5 1.5 2 3 4 5) 15.5)
                     (test-add1 99)))
         )", "(#t numerical-overflow 1/2 #t #t #t #t #t 15 #t 99)");
+
+        // Verify JIT toggle (vm().jit_enabled = false prevents JIT compilation and runs cleanly on bytecode VM)
+        {
+            vm().jit_enabled = false;
+            check_eval("jit_enabled = false runs cleanly on bytecode VM", R"(
+                (begin
+                  (define (nojit-tak x y z)
+                    (if (not (< y x))
+                        z
+                        (nojit-tak (nojit-tak (- x 1) y z)
+                                   (nojit-tak (- y 1) z x)
+                                   (nojit-tak (- z 1) x y))))
+                  (list (nojit-tak 18 12 6) (nojit-tak 18 12 6)))
+            )", "(7 7)");
+            SCM fn = vm().eval_string("nojit-tak");
+            bool not_jitted = is_closure(fn) && is_bytecode(as_obj<ClosureObj>(fn)->bytecode) &&
+                              as_obj<BytecodeObj>(as_obj<ClosureObj>(fn)->bytecode)->jit_code == nullptr;
+            if (not_jitted) {
+                ++g_pass;
+            } else {
+                ++g_fail;
+                std::cerr << "FAIL [jit_enabled = false skips native JIT codegen]\n";
+            }
+            vm().jit_enabled = true;
+        }
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";

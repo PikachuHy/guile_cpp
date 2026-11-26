@@ -468,7 +468,7 @@ static void* jit_resolve_indirect_c(JitCtx* ctx, uint64_t callee_bits, uint32_t 
     if (cl->flags & OBJ_FLAG_JIT_CLOSURE) return nullptr; // wrong arity JitClosure -> bailout
 
     auto& v = vm();
-    if (!v.fast_arith_ok || !v.fast_core_ok || v.debug_opts.debug) return nullptr;
+    if (!v.jit_enabled || !v.fast_arith_ok || !v.fast_core_ok || v.debug_opts.debug) return nullptr;
 
     // Disable major GC during the tiny bytecode compilation so nursery-held old-space refs stay safe
     bool prev_gc = v.heap().is_enabled();
@@ -3092,7 +3092,7 @@ struct Arm64FnEmitter {
 
 bool jit_try_compile(ClosureObj* cl, BytecodeObj* root_bc) {
     auto& v = vm();
-    if (!v.fast_arith_ok || !v.fast_core_ok || v.debug_opts.debug) return false;
+    if (!v.jit_enabled || !v.fast_arith_ok || !v.fast_core_ok || v.debug_opts.debug) return false;
     if (root_bc->jit_code && root_bc->jit_epoch == v.jit_epoch) return true;
 
     // Verify ClosureObj prefix matches JitClosure layout (checked once)

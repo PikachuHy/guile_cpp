@@ -662,6 +662,7 @@ public:
     bool fast_arith_ok = true;
     bool fast_core_ok = true;
     bool fast_callcc_ok = true;
+    bool jit_enabled = true;
     uint64_t jit_epoch = 1;
     int bc_vm_depth = 0;
     int next_bc_inv_id = 0;

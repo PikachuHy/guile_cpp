@@ -2118,7 +2118,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 if (is_bytecode(tcl->bytecode)) [[likely]] {
                     auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
                     if (!tbc->has_rest && nargs == tbc->arity_req) [[likely]] {
-                        if (tbc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
+                        if (v.jit_enabled && tbc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
                             if (tbc->jit_code && tbc->jit_epoch == v.jit_epoch) {
                                 sync_gc();
                                 uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
@@ -2378,7 +2378,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 if (is_bytecode(tcl->bytecode)) [[likely]] {
                     auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
                     if (!tbc->has_rest && nargs == tbc->arity_req) [[likely]] {
-                        if (tbc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
+                        if (v.jit_enabled && tbc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
                             if (tbc->jit_code && tbc->jit_epoch == v.jit_epoch) {
                                 sync_gc();
                                 uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
@@ -3492,7 +3492,7 @@ bool bytecode_compile_closure(ClosureObj* cl) {
 SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs) {
     auto& v = vm();
     auto* bc = as_obj<BytecodeObj>(cl->bytecode);
-    if (!bc->has_rest && nargs == bc->arity_req && bc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP &&
+    if (v.jit_enabled && !bc->has_rest && nargs == bc->arity_req && bc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP &&
         v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
         if (bc->jit_code && bc->jit_epoch == v.jit_epoch) {
             uint64_t jr = jit_invoke(cl, bc, args, nargs);
