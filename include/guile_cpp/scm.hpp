@@ -155,6 +155,8 @@ enum class ObjTag : uint16_t {
     Thread,
     DynamicLib,
     Async,
+    Box,
+    Bytecode,
 };
 
 struct alignas(8) Obj {
@@ -165,7 +167,6 @@ struct alignas(8) Obj {
     uint32_t extra = 0;
 
     explicit Obj(ObjTag t) noexcept : tag(t) {}
-    virtual ~Obj() = default;
 };
 
 template <typename T>
@@ -266,7 +267,7 @@ struct BignumObj : Obj {
     BignumObj() : Obj(ObjTag::Bignum) { mpz_init(val); }
     explicit BignumObj(int64_t v) : Obj(ObjTag::Bignum) { mpz_init_set_si(val, v); }
     explicit BignumObj(const mpz_t v) : Obj(ObjTag::Bignum) { mpz_init_set(val, v); }
-    ~BignumObj() override { mpz_clear(val); }
+    ~BignumObj() { mpz_clear(val); }
 };
 
 struct FractionObj : Obj {
@@ -288,6 +289,7 @@ struct ComplexObj : Obj {
 
 // C++ primitive procedure
 using SubrFn = std::function<SCM(const SCM* args, size_t nargs)>;
+using RawSubrFn = SCM(*)(const SCM* args, size_t nargs);
 
 enum class SpecialSubr : uint8_t {
     None = 0,
@@ -316,6 +318,8 @@ struct SubrObj : Obj {
     int req = 0;
     int opt = 0;
     bool rst = false;
+    bool raw_varargs = false;
+    RawSubrFn raw_fn = nullptr;
     SubrFn fn;
     SpecialSubr special = SpecialSubr::None;
     bool generic_capable = false;
@@ -326,11 +330,36 @@ struct SubrObj : Obj {
         : Obj(ObjTag::Subr), name(std::move(n)), req(r), opt(o), rst(rest), fn(std::move(f)), special(sp) {}
 };
 
+struct BoxObj : Obj {
+    SCM val;
+    explicit BoxObj(SCM v = SCM_UNDEFINED) noexcept : Obj(ObjTag::Box), val(v) {}
+};
+
+struct BytecodeObj : Obj {
+    uint16_t arity_req = 0;
+    bool has_rest = false;
+    uint16_t max_locals = 0;
+    uint16_t num_upvals = 0;
+    SCM eval_closure = SCM_BOOL_F;
+    SCM source_formals = SCM_EOL;
+    SCM source_body = SCM_EOL;
+    std::vector<uint32_t> code;
+    std::vector<SCM> consts;
+    std::vector<SCM> globals;     // VariableObj* inline cache (or SCM_BOOL_F)
+    std::vector<SCM> global_syms; // SymbolObj*
+    std::vector<uint32_t> upval_descs; // (is_local << 16) | slot_index
+    std::vector<SCM> upval_syms;  // SymbolObj* for procedure-environment reconstruction
+    std::vector<uint8_t> upval_kinds; // 0=Val, 1=Box, 2=CellCar, 3=CellCdr
+    BytecodeObj() : Obj(ObjTag::Bytecode) {}
+};
+
 struct ClosureObj : Obj {
     SCM formals;   // e.g. (a b . rest) or sym or ()
     SCM body;      // list of body expressions
     SCM env;       // lexical environment: ((vars . vals) ... . (eval-closure))
     SCM props = SCM_EOL;
+    SCM bytecode = SCM_BOOL_F; // BytecodeObj*, SCM_BOOL_F = uncompiled, SCM_BOOL_T = CEK fallback
+    SCM upvals = SCM_BOOL_F;   // VectorObj of captured values/boxes, or SCM_BOOL_F
 
     ClosureObj(SCM f, SCM b, SCM e) noexcept
         : Obj(ObjTag::Closure), formals(f), body(b), env(e) {}
@@ -394,7 +423,7 @@ struct PortObj : Obj {
     int buf_mode = _IOFBF; // _IONBF, _IOLBF, _IOFBF
 
     PortObj() : Obj(ObjTag::Port) {}
-    ~PortObj() override;
+    ~PortObj();
 };
 
 struct FluidObj : Obj {
@@ -449,6 +478,11 @@ struct StructObj : Obj {
     SCM entity_setter = SCM_BOOL_F;
     uint32_t vtable_flags = 0;
     uint64_t data_id = 0;         // identity of the underlying slot block (swapped by %modify-instance)
+    // Monomorphic inline cache for GOOPS generic functions (auto-invalidates when entity_proc changes)
+    SCM gf_cache_tag  = SCM_BOOL_F;
+    SCM gf_cache_cls0 = SCM_BOOL_F;
+    SCM gf_cache_cls1 = SCM_UNDEFINED;
+    SCM gf_cache_clo  = SCM_BOOL_F;
 
     StructObj() : Obj(ObjTag::Struct) {}
 };
@@ -513,6 +547,46 @@ enum class ContKind : uint16_t {
     LoadLoop,        // aux=port, aux2=old_load_port
 };
 
+struct SmallScmVec {
+    static constexpr size_t INLINE_CAP = 6;
+    SCM inline_buf[INLINE_CAP];
+    uint32_t inline_sz = 0;
+    std::vector<SCM> heap_buf;
+
+    size_t size() const noexcept { return heap_buf.empty() ? inline_sz : heap_buf.size(); }
+    bool empty() const noexcept { return size() == 0; }
+    const SCM* data() const noexcept { return heap_buf.empty() ? inline_buf : heap_buf.data(); }
+    SCM* data() noexcept { return heap_buf.empty() ? inline_buf : heap_buf.data(); }
+    SCM& operator[](size_t i) noexcept { return data()[i]; }
+    SCM operator[](size_t i) const noexcept { return data()[i]; }
+    const SCM* begin() const noexcept { return data(); }
+    const SCM* end() const noexcept { return data() + size(); }
+
+    void push_back(SCM v) {
+        if (heap_buf.empty()) {
+            if (inline_sz < INLINE_CAP) {
+                inline_buf[inline_sz++] = v;
+                return;
+            }
+            heap_buf.reserve(INLINE_CAP * 2);
+            heap_buf.insert(heap_buf.end(), inline_buf, inline_buf + inline_sz);
+            inline_sz = 0;
+        }
+        heap_buf.push_back(v);
+    }
+
+    void assign_from(const SCM* p, size_t n) {
+        heap_buf.clear();
+        if (n <= INLINE_CAP) {
+            for (size_t i = 0; i < n; ++i) inline_buf[i] = p[i];
+            inline_sz = static_cast<uint32_t>(n);
+        } else {
+            inline_sz = 0;
+            heap_buf.assign(p, p + n);
+        }
+    }
+};
+
 struct ContFrameObj : Obj {
     ContKind kind;
     SCM next = SCM_EOL;     // parent ContFrameObj or EOL
@@ -521,17 +595,30 @@ struct ContFrameObj : Obj {
     SCM aux = SCM_BOOL_F;
     SCM aux2 = SCM_BOOL_F;
     SCM aux3 = SCM_BOOL_F;
-    std::vector<SCM> vals;
+    SmallScmVec vals;
 
     explicit ContFrameObj(ContKind k, SCM nxt = SCM_EOL) noexcept
         : Obj(ObjTag::ContFrame), kind(k), next(nxt) {}
 };
 
+struct VmFrameSnap {
+    SCM closure = SCM_BOOL_F;
+    SCM bytecode = SCM_BOOL_F;
+    uint32_t pc_off = 0;
+    uint32_t base_off = 0;
+    uint32_t ret_slot = 0;
+};
+
 struct ContinuationObj : Obj {
     SCM cont_frame;    // saved ContFrameObj
     SCM dynwind_chain; // saved DynWindObj chain
-    ContinuationObj(SCM cf, SCM dw) noexcept
-        : Obj(ObjTag::Continuation), cont_frame(cf), dynwind_chain(dw) {}
+    int cek_depth = -1;
+    int vm_depth = -1;
+    bool has_vm_snap = false;
+    std::vector<SCM> vm_stack_snap;
+    std::vector<VmFrameSnap> vm_frames_snap;
+    ContinuationObj(SCM cf, SCM dw, int cd = -1) noexcept
+        : Obj(ObjTag::Continuation), cont_frame(cf), dynwind_chain(dw), cek_depth(cd) {}
 };
 
 struct PromiseObj : Obj {
@@ -580,7 +667,7 @@ struct RegexpObj : Obj {
     std::string pattern;
     int flags = 0;
     RegexpObj() : Obj(ObjTag::Regexp) {}
-    ~RegexpObj() override {
+    ~RegexpObj() {
         if (compiled) regfree(&rx);
     }
 };
@@ -589,7 +676,7 @@ struct DirObj : Obj {
     DIR* dir = nullptr;
     bool closed = false;
     DirObj(DIR* d) noexcept : Obj(ObjTag::Dir), dir(d) {}
-    ~DirObj() override {
+    ~DirObj() {
         if (dir && !closed) closedir(dir);
     }
 };
@@ -795,6 +882,8 @@ inline bool is_stack(SCM x) noexcept { return is_a<StackObj>(x, ObjTag::Stack); 
 inline bool is_frame(SCM x) noexcept { return is_a<FrameObj>(x, ObjTag::Frame); }
 inline bool is_environment(SCM x) noexcept { return is_a<EnvironmentObj>(x, ObjTag::Environment); }
 inline bool is_observer(SCM x) noexcept { return is_a<ObserverObj>(x, ObjTag::Observer); }
+inline bool is_box(SCM x) noexcept { return is_a<BoxObj>(x, ObjTag::Box); }
+inline bool is_bytecode(SCM x) noexcept { return is_a<BytecodeObj>(x, ObjTag::Bytecode); }
 
 inline bool is_exact_integer(SCM x) noexcept { return x.is_fixnum() || is_bignum(x); }
 inline bool is_number(SCM x) noexcept {
@@ -819,6 +908,17 @@ struct ContinuationEscape {
     SCM target_dw;
     SCM return_val;
     int target_depth;
+    int target_vm_depth = -1;
+    SCM target_k_obj = SCM_BOOL_F;
 };
 
 } // namespace guile
+
+namespace std {
+template <>
+struct hash<guile::SCM> {
+    size_t operator()(guile::SCM x) const noexcept {
+        return std::hash<uint64_t>{}(x.bits);
+    }
+};
+} // namespace std

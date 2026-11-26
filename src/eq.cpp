@@ -186,45 +186,37 @@ void VM::init_eq() {
         }
         return false;
     };
-    define_proc("eq?", 0, 0, true, [eq_pair](const SCM* args, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? args[0] : SCM_EOL;
-        if (!is_pair(lst) || !is_pair(cdr(lst))) return SCM_BOOL_T;
-        SCM prev = car(lst);
-        lst = cdr(lst);
-        while (is_pair(lst)) {
-            if (!eq_pair(prev, car(lst))) return SCM_BOOL_F;
-            prev = car(lst);
-            lst = cdr(lst);
+    SCM p_eq = define_proc("eq?", 0, 0, true, [eq_pair](const SCM* args, size_t nargs) -> SCM {
+        if (nargs < 2) return SCM_BOOL_T;
+        if (nargs == 2) return SCM::from_bool(eq_pair(args[0], args[1]));
+        for (size_t i = 1; i < nargs; ++i) {
+            if (!eq_pair(args[i - 1], args[i])) return SCM_BOOL_F;
         }
         return SCM_BOOL_T;
     });
+    as_obj<SubrObj>(p_eq)->raw_varargs = true;
+
     subr_eqv_p = define_proc("eqv?", 0, 0, true, [](const SCM* args, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? args[0] : SCM_EOL;
-        if (!is_pair(lst) || !is_pair(cdr(lst))) return SCM_BOOL_T;
-        SCM prev = car(lst);
-        lst = cdr(lst);
-        while (is_pair(lst)) {
-            if (!scm_eqv(prev, car(lst))) return SCM_BOOL_F;
-            prev = car(lst);
-            lst = cdr(lst);
+        if (nargs < 2) return SCM_BOOL_T;
+        if (nargs == 2) return SCM::from_bool(scm_eqv(args[0], args[1]));
+        for (size_t i = 1; i < nargs; ++i) {
+            if (!scm_eqv(args[i - 1], args[i])) return SCM_BOOL_F;
         }
         return SCM_BOOL_T;
     });
     as_obj<SubrObj>(subr_eqv_p)->generic_capable = true;
+    as_obj<SubrObj>(subr_eqv_p)->raw_varargs = true;
 
     subr_equal_p = define_proc("equal?", 0, 0, true, [](const SCM* args, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? args[0] : SCM_EOL;
-        if (!is_pair(lst) || !is_pair(cdr(lst))) return SCM_BOOL_T;
-        SCM prev = car(lst);
-        lst = cdr(lst);
-        while (is_pair(lst)) {
-            if (!scm_equal(prev, car(lst))) return SCM_BOOL_F;
-            prev = car(lst);
-            lst = cdr(lst);
+        if (nargs < 2) return SCM_BOOL_T;
+        if (nargs == 2) return SCM::from_bool(scm_equal(args[0], args[1]));
+        for (size_t i = 1; i < nargs; ++i) {
+            if (!scm_equal(args[i - 1], args[i])) return SCM_BOOL_F;
         }
         return SCM_BOOL_T;
     });
     as_obj<SubrObj>(subr_equal_p)->generic_capable = true;
+    as_obj<SubrObj>(subr_equal_p)->raw_varargs = true;
     define_proc("not", 1, 0, false, [](const SCM* args, size_t) -> SCM {
         return SCM::from_bool(args[0].is_false());
     });

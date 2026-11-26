@@ -500,11 +500,16 @@ struct CekState {
 };
 
 void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, int my_depth) {
-    // Search current_dynwind down to base_dw for matching Catch, LazyCatch, or ThrowHandler
+    // Search current_dynwind for matching Catch, LazyCatch, or ThrowHandler.
+    // Note: ThrowHandlers run WITHOUT unwinding even if they live above base_dw,
+    // so if a ThrowHandler throws to a catch lexically inside it, that inner catch is still active!
     while (true) {
         SCM dw_cur = v.current_dynwind;
         SCM found = SCM_BOOL_F;
-        while (is_a<DynWindObj>(dw_cur, ObjTag::DynWind) && dw_cur != base_dw) {
+        bool passed_base = false;
+        bool restarted = false;
+        while (is_a<DynWindObj>(dw_cur, ObjTag::DynWind)) {
+            if (dw_cur == base_dw) passed_base = true;
             auto* dw = as_obj<DynWindObj>(dw_cur);
             if ((dw->kind == DynWindKind::Catch || dw->kind == DynWindKind::LazyCatch || dw->kind == DynWindKind::ThrowHandler) &&
                 (dw->a == SCM_BOOL_T || dw->a == key)) {
@@ -512,11 +517,39 @@ void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, i
                     dw_cur = dw->parent;
                     continue;
                 }
+                if (dw->kind == DynWindKind::ThrowHandler && passed_base) {
+                    // Run outer ThrowHandler immediately without unwinding current C++ stack!
+                    dw->flags |= 1U;
+                    SCM fr = v.heap().alloc_scm<DynWindObj>(DynWindKind::FlagReset, dw_cur, SCM_BOOL_F, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
+                    v.current_dynwind = fr;
+                    SCM stk = build_stack_from_cont(st.cont);
+                    v.fluid_set(v.the_last_stack_fluid, stk);
+                    std::vector<SCM> hargs;
+                    hargs.push_back(key);
+                    SCM a = throw_args;
+                    while (is_pair(a)) { hargs.push_back(car(a)); a = cdr(a); }
+                    try {
+                        v.apply(dw->b, hargs.data(), hargs.size());
+                    } catch (const SchemeThrow& inner_ex) {
+                        key = inner_ex.key;
+                        throw_args = inner_ex.args;
+                        restarted = true;
+                        break;
+                    }
+                    // Returned normally: keep FlagReset & running bit set until an outer catch unwinds!
+                    dw_cur = dw->parent;
+                    continue;
+                }
+                if (passed_base) {
+                    // Matching Catch/LazyCatch lives in an outer run_cek frame
+                    break;
+                }
                 found = dw_cur;
                 break;
             }
             dw_cur = dw->parent;
         }
+        if (restarted) continue;
         if (found.is_false()) {
             throw SchemeThrow(key, throw_args);
         }
@@ -609,11 +642,13 @@ SCM run_cek(VM& v, CekState& st) {
 
     struct DepthGuard {
         VM& vm_ref;
+        SCM saved_cont;
         ~DepthGuard() {
+            vm_ref.current_cont = saved_cont;
             vm_ref.heap().pop_root_span();
             --vm_ref.trampoline_depth;
         }
-    } dguard{v};
+    } dguard{v, v.current_cont};
 
     while (true) {
         v.current_cont = st.cont;
@@ -1276,6 +1311,11 @@ SCM run_cek(VM& v, CekState& st) {
 
                 if (is_closure(proc)) {
                     auto* cl = as_obj<ClosureObj>(proc);
+                    if (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_should_compile(cl) && bytecode_compile_closure(cl))) {
+                        st.val = bytecode_run_closure(cl, st.args.data(), nargs);
+                        st.mode = StepMode::ApplyVal;
+                        continue;
+                    }
                     SCM new_env = extend_env_formals(cl->formals, st.args.data(), nargs, cl->env, proc);
                     SCM body = cl->body;
                     SCM transformed;
@@ -1318,7 +1358,7 @@ SCM run_cek(VM& v, CekState& st) {
                         }
                         case SpecialSubr::CallCC: {
                             if (nargs != 1) v.wrong_num_args("call-with-current-continuation", proc);
-                            SCM k = v.heap().alloc_scm<ContinuationObj>(st.cont, v.current_dynwind);
+                            SCM k = v.heap().alloc_scm<ContinuationObj>(st.cont, v.current_dynwind, my_depth);
                             st.proc = st.args[0];
                             st.args = {k};
                             continue;
@@ -1562,17 +1602,19 @@ SCM run_cek(VM& v, CekState& st) {
                     if (v.debug_opts.debug) {
                         auto* scf = v.heap().alloc<ContFrameObj>(ContKind::AppArgs, st.cont);
                         scf->aux = proc;
-                        scf->vals.assign(st.args.begin(), st.args.begin() + static_cast<ptrdiff_t>(nargs));
+                        scf->vals.assign_from(st.args.data(), nargs);
                         st.cont = SCM::from_obj(scf);
                         v.current_cont = st.cont;
                     }
-                    if (!sub->rst) {
+                    if (sub->raw_varargs) {
+                        st.val = sub->raw_fn ? sub->raw_fn(st.args.data(), nargs) : sub->fn(st.args.data(), nargs);
+                    } else if (!sub->rst) {
                         // Pad missing optional args with SCM_UNDEFINED
                         if (static_cast<int>(nargs) < req + opt) {
                             st.args.resize(static_cast<size_t>(req + opt), SCM_UNDEFINED);
                             sync_args();
                         }
-                        st.val = sub->fn(st.args.data(), nargs);
+                        st.val = sub->raw_fn ? sub->raw_fn(st.args.data(), nargs) : sub->fn(st.args.data(), nargs);
                     } else {
                         // Pack rest args into a list at index req + opt
                         SCM rest_list = SCM_EOL;
@@ -1595,6 +1637,45 @@ SCM run_cek(VM& v, CekState& st) {
                     auto* k = as_obj<ContinuationObj>(proc);
                     SCM ret_val = (nargs == 0) ? v.make_values(SCM_EOL)
                                 : (nargs == 1 ? st.args[0] : v.make_values(v.list_n(st.args.data(), nargs)));
+                    if (k->has_vm_snap) {
+                        if (k->vm_depth > 0 && k->vm_depth <= v.bc_vm_depth) {
+                            ContinuationEscape esc;
+                            esc.target_cont = k->cont_frame;
+                            esc.target_dw = k->dynwind_chain;
+                            esc.return_val = ret_val;
+                            esc.target_depth = 0;
+                            esc.target_vm_depth = k->vm_depth;
+                            esc.target_k_obj = proc;
+                            throw esc;
+                        }
+                        // Upward multi-shot continuation whose original bytecode run already returned!
+                        switch_dynwind(k->dynwind_chain);
+                        SCM r = bytecode_resume_continuation(k, ret_val);
+                        if (k->cek_depth > 0 && k->cek_depth < my_depth) {
+                            ContinuationEscape esc;
+                            esc.target_cont = k->cont_frame;
+                            esc.target_dw = k->dynwind_chain;
+                            esc.return_val = r;
+                            esc.target_depth = k->cek_depth;
+                            esc.target_vm_depth = -1;
+                            esc.target_k_obj = proc;
+                            throw esc;
+                        }
+                        st.cont = k->cont_frame;
+                        st.val = r;
+                        st.mode = StepMode::ApplyVal;
+                        continue;
+                    }
+                    if (k->cek_depth > 0 && k->cek_depth < my_depth) {
+                        ContinuationEscape esc;
+                        esc.target_cont = k->cont_frame;
+                        esc.target_dw = k->dynwind_chain;
+                        esc.return_val = ret_val;
+                        esc.target_depth = k->cek_depth;
+                        esc.target_vm_depth = -1;
+                        esc.target_k_obj = proc;
+                        throw esc;
+                    }
                     switch_dynwind(k->dynwind_chain);
                     st.cont = k->cont_frame;
                     st.val = ret_val;
@@ -1734,12 +1815,18 @@ SCM run_cek(VM& v, CekState& st) {
 
             case ContKind::SetVar: {
                 if (is_variable(cf->expr)) {
-                    as_obj<VariableObj>(cf->expr)->value = st.val;
+                    auto* vo = as_obj<VariableObj>(cf->expr);
+                    vo->value = st.val;
+                    v.notify_var_mutated(vo);
                 } else {
                     auto loc = lookup_binding(cf->expr, cf->env, false);
                     if (loc.kind == BindingKind::LocalCar) set_car(loc.cell, st.val);
                     else if (loc.kind == BindingKind::LocalCdr) set_cdr(loc.cell, st.val);
-                    else if (loc.kind == BindingKind::GlobalVar) as_obj<VariableObj>(loc.cell)->value = st.val;
+                    else if (loc.kind == BindingKind::GlobalVar) {
+                        auto* vo = as_obj<VariableObj>(loc.cell);
+                        vo->value = st.val;
+                        v.notify_var_mutated(vo);
+                    }
                     else v.error(v.sym_unbound_variable, "set!", "Unbound variable: ~S", v.list1(cf->expr));
                 }
                 st.val = SCM_UNSPECIFIED;
@@ -1749,7 +1836,9 @@ SCM run_cek(VM& v, CekState& st) {
 
             case ContKind::Define: {
                 SCM var = v.sym2var(cf->expr, cf->aux, true);
-                as_obj<VariableObj>(var)->value = st.val;
+                auto* vo = as_obj<VariableObj>(var);
+                vo->value = st.val;
+                v.notify_var_mutated(vo);
                 if (v.debug_opts.procnames) {
                     if (is_closure(st.val) && v.procedure_property(st.val, v.sym_name).is_false()) {
                         v.set_procedure_property(st.val, v.sym_name, cf->expr);
@@ -1785,12 +1874,11 @@ SCM run_cek(VM& v, CekState& st) {
 
             case ContKind::AppArgs: {
                 // Note: allocate a fresh frame rather than mutating cf in place, so multi-shot call/cc never corrupts saved frames!
-                std::vector<SCM> evaled = cf->vals;
-                evaled.push_back(st.val);
                 if (cf->expr.is_null()) {
                     st.mode = StepMode::ApplyProc;
                     st.proc = cf->aux;
-                    st.args = std::move(evaled);
+                    st.args.assign(cf->vals.data(), cf->vals.data() + cf->vals.size());
+                    st.args.push_back(st.val);
                     continue;
                 }
                 if (!is_pair(cf->expr)) v.wrong_num_args(nullptr, cf->aux);
@@ -1798,7 +1886,8 @@ SCM run_cek(VM& v, CekState& st) {
                 ncf->env = cf->env;
                 ncf->aux = cf->aux;
                 ncf->expr = cdr(cf->expr);
-                ncf->vals = std::move(evaled);
+                ncf->vals = cf->vals;
+                ncf->vals.push_back(st.val);
                 st.cont = SCM::from_obj(ncf);
                 st.mode = StepMode::Eval;
                 st.env = cf->env;
@@ -1807,7 +1896,7 @@ SCM run_cek(VM& v, CekState& st) {
             }
 
             case ContKind::LetInit: {
-                std::vector<SCM> evaled = cf->vals;
+                SmallScmVec evaled = cf->vals;
                 evaled.push_back(st.val);
                 if (is_pair(cf->expr)) {
                     SCM entry = car(cf->expr);
@@ -1835,7 +1924,7 @@ SCM run_cek(VM& v, CekState& st) {
                     as_obj<ClosureObj>(cl)->env = loop_env;
                     st.mode = StepMode::ApplyProc;
                     st.proc = cl;
-                    st.args = std::move(evaled);
+                    st.args.assign(evaled.data(), evaled.data() + evaled.size());
                     continue;
                 }
                 SCM vals_list = v.list_n(evaled.data(), evaled.size());
@@ -1904,7 +1993,7 @@ SCM run_cek(VM& v, CekState& st) {
 
             case ContKind::LetrecInit: {
                 // R5RS / Petrofsky-safe letrec: collect ALL init values into a fresh vector BEFORE assigning to frame!
-                std::vector<SCM> evaled = cf->vals;
+                SmallScmVec evaled = cf->vals;
                 evaled.push_back(st.val);
                 if (is_pair(cf->expr)) {
                     SCM entry = car(cf->expr);
@@ -2126,7 +2215,7 @@ SCM run_cek(VM& v, CekState& st) {
             }
 
             case ContKind::DoInit: {
-                std::vector<SCM> inits = cf->vals;
+                SmallScmVec inits = cf->vals;
                 inits.push_back(st.val);
                 if (is_pair(cf->expr)) {
                     SCM spec = car(cf->expr);
@@ -2247,7 +2336,7 @@ SCM run_cek(VM& v, CekState& st) {
             }
 
             case ContKind::DoStep: {
-                std::vector<SCM> new_vals = cf->vals;
+                SmallScmVec new_vals = cf->vals;
                 new_vals.push_back(st.val);
                 if (is_pair(cf->expr)) {
                     auto* ncf = v.heap().alloc<ContFrameObj>(ContKind::DoStep, st.cont);
@@ -2394,7 +2483,7 @@ SCM run_cek(VM& v, CekState& st) {
                     st.mode = StepMode::ApplyVal;
                     continue;
                 }
-                std::vector<SCM> results = cf->vals;
+                SmallScmVec results = cf->vals;
                 if (mode == 0) results.push_back(st.val);
 
                 // Extract next elements from cf->aux2 (list of remaining lists)
@@ -2447,6 +2536,15 @@ SCM run_cek(VM& v, CekState& st) {
             }
         } catch (const SchemeThrow& ex) {
             dispatch_throw(v, st, ex.key, ex.args, base_dw, my_depth);
+        } catch (const ContinuationEscape& esc) {
+            if (esc.target_vm_depth == -1 && esc.target_depth == my_depth) {
+                switch_dynwind(esc.target_dw);
+                st.cont = esc.target_cont;
+                st.val = esc.return_val;
+                st.mode = StepMode::ApplyVal;
+                continue;
+            }
+            throw;
         }
     }
 }
@@ -2487,7 +2585,17 @@ SCM VM::eval_string(std::string_view code) {
     return res;
 }
 
+void switch_dynwind_pub(SCM target_dw) {
+    switch_dynwind(target_dw);
+}
+
 SCM VM::apply(SCM proc, const SCM* args, size_t nargs) {
+    if (is_closure(proc)) {
+        auto* cl = as_obj<ClosureObj>(proc);
+        if (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_compile_closure(cl))) {
+            return bytecode_run_closure(cl, args, nargs);
+        }
+    }
     CekState st;
     st.mode = StepMode::ApplyProc;
     st.proc = proc;
@@ -2710,7 +2818,30 @@ void VM::init_eval() {
         return SCM_BOOL_T;
     });
     define_proc("procedure-environment", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (is_closure(a[0])) return as_obj<ClosureObj>(a[0])->env;
+        if (is_closure(a[0])) {
+            auto* cl = as_obj<ClosureObj>(a[0]);
+            if (is_bytecode(cl->bytecode) && is_vector(cl->upvals)) {
+                auto* bc = as_obj<BytecodeObj>(cl->bytecode);
+                auto* uv = as_obj<VectorObj>(cl->upvals);
+                if (!bc->upval_syms.empty() && bc->upval_syms.size() == uv->elts.size()) {
+                    SCM names_h = SCM_EOL, names_t = SCM_EOL;
+                    SCM vals_h = SCM_EOL, vals_t = SCM_EOL;
+                    for (size_t i = 0; i < bc->upval_syms.size(); ++i) {
+                        SCM val = uv->elts[i];
+                        uint8_t k = i < bc->upval_kinds.size() ? bc->upval_kinds[i] : 0;
+                        if (k == 1 && is_box(val)) val = as_obj<BoxObj>(val)->val;
+                        else if (k == 2 && is_pair(val)) val = car(val);
+                        else if (k == 3 && is_pair(val)) val = cdr(val);
+                        SCM nc = cons(bc->upval_syms[i], SCM_EOL);
+                        SCM vc = cons(val, SCM_EOL);
+                        if (names_h.is_null()) { names_h = names_t = nc; vals_h = vals_t = vc; }
+                        else { set_cdr(names_t, nc); names_t = nc; set_cdr(vals_t, vc); vals_t = vc; }
+                    }
+                    return cons(cons(names_h, vals_h), cl->env);
+                }
+            }
+            return cl->env;
+        }
         if (is_procedure(a[0])) return SCM_BOOL_F;
         wrong_type_arg("procedure-environment", 1, a[0], "procedure");
     });
@@ -2810,7 +2941,27 @@ void VM::init_eval() {
     define_proc("make-stack", 1, 0, true, [this](const SCM* a, size_t) -> SCM {
         if (is_stack(a[0])) return a[0];
         if (is_continuation(a[0])) {
-            return build_stack_from_cont(as_obj<ContinuationObj>(a[0])->cont_frame, a[0]);
+            auto* k = as_obj<ContinuationObj>(a[0]);
+            SCM stk_scm = build_stack_from_cont(k->cont_frame, a[0]);
+            if (k->has_vm_snap && !k->vm_frames_snap.empty()) {
+                auto* st = as_obj<StackObj>(stk_scm);
+                std::vector<SCM> combined;
+                combined.reserve(k->vm_frames_snap.size() + st->frames.size());
+                for (size_t i = k->vm_frames_snap.size(); i > 0; --i) {
+                    auto* fr = heap_.alloc<FrameObj>();
+                    fr->proc = k->vm_frames_snap[i - 1].closure;
+                    fr->is_proc = true;
+                    combined.push_back(SCM::from_obj(fr));
+                }
+                for (SCM f : st->frames) combined.push_back(f);
+                st->frames.swap(combined);
+                for (size_t i = 0; i < st->frames.size(); ++i) {
+                    auto* fr = as_obj<FrameObj>(st->frames[i]);
+                    fr->prev = (i + 1 < st->frames.size()) ? st->frames[i + 1] : SCM_BOOL_F;
+                    fr->next = (i > 0) ? st->frames[i - 1] : SCM_BOOL_F;
+                }
+            }
+            return stk_scm;
         }
         return build_stack_from_cont(current_cont, a[0]);
     });

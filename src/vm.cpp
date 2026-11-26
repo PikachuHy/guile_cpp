@@ -118,6 +118,7 @@ void VM::init(void* stack_base, bool load_boot) {
         mark(subr_add); mark(subr_sub); mark(subr_mul); mark(subr_div);
 
         for (SCM r : permanent_roots) mark(r);
+        bytecode_mark_roots(mark);
 
         // Symbol intern table
         for (auto& [k, v] : symbol_table) {
@@ -233,6 +234,7 @@ void VM::init(void* stack_base, bool load_boot) {
     if (load_boot) {
         load_startup_files();
     }
+    init_bytecode_builtins();
 }
 
 } // namespace guile

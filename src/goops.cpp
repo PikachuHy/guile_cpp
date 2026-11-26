@@ -202,7 +202,12 @@ SCM goops_make_method_cache(SCM gf) {
 
 void clear_method_cache(SCM gf) {
     SCM cache = goops_make_method_cache(gf);
-    as_obj<StructObj>(gf)->entity_proc = cache;
+    auto* so = as_obj<StructObj>(gf);
+    so->entity_proc = cache;
+    so->gf_cache_tag = SCM_BOOL_F;
+    so->gf_cache_cls0 = SCM_BOOL_F;
+    so->gf_cache_cls1 = SCM_UNDEFINED;
+    so->gf_cache_clo = SCM_BOOL_F;
     set_raw_slot(gf, SI_GF_USED_BY, SCM_BOOL_F);
 }
 
@@ -1247,19 +1252,64 @@ SCM goops_class_of(SCM obj) {
 SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs) {
     auto& v = vm();
     if (!is_struct(gf)) v.wrong_type_arg("apply", 1, gf, "procedure");
+    auto* gso = as_obj<StructObj>(gf);
+    if (gso->gf_cache_tag == gso->entity_proc && is_closure(gso->gf_cache_clo)) [[likely]] {
+        if (nargs == 1 && gso->gf_cache_cls1.is_undefined() && is_struct(args[0])) {
+            SCM c0 = as_obj<StructObj>(args[0])->vtable;
+            if (c0 == gso->gf_cache_cls0 && (as_obj<StructObj>(c0)->vtable_flags & CLASSF_GOOPS_VALID)) [[likely]] {
+                return v.apply(gso->gf_cache_clo, args, 1);
+            }
+        } else if (nargs == 2 && is_struct(args[0]) && is_struct(args[1])) {
+            SCM c0 = as_obj<StructObj>(args[0])->vtable;
+            SCM c1 = as_obj<StructObj>(args[1])->vtable;
+            if (c0 == gso->gf_cache_cls0 && c1 == gso->gf_cache_cls1 &&
+                (as_obj<StructObj>(c0)->vtable_flags & CLASSF_GOOPS_VALID) &&
+                (as_obj<StructObj>(c1)->vtable_flags & CLASSF_GOOPS_VALID)) [[likely]] {
+                return v.apply(gso->gf_cache_clo, args, 2);
+            }
+        }
+    }
     SCM arg_list = v.list_n(args, nargs);
-    SCM cache = as_obj<StructObj>(gf)->entity_proc;
+    SCM cache = gso->entity_proc;
     SCM cmethod = mcache_compute_cmethod(gf, cache, arg_list);
     if (!is_pair(cmethod) || !is_pair(cdr(cmethod))) {
         return cmethod;
     }
     // cmethod is (ENV FORMALS . BODY)
-    SCM env = car(cmethod);
-    SCM code = cdr(cmethod);
-    SCM formals = car(code);
-    SCM body = cdr(code);
-    // Construct a temporary closure and apply it to arg_list (which memoize-method! may have mutated!)
-    SCM clo = v.make_closure(formals, body, env);
+    SCM clo = SCM_BOOL_F;
+    auto it = v.goops_cmethod_closures.find(cmethod);
+    if (it != v.goops_cmethod_closures.end()) {
+        clo = it->second;
+    } else {
+        SCM env = car(cmethod);
+        SCM code = cdr(cmethod);
+        SCM formals = car(code);
+        SCM body = cdr(code);
+        clo = v.make_closure(formals, body, env);
+        v.goops_cmethod_closures[cmethod] = clo;
+    }
+    // Populate monomorphic inline cache for 1-arg / 2-arg GOOPS instance dispatches!
+    if (is_pair(gso->entity_proc)) {
+        if (nargs == 1 && is_struct(args[0])) {
+            SCM c0 = as_obj<StructObj>(args[0])->vtable;
+            if (is_struct(c0) && (as_obj<StructObj>(c0)->vtable_flags & CLASSF_GOOPS_VALID)) {
+                gso->gf_cache_tag = gso->entity_proc;
+                gso->gf_cache_cls0 = c0;
+                gso->gf_cache_cls1 = SCM_UNDEFINED;
+                gso->gf_cache_clo = clo;
+            }
+        } else if (nargs == 2 && is_struct(args[0]) && is_struct(args[1])) {
+            SCM c0 = as_obj<StructObj>(args[0])->vtable;
+            SCM c1 = as_obj<StructObj>(args[1])->vtable;
+            if (is_struct(c0) && (as_obj<StructObj>(c0)->vtable_flags & CLASSF_GOOPS_VALID) &&
+                is_struct(c1) && (as_obj<StructObj>(c1)->vtable_flags & CLASSF_GOOPS_VALID)) {
+                gso->gf_cache_tag = gso->entity_proc;
+                gso->gf_cache_cls0 = c0;
+                gso->gf_cache_cls1 = c1;
+                gso->gf_cache_clo = clo;
+            }
+        }
+    }
     return v.apply_list(clo, arg_list);
 }
 

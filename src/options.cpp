@@ -264,6 +264,10 @@ void VM::init_options() {
             }
             counts[nm]++;
         }
+        if (heap_.pair_live() > 0) counts["pair"] += heap_.pair_live();
+        if (heap_.closure_live() > 0) counts["closure"] += heap_.closure_live();
+        if (heap_.var_live() > 0) counts["variable"] += heap_.var_live();
+        if (heap_.eval_closure_live() > 0) counts["eval-closure"] += heap_.eval_closure_live();
         SCM r = SCM_EOL;
         for (auto& [k, v] : counts) {
             r = cons(cons(make_string(k), make_uinteger(v)), r);

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "guile_cpp/scm.hpp"
-#include <unordered_set>
+#include <algorithm>
+#include <new>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -13,8 +15,118 @@ namespace guile {
 class VM;
 
 // ============================================================================
-// Garbage Collector / Heap
+// Garbage Collector / Heap (Slab Pools + Mark-Sweep)
 // ============================================================================
+
+inline constexpr uint8_t OBJ_FLAG_FREE = 0x80;
+
+template <typename T, size_t SlabCount>
+class SlabPool {
+public:
+    struct Slab {
+        alignas(T) uint8_t storage[sizeof(T) * SlabCount];
+        Slab* next = nullptr;
+    };
+    struct Range {
+        uintptr_t lo;
+        uintptr_t hi;
+    };
+
+    SlabPool() = default;
+    ~SlabPool() {
+        for (Slab* s = slabs_; s; ) {
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                for (size_t i = 0; i < SlabCount; ++i) {
+                    T* slot = reinterpret_cast<T*>(s->storage + i * sizeof(T));
+                    if ((slot->flags & OBJ_FLAG_FREE) == 0) slot->~T();
+                }
+            }
+            Slab* nxt = s->next;
+            delete s;
+            s = nxt;
+        }
+    }
+
+    SlabPool(const SlabPool&) = delete;
+    SlabPool& operator=(const SlabPool&) = delete;
+
+    void grow() {
+        auto* s = new Slab();
+        s->next = slabs_;
+        slabs_ = s;
+        uintptr_t lo = reinterpret_cast<uintptr_t>(s->storage);
+        uintptr_t hi = lo + sizeof(T) * SlabCount;
+        if (lo < min_addr_) min_addr_ = lo;
+        if (hi > max_addr_) max_addr_ = hi;
+        ranges_.push_back({lo, hi});
+        std::sort(ranges_.begin(), ranges_.end(), [](const Range& a, const Range& b) { return a.lo < b.lo; });
+        for (size_t i = SlabCount; i > 0; --i) {
+            T* slot = reinterpret_cast<T*>(s->storage + (i - 1) * sizeof(T));
+            slot->gc_mark = 0;
+            slot->flags = OBJ_FLAG_FREE;
+            slot->gc_next = free_list_;
+            free_list_ = slot;
+        }
+    }
+
+    template <typename... Args>
+    inline T* alloc(Args&&... args) {
+        if (!free_list_) [[unlikely]] grow();
+        T* slot = free_list_;
+        free_list_ = static_cast<T*>(slot->gc_next);
+        new (slot) T(std::forward<Args>(args)...);
+        ++live_;
+        return slot;
+    }
+
+    inline bool contains_live(uintptr_t ptr) const noexcept {
+        if (ptr < min_addr_ || ptr >= max_addr_) return false;
+        for (const auto& r : ranges_) {
+            if (ptr < r.lo) return false;
+            if (ptr < r.hi) {
+                if ((ptr - r.lo) % sizeof(T) != 0) return false;
+                auto* o = reinterpret_cast<const Obj*>(ptr);
+                return (o->flags & OBJ_FLAG_FREE) == 0;
+            }
+        }
+        return false;
+    }
+
+    size_t sweep() noexcept {
+        size_t freed = 0;
+        for (Slab* s = slabs_; s; s = s->next) {
+            uint8_t* base = s->storage;
+            for (size_t i = 0; i < SlabCount; ++i) {
+                T* slot = reinterpret_cast<T*>(base + i * sizeof(T));
+                if (slot->flags & OBJ_FLAG_FREE) continue;
+                if (slot->gc_mark) {
+                    slot->gc_mark = 0;
+                } else {
+                    if constexpr (!std::is_trivially_destructible_v<T>) {
+                        slot->~T();
+                    }
+                    slot->flags = OBJ_FLAG_FREE;
+                    slot->gc_mark = 0;
+                    slot->gc_next = free_list_;
+                    free_list_ = slot;
+                    --live_;
+                    ++freed;
+                }
+            }
+        }
+        return freed;
+    }
+
+    size_t live() const noexcept { return live_; }
+
+private:
+    Slab* slabs_ = nullptr;
+    T* free_list_ = nullptr;
+    size_t live_ = 0;
+    uintptr_t min_addr_ = UINTPTR_MAX;
+    uintptr_t max_addr_ = 0;
+    std::vector<Range> ranges_;
+};
 
 struct GcRootSpan {
     const SCM* data;
@@ -31,17 +143,41 @@ public:
     void* stack_base() const noexcept { return stack_base_; }
 
     template <typename T, typename... Args>
-    T* alloc(Args&&... args) {
-        if (gc_enabled_ && alloc_since_gc_ >= gc_threshold_) {
+    inline T* alloc(Args&&... args) {
+        if (gc_enabled_ && alloc_since_gc_ >= gc_threshold_) [[unlikely]] {
             collect();
         }
-        T* obj = new T(std::forward<Args>(args)...);
-        register_obj(obj);
-        return obj;
+        ++live_count_;
+        ++alloc_since_gc_;
+        ++total_allocated_;
+        if constexpr (std::is_same_v<T, PairObj>) {
+            return pair_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, ContFrameObj>) {
+            return cont_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, ClosureObj>) {
+            return closure_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, VariableObj>) {
+            return var_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, RealObj>) {
+            return real_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, FractionObj>) {
+            return frac_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, BignumObj>) {
+            return bignum_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, BoxObj>) {
+            return box_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, EvalClosureObj>) {
+            return eval_closure_pool_.alloc(std::forward<Args>(args)...);
+        } else {
+            T* obj = new T(std::forward<Args>(args)...);
+            obj->gc_next = head_;
+            head_ = obj;
+            return obj;
+        }
     }
 
     template <typename T, typename... Args>
-    SCM alloc_scm(Args&&... args) {
+    inline SCM alloc_scm(Args&&... args) {
         return SCM::from_obj(alloc<T>(std::forward<Args>(args)...));
     }
 
@@ -67,7 +203,12 @@ public:
     double gc_time_sec() const noexcept { return gc_time_sec_; }
     size_t gc_threshold() const noexcept { return gc_threshold_; }
 
-    // For iterating all live objects (e.g., port-for-each, gc-live-object-stats)
+    size_t pair_live() const noexcept { return pair_pool_.live(); }
+    size_t closure_live() const noexcept { return closure_pool_.live(); }
+    size_t var_live() const noexcept { return var_pool_.live(); }
+    size_t eval_closure_live() const noexcept { return eval_closure_pool_.live(); }
+
+    // For iterating non-slab live objects (ports, structs, symbols, hash tables, etc.)
     Obj* all_objects() const noexcept { return head_; }
 
     // Custom mark callback for VM internal tables
@@ -75,16 +216,26 @@ public:
     std::function<void()> after_gc_callback;
 
 private:
-    void register_obj(Obj* obj);
     void mark_scm(SCM x, std::vector<Obj*>& worklist);
     void trace_obj(Obj* obj, std::vector<Obj*>& worklist);
     void drain_worklist(std::vector<Obj*>& worklist);
     void process_guardians(std::vector<Obj*>& worklist);
     void clear_weak_refs();
     void sweep();
+    static void destroy_obj(Obj* cur);
 
     Obj* head_ = nullptr;
-    std::unordered_set<uintptr_t> live_set_;
+    SlabPool<PairObj, 4096> pair_pool_;
+    SlabPool<ContFrameObj, 2048> cont_pool_;
+    SlabPool<ClosureObj, 1024> closure_pool_;
+    SlabPool<VariableObj, 1024> var_pool_;
+    SlabPool<RealObj, 1024> real_pool_;
+    SlabPool<FractionObj, 1024> frac_pool_;
+    SlabPool<BignumObj, 1024> bignum_pool_;
+    SlabPool<BoxObj, 2048> box_pool_;
+    SlabPool<EvalClosureObj, 256> eval_closure_pool_;
+
+    std::vector<uintptr_t> non_slab_ptrs_;
     std::vector<SCM*> explicit_roots_;
     std::vector<SCM> permanent_roots_;
     GcRootSpan* root_spans_ = nullptr;
@@ -93,7 +244,7 @@ private:
     size_t live_count_ = 0;
     size_t alloc_since_gc_ = 0;
     size_t total_allocated_ = 0;
-    size_t gc_threshold_ = 65536;
+    size_t gc_threshold_ = 131072;
     size_t gc_times_ = 0;
     double gc_time_sec_ = 0.0;
     bool gc_enabled_ = true;
@@ -495,6 +646,26 @@ public:
     SCM subr_mul = SCM_BOOL_F;
     SCM subr_div = SCM_BOOL_F;
 
+    // Fast built-in flags for bytecode inline opcodes
+    static constexpr uint8_t VAR_FLAG_FAST_ARITH  = 0x01;
+    static constexpr uint8_t VAR_FLAG_FAST_CORE   = 0x02;
+    static constexpr uint8_t VAR_FLAG_FAST_CALLCC = 0x04;
+    bool fast_arith_ok = true;
+    bool fast_core_ok = true;
+    bool fast_callcc_ok = true;
+    int bc_vm_depth = 0;
+
+    inline void notify_var_mutated(VariableObj* var) noexcept {
+        if (var->flags & VAR_FLAG_FAST_ARITH)  fast_arith_ok = false;
+        if (var->flags & VAR_FLAG_FAST_CORE)   fast_core_ok = false;
+        if (var->flags & VAR_FLAG_FAST_CALLCC) fast_callcc_ok = false;
+    }
+
+    // Fast builtin VariableObj handles (populated after subsystem init)
+    std::unordered_map<SCM, uint8_t> fast_builtin_vars; // VariableObj raw bits -> FastOp tag
+    std::unordered_map<SCM, SCM> goops_cmethod_closures; // cmethod -> ClosureObj (cleared on GC)
+    void init_bytecode_builtins();
+
     std::vector<SCM> permanent_roots;
     SCM permanent_object(SCM x) { permanent_roots.push_back(x); return x; }
 
@@ -657,5 +828,13 @@ SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs);
 SCM build_stack_from_cont(SCM cont, SCM id = SCM_BOOL_F);
 void display_backtrace_impl(SCM stack, SCM port, int first = 0, int depth = -1);
 void display_error_impl(SCM stack, SCM port, SCM subr, SCM message, SCM args, SCM rest);
+void switch_dynwind_pub(SCM target_dw);
+
+// Bytecode Compiler & VM (bytecode.cpp)
+bool bytecode_should_compile(ClosureObj* cl) noexcept;
+bool bytecode_compile_closure(ClosureObj* cl);
+SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs);
+SCM bytecode_resume_continuation(ContinuationObj* k, SCM ret_val);
+void bytecode_mark_roots(std::function<void(SCM)>& mark);
 
 } // namespace guile

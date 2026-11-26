@@ -468,6 +468,35 @@ SCM scm_num_mul(SCM a, SCM b) {
         mpq_clear(qa); mpq_clear(qb); mpq_clear(qr);
         return res;
     }
+    if (is_bignum(a) && b.is_fixnum()) {
+        int64_t bv = b.to_fixnum();
+        if (bv == 0) return SCM::from_fixnum(0);
+        if (bv == 1) return a;
+        auto* out = vm().heap().alloc<BignumObj>();
+        mpz_mul_si(out->val, as_obj<BignumObj>(a)->val, static_cast<long>(bv));
+        if (mpz_fits_slong_p(out->val)) {
+            int64_t v64 = static_cast<int64_t>(mpz_get_si(out->val));
+            if (SCM::fits_fixnum(v64)) return SCM::from_fixnum(v64);
+        }
+        return SCM::from_obj(out);
+    }
+    if (a.is_fixnum() && is_bignum(b)) {
+        int64_t av = a.to_fixnum();
+        if (av == 0) return SCM::from_fixnum(0);
+        if (av == 1) return b;
+        auto* out = vm().heap().alloc<BignumObj>();
+        mpz_mul_si(out->val, as_obj<BignumObj>(b)->val, static_cast<long>(av));
+        if (mpz_fits_slong_p(out->val)) {
+            int64_t v64 = static_cast<int64_t>(mpz_get_si(out->val));
+            if (SCM::fits_fixnum(v64)) return SCM::from_fixnum(v64);
+        }
+        return SCM::from_obj(out);
+    }
+    if (is_bignum(a) && is_bignum(b)) {
+        auto* out = vm().heap().alloc<BignumObj>();
+        mpz_mul(out->val, as_obj<BignumObj>(a)->val, as_obj<BignumObj>(b)->val);
+        return SCM::from_obj(out);
+    }
     mpz_t za, zb, zr;
     mpz_init(za); mpz_init(zb); mpz_init(zr);
     scm_to_mpz(a, za, "*", 1);
@@ -1235,140 +1264,150 @@ void VM::init_numbers() {
         return SCM::from_bool(mpz_even_p(as_obj<BignumObj>(ex)->val) != 0);
     });
 
-    // Variadic arithmetic (primitive-generic capable)
+    // Variadic arithmetic (primitive-generic capable, raw_varargs = zero rest-list boxing!)
     subr_add = define_proc("+", 0, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        if (!is_pair(lst)) return SCM::from_fixnum(0);
-        SCM acc = car(lst);
+        if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
+            int64_t r;
+            if (!__builtin_add_overflow(a[0].to_fixnum(), a[1].to_fixnum(), &r) && SCM::fits_fixnum(r)) {
+                return SCM::from_fixnum(r);
+            }
+            return scm_num_add(a[0], a[1]);
+        }
+        if (nargs == 0) return SCM::from_fixnum(0);
+        SCM acc = a[0];
         if (!is_number(acc)) {
             if (as_obj<SubrObj>(subr_add)->generic.is_true()) {
-                SCM rest = cdr(lst);
-                if (!is_pair(rest)) return goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, &acc, 1);
-                SCM args[2] = {acc, car(rest)};
+                if (nargs == 1) return goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, &acc, 1);
+                SCM args[2] = {acc, a[1]};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, args, 2);
-                rest = cdr(rest);
-                while (is_pair(rest)) {
-                    SCM a2[2] = {acc, car(rest)};
+                for (size_t i = 2; i < nargs; ++i) {
+                    SCM a2[2] = {acc, a[i]};
                     acc = goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, a2, 2);
-                    rest = cdr(rest);
                 }
                 return acc;
             }
             wrong_type_arg("+", 1, acc, "number");
         }
-        lst = cdr(lst);
-        while (is_pair(lst)) {
-            SCM cur = car(lst);
+        for (size_t i = 1; i < nargs; ++i) {
+            SCM cur = a[i];
             if (!is_number(cur) && as_obj<SubrObj>(subr_add)->generic.is_true()) {
                 SCM args[2] = {acc, cur};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, args, 2);
             } else {
                 acc = scm_num_add(acc, cur);
             }
-            lst = cdr(lst);
         }
         return acc;
     });
     as_obj<SubrObj>(subr_add)->generic_capable = true;
+    as_obj<SubrObj>(subr_add)->raw_varargs = true;
 
     subr_sub = define_proc("-", 1, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
-        SCM rest = nargs > 1 ? a[1] : SCM_EOL;
-        if (rest.is_null()) {
+        if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
+            int64_t r;
+            if (!__builtin_sub_overflow(a[0].to_fixnum(), a[1].to_fixnum(), &r) && SCM::fits_fixnum(r)) {
+                return SCM::from_fixnum(r);
+            }
+            return scm_num_sub(a[0], a[1]);
+        }
+        if (nargs == 1) {
             if (!is_number(a[0]) && as_obj<SubrObj>(subr_sub)->generic.is_true()) {
                 return goops_apply_generic(as_obj<SubrObj>(subr_sub)->generic, a, 1);
             }
             return scm_num_neg(a[0]);
         }
         SCM acc = a[0];
-        while (is_pair(rest)) {
-            SCM cur = car(rest);
+        for (size_t i = 1; i < nargs; ++i) {
+            SCM cur = a[i];
             if ((!is_number(acc) || !is_number(cur)) && as_obj<SubrObj>(subr_sub)->generic.is_true()) {
                 SCM args[2] = {acc, cur};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_sub)->generic, args, 2);
             } else {
                 acc = scm_num_sub(acc, cur);
             }
-            rest = cdr(rest);
         }
         return acc;
     });
     as_obj<SubrObj>(subr_sub)->generic_capable = true;
+    as_obj<SubrObj>(subr_sub)->raw_varargs = true;
 
     subr_mul = define_proc("*", 0, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        if (!is_pair(lst)) return SCM::from_fixnum(1);
-        SCM acc = car(lst);
+        if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
+            int64_t r;
+            if (!__builtin_mul_overflow(a[0].to_fixnum(), a[1].to_fixnum(), &r) && SCM::fits_fixnum(r)) {
+                return SCM::from_fixnum(r);
+            }
+            return scm_num_mul(a[0], a[1]);
+        }
+        if (nargs == 0) return SCM::from_fixnum(1);
+        SCM acc = a[0];
         if (!is_number(acc)) {
             if (as_obj<SubrObj>(subr_mul)->generic.is_true()) {
-                SCM rest = cdr(lst);
-                if (!is_pair(rest)) return goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, &acc, 1);
-                SCM args[2] = {acc, car(rest)};
+                if (nargs == 1) return goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, &acc, 1);
+                SCM args[2] = {acc, a[1]};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, args, 2);
-                rest = cdr(rest);
-                while (is_pair(rest)) {
-                    SCM a2[2] = {acc, car(rest)};
+                for (size_t i = 2; i < nargs; ++i) {
+                    SCM a2[2] = {acc, a[i]};
                     acc = goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, a2, 2);
-                    rest = cdr(rest);
                 }
                 return acc;
             }
             wrong_type_arg("*", 1, acc, "number");
         }
-        lst = cdr(lst);
-        while (is_pair(lst)) {
-            SCM cur = car(lst);
+        for (size_t i = 1; i < nargs; ++i) {
+            SCM cur = a[i];
             if (!is_number(cur) && as_obj<SubrObj>(subr_mul)->generic.is_true()) {
                 SCM args[2] = {acc, cur};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, args, 2);
             } else {
                 acc = scm_num_mul(acc, cur);
             }
-            lst = cdr(lst);
         }
         return acc;
     });
     as_obj<SubrObj>(subr_mul)->generic_capable = true;
+    as_obj<SubrObj>(subr_mul)->raw_varargs = true;
 
     subr_div = define_proc("/", 1, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
-        SCM rest = nargs > 1 ? a[1] : SCM_EOL;
-        if (rest.is_null()) {
+        if (nargs == 1) {
             if (!is_number(a[0]) && as_obj<SubrObj>(subr_div)->generic.is_true()) {
                 return goops_apply_generic(as_obj<SubrObj>(subr_div)->generic, a, 1);
             }
             return scm_num_div(SCM::from_fixnum(1), a[0]);
         }
         SCM acc = a[0];
-        while (is_pair(rest)) {
-            SCM cur = car(rest);
+        for (size_t i = 1; i < nargs; ++i) {
+            SCM cur = a[i];
             if ((!is_number(acc) || !is_number(cur)) && as_obj<SubrObj>(subr_div)->generic.is_true()) {
                 SCM args[2] = {acc, cur};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_div)->generic, args, 2);
             } else {
                 acc = scm_num_div(acc, cur);
             }
-            rest = cdr(rest);
         }
         return acc;
     });
     as_obj<SubrObj>(subr_div)->generic_capable = true;
+    as_obj<SubrObj>(subr_div)->raw_varargs = true;
 
     define_proc("1+", 1, 0, false, [](const SCM* a, size_t) -> SCM { return scm_num_add(a[0], SCM::from_fixnum(1)); });
     define_proc("1-", 1, 0, false, [](const SCM* a, size_t) -> SCM { return scm_num_sub(a[0], SCM::from_fixnum(1)); });
 
-    // Comparisons (primitive-generic capable)
+    // Comparisons (primitive-generic capable, raw_varargs)
     subr_num_eq = define_proc("=", 0, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        if (!is_pair(lst)) return SCM_BOOL_T;
-        SCM prev = car(lst);
-        lst = cdr(lst);
-        if (!is_pair(lst)) {
+        if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
+            return SCM::from_bool(a[0] == a[1]);
+        }
+        if (nargs == 0) return SCM_BOOL_T;
+        SCM prev = a[0];
+        if (nargs == 1) {
             if (!is_number(prev) && !as_obj<SubrObj>(subr_num_eq)->generic.is_true()) {
                 wrong_type_arg("=", 1, prev, "number");
             }
             return SCM_BOOL_T;
         }
-        while (is_pair(lst)) {
-            SCM cur = car(lst);
+        for (size_t i = 1; i < nargs; ++i) {
+            SCM cur = a[i];
             if ((!is_number(prev) || !is_number(cur)) && as_obj<SubrObj>(subr_num_eq)->generic.is_true()) {
                 SCM args[2] = {prev, cur};
                 if (goops_apply_generic(as_obj<SubrObj>(subr_num_eq)->generic, args, 2).is_false()) return SCM_BOOL_F;
@@ -1376,26 +1415,28 @@ void VM::init_numbers() {
                 if (!scm_num_eq(prev, cur)) return SCM_BOOL_F;
             }
             prev = cur;
-            lst = cdr(lst);
         }
         return SCM_BOOL_T;
     });
     as_obj<SubrObj>(subr_num_eq)->generic_capable = true;
+    as_obj<SubrObj>(subr_num_eq)->raw_varargs = true;
 
     auto reg_ord = [this](const char* name, SCM& slot, auto pred) {
         slot = define_proc(name, 0, 0, true, [this, name, &slot, pred](const SCM* a, size_t nargs) -> SCM {
-            SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-            if (!is_pair(lst)) return SCM_BOOL_T;
-            SCM prev = car(lst);
-            lst = cdr(lst);
-            if (!is_pair(lst)) {
+            if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
+                int64_t x = a[0].to_fixnum(), y = a[1].to_fixnum();
+                return SCM::from_bool(pred(x < y ? -1 : (x > y ? 1 : 0)));
+            }
+            if (nargs == 0) return SCM_BOOL_T;
+            SCM prev = a[0];
+            if (nargs == 1) {
                 if (!is_real_number(prev) && !as_obj<SubrObj>(slot)->generic.is_true()) {
                     wrong_type_arg(name, 1, prev, "real");
                 }
                 return SCM_BOOL_T;
             }
-            while (is_pair(lst)) {
-                SCM cur = car(lst);
+            for (size_t i = 1; i < nargs; ++i) {
+                SCM cur = a[i];
                 if ((!is_real_number(prev) || !is_real_number(cur)) && as_obj<SubrObj>(slot)->generic.is_true()) {
                     SCM args[2] = {prev, cur};
                     if (goops_apply_generic(as_obj<SubrObj>(slot)->generic, args, 2).is_false()) return SCM_BOOL_F;
@@ -1404,11 +1445,11 @@ void VM::init_numbers() {
                     if (c == 2 || !pred(c)) return SCM_BOOL_F;
                 }
                 prev = cur;
-                lst = cdr(lst);
             }
             return SCM_BOOL_T;
         });
         as_obj<SubrObj>(slot)->generic_capable = true;
+        as_obj<SubrObj>(slot)->raw_varargs = true;
     };
     reg_ord("<",  subr_num_lt, [](int c) { return c < 0; });
     reg_ord("<=", subr_num_le, [](int c) { return c <= 0; });

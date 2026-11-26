@@ -6,24 +6,67 @@
 
 namespace guile {
 
+void Heap::destroy_obj(Obj* cur) {
+    switch (cur->tag) {
+    case ObjTag::Pair: delete static_cast<PairObj*>(cur); break;
+    case ObjTag::Symbol: delete static_cast<SymbolObj*>(cur); break;
+    case ObjTag::Keyword: delete static_cast<KeywordObj*>(cur); break;
+    case ObjTag::String: delete static_cast<StringObj*>(cur); break;
+    case ObjTag::Vector: delete static_cast<VectorObj*>(cur); break;
+    case ObjTag::WeakVector: delete static_cast<WeakVectorObj*>(cur); break;
+    case ObjTag::Bignum: delete static_cast<BignumObj*>(cur); break;
+    case ObjTag::Fraction: delete static_cast<FractionObj*>(cur); break;
+    case ObjTag::Real: delete static_cast<RealObj*>(cur); break;
+    case ObjTag::Complex: delete static_cast<ComplexObj*>(cur); break;
+    case ObjTag::Subr: delete static_cast<SubrObj*>(cur); break;
+    case ObjTag::Closure: delete static_cast<ClosureObj*>(cur); break;
+    case ObjTag::Macro: delete static_cast<MacroObj*>(cur); break;
+    case ObjTag::Variable: delete static_cast<VariableObj*>(cur); break;
+    case ObjTag::Port: delete static_cast<PortObj*>(cur); break;
+    case ObjTag::Fluid: delete static_cast<FluidObj*>(cur); break;
+    case ObjTag::DynamicState: delete static_cast<DynamicStateObj*>(cur); break;
+    case ObjTag::HashTable: delete static_cast<HashTableObj*>(cur); break;
+    case ObjTag::Struct: delete static_cast<StructObj*>(cur); break;
+    case ObjTag::Continuation: delete static_cast<ContinuationObj*>(cur); break;
+    case ObjTag::ContFrame: delete static_cast<ContFrameObj*>(cur); break;
+    case ObjTag::DynWind: delete static_cast<DynWindObj*>(cur); break;
+    case ObjTag::Promise: delete static_cast<PromiseObj*>(cur); break;
+    case ObjTag::Values: delete static_cast<ValuesObj*>(cur); break;
+    case ObjTag::Hook: delete static_cast<HookObj*>(cur); break;
+    case ObjTag::Guardian: delete static_cast<GuardianObj*>(cur); break;
+    case ObjTag::Arbiter: delete static_cast<ArbiterObj*>(cur); break;
+    case ObjTag::RandomState: delete static_cast<RandomStateObj*>(cur); break;
+    case ObjTag::Regexp: delete static_cast<RegexpObj*>(cur); break;
+    case ObjTag::Dir: delete static_cast<DirObj*>(cur); break;
+    case ObjTag::UniformVector: delete static_cast<UniformVectorObj*>(cur); break;
+    case ObjTag::BitVector: delete static_cast<BitVectorObj*>(cur); break;
+    case ObjTag::Array: delete static_cast<ArrayObj*>(cur); break;
+    case ObjTag::CharSet: delete static_cast<CharSetObj*>(cur); break;
+    case ObjTag::ProcWithSetter: delete static_cast<ProcWithSetterObj*>(cur); break;
+    case ObjTag::EvalClosure: delete static_cast<EvalClosureObj*>(cur); break;
+    case ObjTag::Smob: delete static_cast<SmobObj*>(cur); break;
+    case ObjTag::Stack: delete static_cast<StackObj*>(cur); break;
+    case ObjTag::Frame: delete static_cast<FrameObj*>(cur); break;
+    case ObjTag::Environment: delete static_cast<EnvironmentObj*>(cur); break;
+    case ObjTag::Observer: delete static_cast<ObserverObj*>(cur); break;
+    case ObjTag::Mutex: delete static_cast<MutexObj*>(cur); break;
+    case ObjTag::CondVar: delete static_cast<CondVarObj*>(cur); break;
+    case ObjTag::Thread: delete static_cast<ThreadObj*>(cur); break;
+    case ObjTag::DynamicLib: delete static_cast<DynamicLibObj*>(cur); break;
+    case ObjTag::Async: delete static_cast<AsyncObj*>(cur); break;
+    case ObjTag::Box: delete static_cast<BoxObj*>(cur); break;
+    case ObjTag::Bytecode: delete static_cast<BytecodeObj*>(cur); break;
+    }
+}
+
 Heap::~Heap() {
     Obj* cur = head_;
     while (cur) {
         Obj* nxt = cur->gc_next;
-        delete cur;
+        destroy_obj(cur);
         cur = nxt;
     }
     head_ = nullptr;
-    live_set_.clear();
-}
-
-void Heap::register_obj(Obj* obj) {
-    obj->gc_next = head_;
-    head_ = obj;
-    live_set_.insert(reinterpret_cast<uintptr_t>(obj));
-    ++live_count_;
-    ++alloc_since_gc_;
-    ++total_allocated_;
 }
 
 void Heap::add_root(SCM* slot) {
@@ -127,6 +170,24 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
         mark_scm(c->body, worklist);
         mark_scm(c->env, worklist);
         mark_scm(c->props, worklist);
+        mark_scm(c->bytecode, worklist);
+        mark_scm(c->upvals, worklist);
+        break;
+    }
+    case ObjTag::Box: {
+        auto* b = static_cast<BoxObj*>(obj);
+        mark_scm(b->val, worklist);
+        break;
+    }
+    case ObjTag::Bytecode: {
+        auto* bc = static_cast<BytecodeObj*>(obj);
+        mark_scm(bc->eval_closure, worklist);
+        mark_scm(bc->source_formals, worklist);
+        mark_scm(bc->source_body, worklist);
+        for (SCM v : bc->consts) mark_scm(v, worklist);
+        for (SCM v : bc->globals) mark_scm(v, worklist);
+        for (SCM v : bc->global_syms) mark_scm(v, worklist);
+        for (SCM v : bc->upval_syms) mark_scm(v, worklist);
         break;
     }
     case ObjTag::Macro: {
@@ -189,6 +250,10 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
         mark_scm(st->vtable, worklist);
         mark_scm(st->entity_proc, worklist);
         mark_scm(st->entity_setter, worklist);
+        mark_scm(st->gf_cache_tag, worklist);
+        mark_scm(st->gf_cache_cls0, worklist);
+        mark_scm(st->gf_cache_cls1, worklist);
+        mark_scm(st->gf_cache_clo, worklist);
         // Trace pointer ('p') and self ('s') slots according to layout
         if (is_struct(st->vtable)) {
             auto* vt = as_obj<StructObj>(st->vtable);
@@ -222,6 +287,11 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
         auto* k = static_cast<ContinuationObj*>(obj);
         mark_scm(k->cont_frame, worklist);
         mark_scm(k->dynwind_chain, worklist);
+        for (SCM v : k->vm_stack_snap) mark_scm(v, worklist);
+        for (const auto& f : k->vm_frames_snap) {
+            mark_scm(f.closure, worklist);
+            mark_scm(f.bytecode, worklist);
+        }
         break;
     }
     case ObjTag::ContFrame: {
@@ -505,6 +575,19 @@ void Heap::clear_weak_refs() {
 }
 
 void Heap::sweep() {
+    size_t freed = 0;
+    freed += pair_pool_.sweep();
+    vm().goops_cmethod_closures.clear();
+
+    freed += cont_pool_.sweep();
+    freed += closure_pool_.sweep();
+    freed += var_pool_.sweep();
+    freed += real_pool_.sweep();
+    freed += frac_pool_.sweep();
+    freed += bignum_pool_.sweep();
+    freed += box_pool_.sweep();
+    freed += eval_closure_pool_.sweep();
+
     Obj** pp = &head_;
     while (*pp) {
         Obj* cur = *pp;
@@ -513,16 +596,17 @@ void Heap::sweep() {
             pp = &cur->gc_next;
         } else {
             *pp = cur->gc_next;
-            live_set_.erase(reinterpret_cast<uintptr_t>(cur));
             if (cur->tag == ObjTag::Smob) {
                 auto* sm = static_cast<SmobObj*>(cur);
                 auto& info = vm().smob_info(sm->smob_type);
                 if (info.free_fn) info.free_fn(SCM::from_obj(sm));
             }
-            delete cur;
-            --live_count_;
+            destroy_obj(cur);
+            ++freed;
         }
     }
+    if (freed <= live_count_) live_count_ -= freed;
+    else live_count_ = 0;
 }
 
 __attribute__((noinline))
@@ -532,7 +616,32 @@ void Heap::collect() {
     auto t0 = std::chrono::steady_clock::now();
 
     std::vector<Obj*> worklist;
-    worklist.reserve(1024);
+    worklist.reserve(2048);
+
+    // Build sorted address table for non-slab objects once per GC
+    non_slab_ptrs_.clear();
+    for (Obj* cur = head_; cur; cur = cur->gc_next) {
+        non_slab_ptrs_.push_back(reinterpret_cast<uintptr_t>(cur));
+    }
+    std::sort(non_slab_ptrs_.begin(), non_slab_ptrs_.end());
+    uintptr_t ns_lo = non_slab_ptrs_.empty() ? UINTPTR_MAX : non_slab_ptrs_.front();
+    uintptr_t ns_hi = non_slab_ptrs_.empty() ? 0 : non_slab_ptrs_.back();
+
+    auto is_valid_heap_ptr = [&](uintptr_t w) noexcept -> bool {
+        if (pair_pool_.contains_live(w)) return true;
+        if (cont_pool_.contains_live(w)) return true;
+        if (closure_pool_.contains_live(w)) return true;
+        if (var_pool_.contains_live(w)) return true;
+        if (real_pool_.contains_live(w)) return true;
+        if (frac_pool_.contains_live(w)) return true;
+        if (bignum_pool_.contains_live(w)) return true;
+        if (box_pool_.contains_live(w)) return true;
+        if (eval_closure_pool_.contains_live(w)) return true;
+        if (w >= ns_lo && w <= ns_hi) {
+            return std::binary_search(non_slab_ptrs_.begin(), non_slab_ptrs_.end(), w);
+        }
+        return false;
+    };
 
     // 1. Spill callee-saved registers onto the stack and conservatively scan [sp, stack_base]
     jmp_buf regs;
@@ -542,7 +651,7 @@ void Heap::collect() {
         if (lo > hi) std::swap(lo, hi);
         for (const uintptr_t* p = lo; p < hi; ++p) {
             uintptr_t w = *p;
-            if (w != 0 && (w & 7ULL) == 0 && live_set_.find(w) != live_set_.end()) {
+            if (w != 0 && (w & 7ULL) == 0 && is_valid_heap_ptr(w)) {
                 mark_scm(SCM(w), worklist);
             }
         }
@@ -596,9 +705,9 @@ void Heap::collect() {
     // 7. Sweep unmarked objects
     sweep();
 
-    // 8. Adjust threshold dynamically (2x live count, minimum 32768)
+    // 8. Adjust threshold dynamically (2x live count, minimum 131072)
     alloc_since_gc_ = 0;
-    gc_threshold_ = std::max<size_t>(32768, live_count_ * 2);
+    gc_threshold_ = std::max<size_t>(131072, live_count_ * 2);
     ++gc_times_;
 
     auto t1 = std::chrono::steady_clock::now();

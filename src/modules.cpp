@@ -204,7 +204,9 @@ void VM::init_modules() {
     });
     define_proc("variable-set!", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_variable(a[0])) wrong_type_arg("variable-set!", 1, a[0], "variable");
-        as_obj<VariableObj>(a[0])->value = a[1];
+        auto* var = as_obj<VariableObj>(a[0]);
+        var->value = a[1];
+        notify_var_mutated(var);
         return SCM_UNSPECIFIED;
     });
 

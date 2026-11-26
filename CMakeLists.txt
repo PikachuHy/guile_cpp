@@ -17,6 +17,7 @@ if(NOT GMP_INCLUDE_DIR OR NOT GMP_LIBRARY)
 endif()
 
 add_compile_options(
+    -O3
     -Wall -Wextra
     -Wno-unused-parameter
     -Wno-missing-field-initializers
@@ -42,6 +43,7 @@ set(GUILE_CPP_SOURCES
     src/fluids.cpp
     src/modules.cpp
     src/eval.cpp
+    src/bytecode.cpp
     src/load.cpp
     src/options.cpp
     src/posix.cpp
