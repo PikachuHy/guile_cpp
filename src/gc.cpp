@@ -192,6 +192,7 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
         for (SCM v : bc->globals) mark_scm(v, worklist);
         for (SCM v : bc->global_syms) mark_scm(v, worklist);
         for (SCM v : bc->upval_syms) mark_scm(v, worklist);
+        for (SCM v : bc->upval_known_bc) mark_scm(v, worklist);
         break;
     }
     case ObjTag::Macro: {

@@ -351,19 +351,29 @@ struct BytecodeObj : Obj {
     std::vector<uint32_t> upval_descs; // (is_local << 16) | slot_index
     std::vector<SCM> upval_syms;  // SymbolObj* for procedure-environment reconstruction
     std::vector<uint8_t> upval_kinds; // 0=Val, 1=Box, 2=CellCar, 3=CellCdr
+    std::vector<SCM> upval_known_bc;  // BytecodeObj* for immutable all-lambda letrec boxes, else SCM_BOOL_F
+    void* jit_code = nullptr;     // Compiled native ARM64 ext_entry pointer (or nullptr)
+    void* jit_code_int = nullptr; // Compiled native ARM64 int_entry pointer (or nullptr)
+    uint64_t jit_epoch = 0;       // VM::jit_epoch when compiled
+    uint32_t jit_calls = 0;       // Hotness counter (0xFFFFFFFFu = declined)
     BytecodeObj() : Obj(ObjTag::Bytecode) {}
 };
 
 struct ClosureObj : Obj {
-    static constexpr size_t INLINE_UPVAL_CAP = 4;
+    static constexpr size_t INLINE_UPVAL_CAP = 8;
+    // Shared prefix layout with JIT nursery JitClosure:
+    //   +0:  Obj::gc_next
+    //   +8:  Obj::tag, gc_mark, flags, extra
+    //   +16: bytecode
+    //   +24: inline_upvals[0..INLINE_UPVAL_CAP-1]
+    SCM bytecode = SCM_BOOL_F; // BytecodeObj*, SCM_BOOL_F = uncompiled, SCM_BOOL_T = CEK fallback
+    SCM inline_upvals[INLINE_UPVAL_CAP];
     SCM formals;   // e.g. (a b . rest) or sym or ()
     SCM body;      // list of body expressions
     SCM env;       // lexical environment: ((vars . vals) ... . (eval-closure))
     SCM props = SCM_EOL;
-    SCM bytecode = SCM_BOOL_F; // BytecodeObj*, SCM_BOOL_F = uncompiled, SCM_BOOL_T = CEK fallback
     SCM upvals = SCM_BOOL_F;   // VectorObj of captured values/boxes when > INLINE_UPVAL_CAP, else SCM_BOOL_F
     uint8_t inline_upval_cnt = 0;
-    SCM inline_upvals[INLINE_UPVAL_CAP];
 
     ClosureObj(SCM f, SCM b, SCM e) noexcept
         : Obj(ObjTag::Closure), formals(f), body(b), env(e) {}

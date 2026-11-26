@@ -8,7 +8,8 @@ A **C++20** rewrite of **GNU Guile 1.8.8** (`libguile` + `guile` CLI). It boots 
 |---|---|---|
 | **Tagged Value Representation** | `include/guile_cpp/scm.hpp` | 64-bit tagged `SCM` values (61-bit signed fixnums, booleans, characters, EOF, EOL, unspecified, undefined, heap pointers). |
 | **Slab Allocator & Mark-and-Sweep GC** | `include/guile_cpp/vm.hpp`, `src/gc.cpp` | Contiguous `SlabPool` freelist allocators (no vtable overhead on `Obj`) for pairs, continuation frames, closures, variables, numbers, boxes, and eval closures; conservative C++ stack scanning + precise bytecode VM stack/frame roots, ephemeron-style weak tables & weak vectors, guardians, weak environment observers, `after-gc-hook`, and `gc-stats` / `gc-live-object-stats`. |
-| **Tiered Bytecode Compiler & Computed-Goto VM** | `src/bytecode.cpp` | 32-bit fixed-width bytecode compiler with persistent flat value/frame stacks, computed-goto dispatch, zero-allocation named-`let`/`do` loops, fused loop super-instructions, depth-1 `quasiquote`/`case`, inline-cached globals, native `call/cc` VM stack snapshotting, native `apply`/`map`/`for-each`, guarded inlined arithmetic/core/vector/struct/hash opcodes, and tiered compilation threshold for one-shot thunks. |
+| **Tiered Bytecode Compiler & Computed-Goto VM** | `src/bytecode.cpp`, `include/guile_cpp/bytecode_ops.hpp` | 32-bit fixed-width bytecode compiler with persistent flat value/frame stacks, computed-goto dispatch, zero-allocation named-`let`/`do` loops, fused loop super-instructions, depth-1 `quasiquote`/`case`, inline-cached globals, inline closure upvalues (`inline_upvals[4]`), native `call/cc` & `dynamic-wind` VM opcodes, native `apply`/`map`/`for-each`, guarded inlined arithmetic/core/vector/struct/hash opcodes, and tiered compilation threshold for one-shot thunks. |
+| **ARM64 Native JIT Compiler** | `src/jit_arm64.cpp` | Tier-2 macOS/Apple Silicon ARM64 bytecode-to-native cluster JIT compiler (`MAP_JIT` W^X arena): CFG abstract-stack verification, zero-frame leaf/pure-tail-call mode (`x0..x5, x7..x14`) + frame mode with shrink-wrapped leaf early-exit, closed 2×2 MB exact Cheney copying closure nursery with bump-pointer allocation (`x26`/`x27`) and automatic heap promotion for escaping closures, PC-relative literal pool & pairwise `stp` closure init, intra-basic-block copy propagation + parallel-move tail-calls, direct cluster & `letrec` calls, 9-instruction `ldp` indirect closure dispatch, direct tagged 62-bit fixnum arithmetic/comparisons with exact `b.vs`/128-bit `smulh` overflow bailouts, and seamless bytecode VM fallback. |
 | **CEK Evaluator & Continuations** | `src/eval.cpp`, `src/fluids.cpp` | Heap-allocated continuation frames (`ContFrameObj` with inline `SmallScmVec`) providing guaranteed O(1)-stack tail recursion, full multi-shot `call/cc`, `dynamic-wind` with LCA unwinding/rewinding, `catch`/`lazy-catch`/`with-throw-handler`, fluids & dynamic states, multiple `values`, R5RS + SRFI-61 `cond`, internal `define` -> `letrec`, `defmacro` + `syntax-case` (`ice-9/syncase`), and debug stack/backtrace capture. |
 | **Full Numeric Tower** | `src/numbers.cpp` | Fixnums, GMP arbitrary-precision bignums (with single-limb `mpz_mul_si` fast path and raw-varargs primitives), exact rational fractions, IEEE 754 doubles (including `±inf.0`, `+nan.0`, signed zeros, exact round-to-nearest-even `mpz`/`fraction` -> `double` conversion), complex numbers, exact continued-fraction `rationalize`, bases 2–36, bitwise ops, and `modulo-expt`. |
 | **GOOPS Object System** | `src/goops.cpp`, `src/struct.cpp` | Full C++ runtime backing `(oop goops)`: 26-slot class layout, metaclasses, entities/operators, monomorphic 1/2-arg inline generic dispatch cache + `cmethod` closure cache, method cache Format #1 & #2 dispatch, `memoize-method!`, `%modify-instance` / `%modify-class` live class redefinition, `change-class`, active/composite slots, and primitive-generic dispatch. |
@@ -18,7 +19,7 @@ A **C++20** rewrite of **GNU Guile 1.8.8** (`libguile` + `guile` CLI). It boots 
 | **POSIX, Regex, Time, Sockets & Random** | `src/posix.cpp`, `src/regex.cpp`, `src/stime.cpp`, `src/socket.cpp`, `src/random.cpp` | Filesystem, process/fork/exec/waitpid, signals (`sigaction`), pipes, POSIX regex, `strftime`/`strptime`/`localtime`/`mktime` with timezone support, IPv4/IPv6/Unix sockets & address vectors, and RNG states. |
 | **CLI & VM Driver** | `src/main.cpp`, `src/vm.cpp`, `src/options.cpp`, `src/error.cpp`, `src/misc.cpp` | Standard Guile 1.8 CLI (`-s`, `-c`, `-e`, `-l`, `-L`, `-q`, `--use-srfi`, `--debug`, `-v`, `-h`, interactive REPL). |
 
-Total codebase: ~24,250 lines of C++20 across 35 source files and 3 headers, compiling cleanly with `-O3 -Wall -Wextra` and **0 compiler warnings**.
+Total codebase: ~25,600 lines of C++20 across 36 source files and 4 headers, compiling cleanly with `-O3 -Wall -Wextra` and **0 compiler warnings**.
 
 ## Building
 
@@ -63,7 +64,7 @@ This produces:
 ./build/guile_cpp_tests
 ```
 
-- **39 / 39 passed, 0 failed**: covers fixnum/bignum/fraction/complex arithmetic, IEEE 754 rounding, 100k-iteration proper tail recursion, multi-shot `call/cc` + `dynamic-wind`, `catch`/`throw`, `values`, fluids, structs, hash tables, regex, ports, booting `ice-9/boot-9.scm`, `defmacro`, modules, `format`, SRFI-61 `cond`, first-class environments, GOOPS classes/generics/class-redefinition, IPv6 socket helpers, and 200k-object GC stress testing.
+- **47 / 47 passed, 0 failed**: covers fixnum/bignum/fraction/complex arithmetic, IEEE 754 rounding, 100k-iteration proper tail recursion, multi-shot `call/cc` + `dynamic-wind`, `catch`/`throw`, `values`, fluids, structs, hash tables, regex, ports, booting `ice-9/boot-9.scm`, `defmacro`, modules, `format`, SRFI-61 `cond`, first-class environments, GOOPS classes/generics/class-redefinition, IPv6 socket helpers, 200k-object GC stress testing, and ARM64 JIT correctness/bailout/CPS/Cheney-nursery/escaping-closure-promotion/epoch-invalidation tests.
 
 ### 2. Official GNU Guile 1.8.8 Scheme Test Suite (`test-suite/tests/*.test`)
 
@@ -96,3 +97,15 @@ Measured on Apple Silicon (arm64, macOS, Clang `-O3`) using median of 5–15 war
 | `call/cc(20k)` (continuation capture & invoke) | 145.84 ms | **1.68 ms** | **86.76x** |
 | `goops-dispatch(20k)` (60k generic method calls) | 2.20 ms | **1.17 ms** | **1.87x** |
 | Official test suite (`numbers` + `srfi-1` + `goops`) | 179.68 ms | **178.95 ms** | **1.00x** |
+
+### Script Benchmarks (`benchmarks/*.scm`, vs Guile 1.8.8 & Chez Scheme)
+
+| Benchmark | Reference | `guile_cpp` (C++20 + ARM64 JIT) | Speedup |
+|---|---|---:|---:|
+| `benchmarks/tak.scm` (`tak 30 21 10`) | **Chez Scheme**: 450.74 ms (Guile 1.8.8: 23,924 ms) | **252.30 ms** (min 249.69 ms) | **1.79x vs Chez** (**94.8x vs Guile 1.8.8**) |
+| `benchmarks/cpstak.scm` (`cpstak 29 20 10`) | **Chez Scheme**: 179.90 ms (Guile 1.8.8: 10,442 ms) | **138.00 ms** (min 132.98 ms) | **1.30x vs Chez** (**75.7x vs Guile 1.8.8**) |
+| `benchmarks/dynamic.scm` | Guile 1.8.8: 1,589.52 ms | **46.50 ms** | **34.2x** |
+| `benchmarks/sieve.scm` | Guile 1.8.8: 1,286.68 ms | **149.50 ms** | **8.6x** |
+| `benchmarks/nqueens.scm` | Guile 1.8.8: 7,088.86 ms | **1,736.23 ms** | **4.1x** |
+| `benchmarks/spectral-norm.scm` | Guile 1.8.8: 100.58 ms | **60.16 ms** | **1.67x** |
+| `benchmarks/boyer.scm` | Guile 1.8.8: Stack overflow | **17.91 ms** | — |

@@ -44,6 +44,7 @@ set(GUILE_CPP_SOURCES
     src/modules.cpp
     src/eval.cpp
     src/bytecode.cpp
+    src/jit_arm64.cpp
     src/load.cpp
     src/options.cpp
     src/posix.cpp

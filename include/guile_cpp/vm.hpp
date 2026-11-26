@@ -19,6 +19,7 @@ class VM;
 // ============================================================================
 
 inline constexpr uint8_t OBJ_FLAG_FREE = 0x80;
+inline constexpr uint8_t OBJ_FLAG_JIT_CLOSURE = 0x02;
 
 template <typename T, size_t SlabCount>
 class SlabPool {
@@ -656,15 +657,18 @@ public:
     static constexpr uint8_t VAR_FLAG_FAST_ARITH  = 0x01;
     static constexpr uint8_t VAR_FLAG_FAST_CORE   = 0x02;
     static constexpr uint8_t VAR_FLAG_FAST_CALLCC = 0x04;
+    static constexpr uint8_t VAR_FLAG_JIT_GUARD   = 0x08;
     bool fast_arith_ok = true;
     bool fast_core_ok = true;
     bool fast_callcc_ok = true;
+    uint64_t jit_epoch = 1;
     int bc_vm_depth = 0;
 
     inline void notify_var_mutated(VariableObj* var) noexcept {
         if (var->flags & VAR_FLAG_FAST_ARITH)  fast_arith_ok = false;
         if (var->flags & VAR_FLAG_FAST_CORE)   fast_core_ok = false;
         if (var->flags & VAR_FLAG_FAST_CALLCC) fast_callcc_ok = false;
+        if (var->flags & VAR_FLAG_JIT_GUARD)   ++jit_epoch;
     }
 
     // Fast builtin VariableObj handles (populated after subsystem init)
@@ -842,5 +846,10 @@ bool bytecode_compile_closure(ClosureObj* cl);
 SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs);
 SCM bytecode_resume_continuation(ContinuationObj* k, SCM ret_val);
 void bytecode_mark_roots(std::function<void(SCM)>& mark);
+
+// Native ARM64 JIT Compiler (jit_arm64.cpp)
+inline constexpr uint64_t JIT_BAILOUT = 1ULL;
+bool jit_try_compile(ClosureObj* cl, BytecodeObj* bc);
+uint64_t jit_invoke(ClosureObj* cl, BytecodeObj* bc, const SCM* args, size_t nargs);
 
 } // namespace guile

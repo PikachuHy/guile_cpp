@@ -1,4 +1,5 @@
 #include "guile_cpp/vm.hpp"
+#include "guile_cpp/bytecode_ops.hpp"
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
@@ -88,112 +89,6 @@ void VM::init_bytecode_builtins() {
 }
 
 // ============================================================================
-// Bytecode Instruction Encoding (32-bit fixed-width)
-//   bits  0..7 : opcode (uint8_t)
-//   bits  8..15: arg A  (uint8_t)
-//   bits 16..31: arg B  (uint16_t / int16_t)
-//   bits  8..31: arg U24 (uint32_t)
-// ============================================================================
-
-enum Op : uint8_t {
-    OP_CONST = 0,       // u24: push consts[u24]
-    OP_FIXNUM,          // s16: push SCM::from_fixnum(s16)
-    OP_TRUE,
-    OP_FALSE,
-    OP_NIL,
-    OP_UNSPEC,
-    OP_UNDEF,
-    OP_POP,
-    OP_DUP,
-
-    OP_LOCAL_REF,       // u24: push base[u24]
-    OP_LOCAL_REF_CHK,   // u24: push base[u24], error if SCM_UNDEFINED
-    OP_LOCAL_SET,       // u24: base[u24] = pop()
-    OP_BOX_INIT,        // u24: base[u24] = BoxObj(base[u24])
-    OP_BOX_NEW_UNDEF,   // u24: base[u24] = BoxObj(SCM_UNDEFINED)
-    OP_BOX_REF,         // u24: push BoxObj(base[u24])->val
-    OP_BOX_REF_CHK,     // u24: push BoxObj(base[u24])->val, error if SCM_UNDEFINED
-    OP_BOX_SET,         // u24: BoxObj(base[u24])->val = pop()
-
-    OP_UPVAL_REF,       // u24: push upvals[u24]
-    OP_UPVAL_BOX_REF,   // u24: push BoxObj(upvals[u24])->val
-    OP_UPVAL_BOX_REF_CHK,
-    OP_UPVAL_BOX_SET,   // u24: BoxObj(upvals[u24])->val = pop()
-    OP_CELL_CAR_REF,    // u24: push car(upvals[u24])
-    OP_CELL_CAR_SET,    // u24: set_car(upvals[u24], pop())
-    OP_CELL_CDR_REF,    // u24: push cdr(upvals[u24])
-    OP_CELL_CDR_SET,    // u24: set_cdr(upvals[u24], pop())
-
-    OP_GLOBAL_REF,      // u24: push global[u24]
-    OP_GLOBAL_SET,      // u24: global[u24] = pop()
-
-    OP_JUMP,            // s16: pc += s16
-    OP_JUMP_IF_FALSE,   // s16: if (pop().is_false()) pc += s16
-    OP_JUMP_IF_TRUE,    // s16: if (pop().is_true()) pc += s16
-    OP_JUMP_IF_FALSE_KEEP, // s16: if (top.is_false()) pc += s16; else pop()
-    OP_JUMP_IF_TRUE_KEEP,  // s16: if (top.is_true()) pc += s16; else pop()
-
-    OP_MAKE_CLOSURE,    // u24: push ClosureObj from consts[u24]
-    OP_CALL,            // u24: nargs
-    OP_TAIL_CALL,       // u24: nargs
-    OP_RETURN,
-
-    // Fast inlined arithmetic & comparisons (arg B = global cache idx for slow fallback)
-    OP_ADD2,
-    OP_SUB2,
-    OP_MUL2,
-    OP_ADD1,
-    OP_SUB1,
-    OP_NUMEQ2,
-    OP_LT2,
-    OP_LE2,
-    OP_GT2,
-    OP_GE2,
-    OP_EVENP,
-    OP_ODDP,
-
-    // Fast inlined core ops (arg B = global cache idx for slow fallback)
-    OP_EQ,
-    OP_NULLP,
-    OP_PAIRP,
-    OP_NOT,
-    OP_CAR,
-    OP_CDR,
-    OP_CONS,
-    OP_REVERSE,
-    OP_VEC_REF,
-    OP_VEC_SET,
-    OP_STRUCT_REF,
-    OP_STRUCT_SET,
-    OP_HASHV_REF,       // A = nargs (2 or 3), B = global idx
-    OP_HASHV_SET,
-    OP_HASHQ_REF,       // A = nargs (2 or 3), B = global idx
-    OP_HASHQ_SET,
-    OP_CALLCC,          // A = is_tail (0/1), B = global idx
-
-    // Special fused fast ops for tight loops!
-    OP_LOCAL_ADD_IMM,   // A = local_slot, B = int16_t imm (pushes base[A] + imm; falls back via slow)
-    OP_LOCAL_LT_IMM_JF, // A = local_slot, B = int16_t imm; next word = jump offset (if !(base[A] < imm) jump!)
-    OP_LOCAL_EQ_IMM_JF, // A = local_slot, B = int16_t imm; next word = jump offset (if !(base[A] == imm) jump!)
-    OP_CLEAR_LOCALS,    // A = start_slot, B = count (set base[A..A+B) to SCM_UNSPECIFIED for GC!)
-    OP_DYNWIND_PUSH,    // internal helper op for dynamic-wind: push Wind(base[0], base[2]) -> base[3]
-    OP_DYNWIND_POP,     // internal helper op for dynamic-wind: pop v.current_dynwind = base[3]->parent
-    OP_NUM_OPS
-};
-
-static inline uint32_t enc0(Op op) noexcept { return static_cast<uint32_t>(op); }
-static inline uint32_t enc_u24(Op op, uint32_t u) noexcept { return static_cast<uint32_t>(op) | (u << 8); }
-static inline uint32_t enc_s16(Op op, int16_t s) noexcept { return static_cast<uint32_t>(op) | (static_cast<uint32_t>(static_cast<uint16_t>(s)) << 16); }
-static inline uint32_t enc_ab(Op op, uint8_t a, uint16_t b) noexcept {
-    return static_cast<uint32_t>(op) | (static_cast<uint32_t>(a) << 8) | (static_cast<uint32_t>(b) << 16);
-}
-static inline uint8_t dec_op(uint32_t insn) noexcept { return static_cast<uint8_t>(insn & 0xFFu); }
-static inline uint8_t dec_a(uint32_t insn) noexcept { return static_cast<uint8_t>((insn >> 8) & 0xFFu); }
-static inline uint16_t dec_b(uint32_t insn) noexcept { return static_cast<uint16_t>(insn >> 16); }
-static inline int16_t dec_s16(uint32_t insn) noexcept { return static_cast<int16_t>(insn >> 16); }
-static inline uint32_t dec_u24(uint32_t insn) noexcept { return insn >> 8; }
-
-// ============================================================================
 // Builtin Syntax IDs (must match eval.cpp BuiltinSyntax enum!)
 // ============================================================================
 namespace {
@@ -245,6 +140,7 @@ struct LocalVar {
     bool check_undef = false;
     bool is_loop = false;
     int loop_id = -1;
+    SCM known_bc = SCM_BOOL_F; // BytecodeObj* if immutable all-lambda letrec binding
 };
 
 struct UpvalInfo {
@@ -253,6 +149,7 @@ struct UpvalInfo {
     bool from_parent_local; // true => parent local slot; false => parent upval idx
     uint16_t parent_index;
     bool check_undef = false;
+    SCM known_bc = SCM_BOOL_F;
 };
 
 struct NamedLoopInfo {
@@ -346,11 +243,12 @@ struct FnCompiler {
 
     // Resolve as upvalue (recursively capturing through parent compilers or CEK outer bindings)
     // Returns upval index in `upvals`, or -1 if global
-    int resolve_upval(SCM sym, UpvalKind& out_kind, bool& out_chk) {
+    int resolve_upval(SCM sym, UpvalKind& out_kind, bool& out_chk, SCM* out_known_bc = nullptr) {
         for (size_t i = 0; i < upvals.size(); ++i) {
             if (upvals[i].sym == sym) {
                 out_kind = upvals[i].kind;
                 out_chk = upvals[i].check_undef;
+                if (out_known_bc) *out_known_bc = upvals[i].known_bc;
                 return static_cast<int>(i);
             }
         }
@@ -360,25 +258,30 @@ struct FnCompiler {
                 const auto& lv = parent->locals[static_cast<size_t>(pl)];
                 UpvalKind k = lv.boxed ? UpvalKind::Box : UpvalKind::Val;
                 int idx = static_cast<int>(upvals.size());
-                upvals.push_back({sym, k, true, lv.slot, lv.check_undef});
+                upvals.push_back({sym, k, true, lv.slot, lv.check_undef, lv.known_bc});
                 bc->upval_descs.push_back((1u << 16) | lv.slot);
                 bc->upval_syms.push_back(sym);
                 bc->upval_kinds.push_back(static_cast<uint8_t>(k));
+                bc->upval_known_bc.push_back(lv.known_bc);
                 out_kind = k;
                 out_chk = lv.check_undef;
+                if (out_known_bc) *out_known_bc = lv.known_bc;
                 return idx;
             }
             UpvalKind pk;
             bool pchk = false;
-            int pu = parent->resolve_upval(sym, pk, pchk);
+            SCM pknown = SCM_BOOL_F;
+            int pu = parent->resolve_upval(sym, pk, pchk, &pknown);
             if (pu >= 0) {
                 int idx = static_cast<int>(upvals.size());
-                upvals.push_back({sym, pk, false, static_cast<uint16_t>(pu), pchk});
+                upvals.push_back({sym, pk, false, static_cast<uint16_t>(pu), pchk, pknown});
                 bc->upval_descs.push_back(static_cast<uint32_t>(pu));
                 bc->upval_syms.push_back(sym);
                 bc->upval_kinds.push_back(static_cast<uint8_t>(pk));
+                bc->upval_known_bc.push_back(pknown);
                 out_kind = pk;
                 out_chk = pchk;
+                if (out_known_bc) *out_known_bc = pknown;
                 return idx;
             }
             return -1;
@@ -388,12 +291,14 @@ struct FnCompiler {
                 if ((*cek_outer)[i].sym == sym) {
                     UpvalKind k = (*cek_outer)[i].is_cdr ? UpvalKind::CellCdr : UpvalKind::CellCar;
                     int idx = static_cast<int>(upvals.size());
-                    upvals.push_back({sym, k, false, static_cast<uint16_t>(i), false});
+                    upvals.push_back({sym, k, false, static_cast<uint16_t>(i), false, SCM_BOOL_F});
                     bc->upval_descs.push_back((2u << 16) | static_cast<uint32_t>(i));
                     bc->upval_syms.push_back(sym);
                     bc->upval_kinds.push_back(static_cast<uint8_t>(k));
+                    bc->upval_known_bc.push_back(SCM_BOOL_F);
                     out_kind = k;
                     out_chk = false;
+                    if (out_known_bc) *out_known_bc = SCM_BOOL_F;
                     return idx;
                 }
             }
@@ -1199,20 +1104,46 @@ struct FnCompiler {
                             b = cdr(b);
                         }
                         if (!b.is_null()) { failed = true; return false; }
+                        // Check if all inits are syntactic (lambda ...) forms -> immutable bindings can record known_bc!
+                        bool all_lambdas = !names.empty();
+                        for (SCM init_e : inits) {
+                            if (!is_pair(init_e) || !is_symbol(car(init_e)) ||
+                                resolve_bsyn(car(init_e)) != BSyn::Lambda ||
+                                !is_pair(cdr(init_e)) || !is_pair(cdr(cdr(init_e)))) {
+                                all_lambdas = false;
+                                break;
+                            }
+                        }
                         size_t saved_locals = locals.size();
                         uint16_t saved_slot = next_slot;
                         std::vector<uint16_t> slots;
-                        for (SCM nm : names) {
+                        std::vector<BytecodeObj*> prealloc_bcs(names.size(), nullptr);
+                        for (size_t i = 0; i < names.size(); ++i) {
+                            SCM nm = names[i];
                             uint16_t sl = alloc_slot();
                             slots.push_back(sl);
                             // Always box letrec bindings so mutual recursion & internal defines always share live cells!
                             bool boxed = true;
-                            locals.push_back({nm, sl, boxed, true, false, -1});
+                            SCM kbc = SCM_BOOL_F;
+                            if (all_lambdas && !vec_has(mutated_syms, nm)) {
+                                prealloc_bcs[i] = vm().heap().alloc<BytecodeObj>();
+                                kbc = SCM::from_obj(prealloc_bcs[i]);
+                            }
+                            locals.push_back({nm, sl, boxed, true, false, -1, kbc});
                             emit(enc_u24(OP_BOX_NEW_UNDEF, sl));
                         }
                         // Evaluate ALL inits before assigning (R5RS / Petrofsky safe!)
-                        for (SCM init_e : inits) {
-                            if (!compile_expr(init_e, false)) return false;
+                        for (size_t i = 0; i < inits.size(); ++i) {
+                            if (prealloc_bcs[i]) {
+                                SCM arg_e = cdr(inits[i]);
+                                auto* child_bc = compile_lambda_proto(car(arg_e), cdr(arg_e), this,
+                                                                      SCM_BOOL_F, nullptr, prealloc_bcs[i]);
+                                if (!child_bc) { failed = true; return false; }
+                                uint32_t cidx = add_const(SCM::from_obj(child_bc));
+                                emit(enc_u24(OP_MAKE_CLOSURE, cidx));
+                            } else {
+                                if (!compile_expr(inits[i], false)) return false;
+                            }
                         }
                         for (size_t i = names.size(); i > 0; --i) {
                             if (locals[saved_locals + i - 1].boxed) emit(enc_u24(OP_BOX_SET, slots[i - 1]));
@@ -1506,8 +1437,9 @@ struct FnCompiler {
 
     static BytecodeObj* compile_lambda_proto(SCM formals, SCM body, FnCompiler* parent_c,
                                              SCM eval_clo = SCM_BOOL_F,
-                                             const std::vector<OuterCekBinding>* cek_outer = nullptr) {
-        auto* bc = vm().heap().alloc<BytecodeObj>();
+                                             const std::vector<OuterCekBinding>* cek_outer = nullptr,
+                                             BytecodeObj* prealloc_bc = nullptr) {
+        auto* bc = prealloc_bc ? prealloc_bc : vm().heap().alloc<BytecodeObj>();
         bc->eval_closure = parent_c ? parent_c->eval_closure : eval_clo;
         bc->cached_env = bc->eval_closure.is_true() ? vm().list1(bc->eval_closure) : SCM_EOL;
         bc->source_formals = formals;
@@ -2156,6 +2088,29 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 if (is_bytecode(tcl->bytecode)) [[likely]] {
                     auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
                     if (!tbc->has_rest && nargs == tbc->arity_req) [[likely]] {
+                        if (tbc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
+                            if (tbc->jit_code && tbc->jit_epoch == v.jit_epoch) {
+                                sync_gc();
+                                uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
+                                RELOAD_STK();
+                                if ((jr & 1ULL) == 0) [[likely]] {
+                                    stk[fn_slot] = SCM(jr);
+                                    sp_idx = fn_slot + 1;
+                                    DISPATCH();
+                                }
+                            } else if (tbc->jit_calls != 0xFFFFFFFFu && ++tbc->jit_calls >= 2) {
+                                if (jit_try_compile(tcl, tbc)) {
+                                    sync_gc();
+                                    uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
+                                    RELOAD_STK();
+                                    if ((jr & 1ULL) == 0) [[likely]] {
+                                        stk[fn_slot] = SCM(jr);
+                                        sp_idx = fn_slot + 1;
+                                        DISPATCH();
+                                    }
+                                }
+                            }
+                        }
                         eng.ensure_frames(fp_idx + 2);
                         eng.frames[fp_idx++] = {SCM::from_obj(cl), SCM::from_obj(bc), pc, base_off, static_cast<uint32_t>(fn_slot)};
                         uint32_t new_base = static_cast<uint32_t>(fn_slot + 1);
@@ -2391,6 +2346,27 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 if (is_bytecode(tcl->bytecode)) [[likely]] {
                     auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
                     if (!tbc->has_rest && nargs == tbc->arity_req) [[likely]] {
+                        if (tbc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
+                            if (tbc->jit_code && tbc->jit_epoch == v.jit_epoch) {
+                                sync_gc();
+                                uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
+                                RELOAD_STK();
+                                if ((jr & 1ULL) == 0) [[likely]] {
+                                    stk[sp_idx++] = SCM(jr);
+                                    goto L_RETURN;
+                                }
+                            } else if (tbc->jit_calls != 0xFFFFFFFFu && ++tbc->jit_calls >= 2) {
+                                if (jit_try_compile(tcl, tbc)) {
+                                    sync_gc();
+                                    uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
+                                    RELOAD_STK();
+                                    if ((jr & 1ULL) == 0) [[likely]] {
+                                        stk[sp_idx++] = SCM(jr);
+                                        goto L_RETURN;
+                                    }
+                                }
+                            }
+                        }
                         eng.ensure_stack(base_off + tbc->max_locals + 64);
                         RELOAD_STK();
                         std::memmove(stk + base_off, stk + fn_slot + 1, nargs * sizeof(SCM));
@@ -3340,6 +3316,20 @@ bool bytecode_compile_closure(ClosureObj* cl) {
 }
 
 SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs) {
+    auto& v = vm();
+    auto* bc = as_obj<BytecodeObj>(cl->bytecode);
+    if (!bc->has_rest && nargs == bc->arity_req && bc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP &&
+        v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug) {
+        if (bc->jit_code && bc->jit_epoch == v.jit_epoch) {
+            uint64_t jr = jit_invoke(cl, bc, args, nargs);
+            if ((jr & 1ULL) == 0) [[likely]] return SCM(jr);
+        } else if (bc->jit_calls != 0xFFFFFFFFu && ++bc->jit_calls >= 2) {
+            if (jit_try_compile(cl, bc)) {
+                uint64_t jr = jit_invoke(cl, bc, args, nargs);
+                if ((jr & 1ULL) == 0) [[likely]] return SCM(jr);
+            }
+        }
+    }
     return run_bytecode_loop(cl, args, nargs);
 }
 

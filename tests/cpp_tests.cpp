@@ -196,6 +196,126 @@ int main() {
                       (if (= (modulo i 50000) 0) (gc))
                       (loop (+ i 1) (+ acc (- (cdr p) (car p))))))))
         )", "200000");
+
+        // 17. ARM64 Native JIT correctness, overflow/flonum bailout, keyword eq?, epoch invalidation
+        check_eval("jit tak & fib & ack", R"(
+            (begin
+              (define (jit-tak x y z)
+                (if (not (< y x)) z
+                    (jit-tak (jit-tak (- x 1) y z)
+                             (jit-tak (- y 1) z x)
+                             (jit-tak (- z 1) x y))))
+              (define (jit-fib n)
+                (if (< n 2) n (+ (jit-fib (- n 1)) (jit-fib (- n 2)))))
+              (define (jit-ack m n)
+                (cond ((= m 0) (+ n 1))
+                      ((= n 0) (jit-ack (- m 1) 1))
+                      (else (jit-ack (- m 1) (jit-ack m (- n 1))))))
+              (list (jit-tak 18 12 6) (jit-fib 28) (jit-ack 3 7)))
+        )", "(7 317811 1021)");
+
+        check_eval("jit fixnum overflow & flonum bailout", R"(
+            (begin
+              (define (jit-fact n acc)
+                (if (= n 0) acc (jit-fact (- n 1) (* n acc))))
+              (define (jit-add a b) (+ a b))
+              (define big (expt 2 60))
+              ;; Warm up JIT with fixnums, then trigger overflow & flonum bailouts
+              (jit-add 1 2) (jit-add 3 4) (jit-add 5 6)
+              (jit-fact 5 1) (jit-fact 6 1) (jit-fact 7 1)
+              (list (jit-fact 30 1)
+                    (jit-add big big)
+                    (jit-tak 6.0 4.0 2.0)))
+        )", "(265252859812191058636308480000000 2305843009213693952 3.0)");
+
+        check_eval("jit epoch & sibling invalidation", R"(
+            (begin
+              (define (jit-leaf x) (+ x 1))
+              (define (jit-caller n acc)
+                (if (= n 0) acc (jit-caller (- n 1) (jit-leaf acc))))
+              ;; Warm up both functions so jit-caller directly calls jit-leaf
+              (jit-leaf 1) (jit-leaf 2) (jit-leaf 3)
+              (define r1 (jit-caller 10 0))
+              (define r2 (jit-caller 10 0))
+              ;; Rebind jit-leaf -> must invalidate jit-caller's JIT code via jit_epoch!
+              (set! jit-leaf (lambda (x) (+ x 10)))
+              (define r3 (jit-caller 10 0))
+              (list r1 r2 r3))
+        )", "(10 10 100)");
+
+        check_eval("jit keyword eq? safety", R"(
+            (begin
+              (define (jit-eq-loop n a b)
+                (if (= n 0) (eq? a b) (jit-eq-loop (- n 1) a b)))
+              (list (jit-eq-loop 5 #:alpha #:alpha)
+                    (jit-eq-loop 5 #:alpha #:beta)))
+        )", "(#t #f)");
+
+        check_eval("jit primitive rebind invalidation", R"(
+            (begin
+              (define (jit-lt a b) (< a b))
+              (jit-lt 1 2) (jit-lt 2 1) (jit-lt 3 4)
+              (define orig-< <)
+              (define r-before (jit-lt 1 2))
+              (set! < (lambda (a b) (orig-< b a)))
+              (define r-after (jit-lt 1 2))
+              (set! < orig-<)
+              (list r-before r-after))
+        )", "(#t #f)");
+
+        // 18. ARM64 CPS / Closure / Cheney Nursery / Escaping Closure Promotion JIT tests
+        check_eval("jit cpstak & nursery scavenge stress", R"(
+            (begin
+              (define (jit-cpstak x y z)
+                (letrec ((takl (lambda (x y z k)
+                                 (if (not (< y x))
+                                     (k z)
+                                     (takl (- x 1) y z
+                                           (lambda (v1)
+                                             (takl (- y 1) z x
+                                                   (lambda (v2)
+                                                     (takl (- z 1) x y
+                                                           (lambda (v3)
+                                                             (takl v1 v2 v3 k)))))))))))
+                  (takl x y z (lambda (v) v))))
+              ;; First call runs cpstak in CEK, second call compiles cpstak to bytecode; both exercise nursery scavenges!
+              (list (jit-cpstak 18 12 6)
+                    (jit-cpstak 24 16 8)
+                    (jit-cpstak 6.0 4.0 2.0)))
+        )", "(7 9 3.0)");
+
+        check_eval("jit escaping nursery closure promotion", R"(
+            (begin
+              (define (make-chain n acc)
+                (if (= n 0)
+                    acc
+                    (make-chain (- n 1) (lambda (x) (acc (+ x n))))))
+              (define id (lambda (v) v))
+              ;; Warm up JIT and return a deep chain of promoted nursery closures!
+              (define f1 (make-chain 10 id))
+              (define f2 (make-chain 50 id))
+              (define f3 (make-chain 100 id))
+              (gc)
+              (list (f1 0) (f2 0) (f3 0)))
+        )", "(55 1275 5050)");
+
+        check_eval("jit mutual letrec & dynamic set! safety", R"(
+            (begin
+              (define (run-even-odd n)
+                (letrec ((ev? (lambda (k) (if (= k 0) #t (od? (- k 1)))))
+                         (od? (lambda (k) (if (= k 0) #f (ev? (- k 1))))))
+                  (list (ev? n) (od? n))))
+              ;; Also test mutating a letrec cell after JIT warmup!
+              (define (test-mut-letrec)
+                (letrec ((f (lambda (n) (if (= n 0) 0 (+ 1 (f (- n 1)))))))
+                  (define a (f 10))
+                  (define b (f 10))
+                  (define old-f f)
+                  (set! f (lambda (n) (* n 100)))
+                  (define c (old-f 5))
+                  (list a b c)))
+              (list (run-even-odd 1000) (run-even-odd 1001) (test-mut-letrec)))
+        )", "((#t #f) (#f #t) (10 10 401))");
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";
