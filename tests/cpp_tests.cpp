@@ -453,6 +453,66 @@ int main() {
             }
             vm().jit_enabled = true;
         }
+
+        // Regression tests for TeXmacs / Guile 1.8.8 embedding compatibility
+        check_eval("posix select with timeout and pipe", R"(
+            (let* ((p (pipe))
+                   (r (car p))
+                   (w (cdr p)))
+              (let ((res1 (select (list r) '() '() 0 1000)))
+                (display "x" w)
+                (force-output w)
+                (let ((res2 (select (list r) '() '() 0 10000)))
+                  (let ((c (read-char r)))
+                    (close-port r)
+                    (close-port w)
+                    (list (null? (car res1))
+                          (= (length (car res2)) 1)
+                          (eq? (caar res2) r)
+                          (char=? c #\x))))))
+        )", "(#t #t #t #t)");
+
+        check_eval("guile 1.8 square brackets are symbols", R"(
+            (list (symbol? (quote [))
+                  (symbol? (quote ]))
+                  (symbol->string (quote [))
+                  (symbol->string (quote ])))
+        )", "(#t #t \"[\" \"]\")");
+
+        check_eval("cross-module 0-arg CEK closure preserves module env", R"(
+            (begin
+              (let ((m (resolve-module '(test-cross-mod-begin))))
+                (module-use! m (resolve-interface '(guile)))
+                (eval '(begin
+                         (define priv-flag 42)
+                         (define-macro (id-mac x) x)
+                         (define (get-flag)
+                           "docstring triggers ContKind::Begin"
+                           (id-mac priv-flag))
+                         (export get-flag))
+                      m)
+                (let ((fn (module-ref m 'get-flag)))
+                  (fn))))
+        )", "42");
+
+        {
+            SmobTypeInfo info;
+            info.name = "test-hash-smob";
+            info.equalp = [](SCM a, SCM b) -> SCM {
+                return SCM::from_bool(as_obj<SmobObj>(a)->word1 == as_obj<SmobObj>(b)->word1);
+            };
+            size_t tag = vm().make_smob_type(info);
+            SCM s1 = vm().heap().alloc_scm<SmobObj>(tag);
+            SCM s2 = vm().heap().alloc_scm<SmobObj>(tag);
+            as_obj<SmobObj>(s1)->word1 = 777;
+            as_obj<SmobObj>(s2)->word1 = 777;
+            vm().define("test-smob-1", s1);
+            vm().define("test-smob-2", s2);
+            check_eval("SMOB equal? implies identical hash", R"(
+                (list (equal? test-smob-1 test-smob-2)
+                      (= (hash test-smob-1 1234567) (hash test-smob-2 1234567)))
+            )", "(#t #t)");
+        }
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";

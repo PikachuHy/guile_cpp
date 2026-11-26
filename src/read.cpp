@@ -8,7 +8,7 @@ namespace {
 
 bool is_delimiter(int c) {
     return c == EOF || std::isspace(static_cast<unsigned char>(c)) ||
-           c == '(' || c == ')' || c == '[' || c == ']' ||
+           c == '(' || c == ')' ||
            c == '"' || c == ';';
 }
 
@@ -454,10 +454,7 @@ SCM read_expr(PortObj* p, SCM port_scm) {
     switch (c) {
     case '(':
         return read_list(p, port_scm, ')', start_line, start_col);
-    case '[':
-        return read_list(p, port_scm, ']', start_line, start_col);
     case ')':
-    case ']':
         read_error(p, "unexpected \")\"");
     case '"':
         return read_string(p);

@@ -822,6 +822,15 @@ SCM run_cek(VM& v, CekState& st) {
                                 auto* cf = v.heap().alloc<ContFrameObj>(ContKind::Begin, st.cont);
                                 cf->env = env;
                                 cf->expr = cdr(arg_exprs);
+                                // Only track current-module changes for top-level `begin`
+                                // whose env is the active current-module eval-closure
+                                // (e.g. `(begin (define-module ...) ...)`), never for closure
+                                // bodies or explicit cross-module `(eval '(begin ...) mod)`.
+                                if (v.module_system_booted && is_pair(env) &&
+                                    is_eval_closure(car(env)) && cdr(env).is_null() &&
+                                    car(env) == v.current_module_lookup_closure()) {
+                                    cf->aux = car(env);
+                                }
                                 st.cont = SCM::from_obj(cf);
                                 st.expr = car(arg_exprs);
                                 continue;
@@ -1820,10 +1829,13 @@ SCM run_cek(VM& v, CekState& st) {
                 st.val = SCM_UNSPECIFIED;
                 SCM rem = cf->expr;
                 SCM next_env = cf->env;
-                if (v.module_system_booted && is_pair(next_env) &&
-                    is_eval_closure(car(next_env)) && cdr(next_env).is_null()) {
+                SCM track_ec = cf->aux;
+                if (v.module_system_booted && track_ec.is_true()) {
                     SCM tl = v.current_module_lookup_closure();
-                    if (tl.is_true()) next_env = v.list1(tl);
+                    if (tl.is_true() && tl != track_ec) {
+                        next_env = v.list1(tl);
+                        track_ec = tl;
+                    }
                 }
                 if (cdr(rem).is_null()) {
                     st.mode = StepMode::Eval;
@@ -1833,6 +1845,7 @@ SCM run_cek(VM& v, CekState& st) {
                     auto* next_cf = v.heap().alloc<ContFrameObj>(ContKind::Begin, st.cont);
                     next_cf->env = next_env;
                     next_cf->expr = cdr(rem);
+                    next_cf->aux = track_ec;
                     st.cont = SCM::from_obj(next_cf);
                     st.mode = StepMode::Eval;
                     st.env = next_env;

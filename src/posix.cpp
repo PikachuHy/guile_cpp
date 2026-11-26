@@ -702,6 +702,85 @@ void VM::init_posix() {
     define("ENOTEMPTY", make_integer(ENOTEMPTY));
     define("ELOOP", make_integer(ELOOP));
     define("EWOULDBLOCK", make_integer(EWOULDBLOCK));
+
+    // POSIX select (reads writes excepts [secs [usecs]]) -> (ready-reads ready-writes ready-excepts)
+    define_proc("select", 3, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
+        fd_set rfds, wfds, efds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        int max_fd = -1;
+
+        auto item_fd = [this](SCM x, int pos) -> int {
+            if (is_port(x)) {
+                auto* pt = as_obj<PortObj>(x);
+                if (pt->closed || pt->fd < 0) wrong_type_arg("select", pos, x, "open file port");
+                return pt->fd;
+            }
+            return static_cast<int>(scm_to_int64(x, "select", pos));
+        };
+
+        auto fill_set = [&](SCM col, fd_set* fds, int pos) {
+            if (is_vector(col)) {
+                for (SCM item : as_obj<VectorObj>(col)->elts) {
+                    int fd = item_fd(item, pos);
+                    if (fd >= 0 && fd < FD_SETSIZE) {
+                        FD_SET(fd, fds);
+                        if (fd > max_fd) max_fd = fd;
+                    }
+                }
+            } else {
+                SCM cur = col;
+                while (is_pair(cur)) {
+                    int fd = item_fd(car(cur), pos);
+                    if (fd >= 0 && fd < FD_SETSIZE) {
+                        FD_SET(fd, fds);
+                        if (fd > max_fd) max_fd = fd;
+                    }
+                    cur = cdr(cur);
+                }
+                if (!cur.is_null()) wrong_type_arg("select", pos, col, "list or vector");
+            }
+        };
+
+        fill_set(a[0], &rfds, 1);
+        fill_set(a[1], &wfds, 2);
+        fill_set(a[2], &efds, 3);
+
+        struct timeval tv{};
+        struct timeval* tvp = nullptr;
+        if (nargs >= 4 && !a[3].is_undefined() && !a[3].is_false()) {
+            tv.tv_sec = static_cast<time_t>(scm_to_int64(a[3], "select", 4));
+            if (nargs >= 5 && !a[4].is_undefined() && !a[4].is_false()) {
+                tv.tv_usec = static_cast<suseconds_t>(scm_to_int64(a[4], "select", 5));
+            }
+            tvp = &tv;
+        }
+
+        int rc = ::select(max_fd + 1, &rfds, &wfds, &efds, tvp);
+        if (rc < 0) syserror("select", errno);
+
+        auto collect = [&](SCM col, const fd_set* fds, int pos) -> SCM {
+            std::vector<SCM> out;
+            if (is_vector(col)) {
+                for (SCM item : as_obj<VectorObj>(col)->elts) {
+                    int fd = item_fd(item, pos);
+                    if (fd >= 0 && fd < FD_SETSIZE && FD_ISSET(fd, fds)) out.push_back(item);
+                }
+            } else {
+                SCM cur = col;
+                while (is_pair(cur)) {
+                    SCM item = car(cur);
+                    int fd = item_fd(item, pos);
+                    if (fd >= 0 && fd < FD_SETSIZE && FD_ISSET(fd, fds)) out.push_back(item);
+                    cur = cdr(cur);
+                }
+            }
+            return list_n(out.data(), out.size());
+        };
+
+        return list3(collect(a[0], &rfds, 1), collect(a[1], &wfds, 2), collect(a[2], &efds, 3));
+    });
 }
 
 } // namespace guile

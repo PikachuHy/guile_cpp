@@ -41,6 +41,12 @@ uint64_t scm_ihashv(SCM obj, uint64_t n) {
     }
     if (is_complex_obj(obj)) {
         auto* c = as_obj<ComplexObj>(obj);
+        if (c->imag == 0.0) {
+            double d = (c->real == 0.0) ? 0.0 : c->real;
+            uint64_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            return (bits ^ (bits >> 32)) % n;
+        }
         uint64_t b1 = 0, b2 = 0;
         std::memcpy(&b1, &c->real, sizeof(b1));
         std::memcpy(&b2, &c->imag, sizeof(b2));
@@ -64,6 +70,31 @@ static uint64_t hash_equal_rec(SCM obj, int depth) {
             h = h * 31 + hash_equal_rec(v->elts[i], depth + 1);
         }
         return h;
+    }
+    if (is_weak_vector(obj)) {
+        auto* v = as_obj<WeakVectorObj>(obj);
+        uint64_t h = v->elts.size();
+        size_t lim = std::min<size_t>(v->elts.size(), 16);
+        for (size_t i = 0; i < lim; ++i) {
+            h = h * 31 + hash_equal_rec(v->elts[i], depth + 1);
+        }
+        return h;
+    }
+    if (is_charset(obj)) {
+        auto* cs = as_obj<CharSetObj>(obj);
+        return scm_hash_string(std::string_view(reinterpret_cast<const char*>(cs->bits), sizeof(cs->bits)));
+    }
+    if (is_values(obj)) {
+        return hash_equal_rec(as_obj<ValuesObj>(obj)->values, depth + 1) ^ 0x12345678ULL;
+    }
+    if (obj.is_heap()) {
+        // Numbers and keywords have value-based scm_ihashv; other heap objects
+        // (SMOBs, structs, GOOPS instances, arrays, ports, etc.) may have custom
+        // or structural equal?, so never hash by pointer address (matches Guile 1.8.8).
+        if (is_number(obj) || is_keyword(obj)) {
+            return scm_ihashv(obj, UINT64_MAX);
+        }
+        return 263ULL;
     }
     return scm_ihashv(obj, UINT64_MAX);
 }
