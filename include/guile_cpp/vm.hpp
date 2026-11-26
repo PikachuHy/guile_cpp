@@ -1,0 +1,661 @@
+#pragma once
+
+#include "guile_cpp/scm.hpp"
+#include <unordered_set>
+#include <unordered_map>
+#include <vector>
+#include <string>
+#include <string_view>
+#include <functional>
+
+namespace guile {
+
+class VM;
+
+// ============================================================================
+// Garbage Collector / Heap
+// ============================================================================
+
+struct GcRootSpan {
+    const SCM* data;
+    size_t count;
+    GcRootSpan* prev;
+};
+
+class Heap {
+public:
+    Heap() = default;
+    ~Heap();
+
+    void set_stack_base(void* base) noexcept { stack_base_ = base; }
+    void* stack_base() const noexcept { return stack_base_; }
+
+    template <typename T, typename... Args>
+    T* alloc(Args&&... args) {
+        if (gc_enabled_ && alloc_since_gc_ >= gc_threshold_) {
+            collect();
+        }
+        T* obj = new T(std::forward<Args>(args)...);
+        register_obj(obj);
+        return obj;
+    }
+
+    template <typename T, typename... Args>
+    SCM alloc_scm(Args&&... args) {
+        return SCM::from_obj(alloc<T>(std::forward<Args>(args)...));
+    }
+
+    void add_root(SCM* slot);
+    void remove_root(SCM* slot);
+    void add_permanent(SCM val);
+
+    void push_root_span(GcRootSpan* span) noexcept {
+        span->prev = root_spans_;
+        root_spans_ = span;
+    }
+    void pop_root_span() noexcept {
+        if (root_spans_) root_spans_ = root_spans_->prev;
+    }
+
+    void collect();
+    void set_enabled(bool e) noexcept { gc_enabled_ = e; }
+    bool is_enabled() const noexcept { return gc_enabled_; }
+
+    size_t live_count() const noexcept { return live_count_; }
+    size_t total_allocated() const noexcept { return total_allocated_; }
+    size_t gc_times() const noexcept { return gc_times_; }
+    double gc_time_sec() const noexcept { return gc_time_sec_; }
+    size_t gc_threshold() const noexcept { return gc_threshold_; }
+
+    // For iterating all live objects (e.g., port-for-each, gc-live-object-stats)
+    Obj* all_objects() const noexcept { return head_; }
+
+    // Custom mark callback for VM internal tables
+    std::function<void(std::function<void(SCM)>&)> vm_marker;
+    std::function<void()> after_gc_callback;
+
+private:
+    void register_obj(Obj* obj);
+    void mark_scm(SCM x, std::vector<Obj*>& worklist);
+    void trace_obj(Obj* obj, std::vector<Obj*>& worklist);
+    void drain_worklist(std::vector<Obj*>& worklist);
+    void process_guardians(std::vector<Obj*>& worklist);
+    void clear_weak_refs();
+    void sweep();
+
+    Obj* head_ = nullptr;
+    std::unordered_set<uintptr_t> live_set_;
+    std::vector<SCM*> explicit_roots_;
+    std::vector<SCM> permanent_roots_;
+    GcRootSpan* root_spans_ = nullptr;
+    void* stack_base_ = nullptr;
+
+    size_t live_count_ = 0;
+    size_t alloc_since_gc_ = 0;
+    size_t total_allocated_ = 0;
+    size_t gc_threshold_ = 65536;
+    size_t gc_times_ = 0;
+    double gc_time_sec_ = 0.0;
+    bool gc_enabled_ = true;
+    bool in_gc_ = false;
+};
+
+// RAII guard to root a std::vector<SCM> across GC
+struct ScmRootVec {
+    std::vector<SCM> vec;
+    GcRootSpan span;
+    Heap* heap;
+
+    explicit ScmRootVec(Heap& h, size_t reserve_n = 0) : heap(&h) {
+        if (reserve_n) vec.reserve(reserve_n);
+        span.data = vec.data();
+        span.count = vec.size();
+        heap->push_root_span(&span);
+    }
+    ~ScmRootVec() {
+        heap->pop_root_span();
+    }
+    void push_back(SCM x) {
+        vec.push_back(x);
+        span.data = vec.data();
+        span.count = vec.size();
+    }
+    void sync() {
+        span.data = vec.data();
+        span.count = vec.size();
+    }
+    SCM& operator[](size_t i) { return vec[i]; }
+    const SCM& operator[](size_t i) const { return vec[i]; }
+    size_t size() const noexcept { return vec.size(); }
+    bool empty() const noexcept { return vec.empty(); }
+    const SCM* data() const noexcept { return vec.data(); }
+};
+
+// ============================================================================
+// Options structs
+// ============================================================================
+
+struct ReadOptions {
+    bool copy_source = false;
+    bool positions = false;
+    bool case_insensitive = false;
+    SCM keywords = SCM_BOOL_F; // #f, 'prefix, 'postfix
+    bool r6rs_hex_escapes = false;
+};
+
+struct PrintOptions {
+    bool closures = false;
+    bool source = false;
+    bool highlight_objects = false;
+    bool quote_keywordish_symbols = false;
+    bool escape_newlines = true;
+};
+
+struct EvalOptions {
+    int stack_limit = 20000;
+};
+
+struct DebugOptions {
+    bool debug = false;
+    bool backtrace = false;
+    bool backwards = false;
+    int depth = 20;
+    int maxdepth = 1000;
+    int frames = 3;
+    int indent = 10;
+    int width = 79;
+    bool show_file_name = true;
+    bool procnames = true;
+    bool cheap = true;
+    bool trace = false;
+};
+
+// ============================================================================
+// Guile 1.8.8 C++ Runtime / VM
+// ============================================================================
+
+class VM {
+public:
+    VM();
+    ~VM();
+
+    void init(void* stack_base, bool load_boot = true);
+    bool is_initialized() const noexcept { return initialized_; }
+
+    Heap& heap() noexcept { return heap_; }
+
+    // Constructors
+    SCM cons(SCM a, SCM d);
+    SCM cons_source(SCM a, SCM d, SCM src);
+    SCM list1(SCM a);
+    SCM list2(SCM a, SCM b);
+    SCM list3(SCM a, SCM b, SCM c);
+    SCM list4(SCM a, SCM b, SCM c, SCM d);
+    SCM list_n(const SCM* elts, size_t n);
+    SCM make_symbol(std::string_view name);
+    SCM make_uninterned_symbol(std::string_view name);
+    SCM make_keyword(SCM sym);
+    SCM make_keyword(std::string_view name);
+    SCM make_string(std::string_view sv, bool read_only = false);
+    SCM make_vector(size_t n, SCM fill = SCM_UNSPECIFIED);
+    SCM make_real(double v);
+    SCM make_complex(double r, double i);
+    SCM make_integer(int64_t v);
+    SCM make_uinteger(uint64_t v);
+    SCM make_bignum(const mpz_t v);
+    SCM make_fraction(SCM num, SCM den);
+    SCM make_variable(SCM val = SCM_UNDEFINED);
+    SCM make_subr(const std::string& name, int req, int opt, bool rst, SubrFn fn, SpecialSubr sp = SpecialSubr::None);
+    SCM make_closure(SCM formals, SCM body, SCM env);
+    SCM make_macro(MacroKind kind, SCM transformer, SCM name = SCM_BOOL_F);
+    SCM make_hashtable(size_t nbuckets = 31, WeakKind weak = WeakKind::None);
+    SCM make_fluid(SCM def = SCM_BOOL_F);
+    SCM make_values(SCM list_of_vals);
+
+    // Defining / Looking up bindings
+    SCM define(const std::string& name, SCM val);
+    SCM define_sym(SCM sym, SCM val);
+    SCM define_proc(const std::string& name, int req, int opt, bool rst, SubrFn fn, SpecialSubr sp = SpecialSubr::None);
+    SCM lookup(const std::string& name);
+    SCM lookup_sym(SCM sym);
+    SCM sym2var(SCM sym, SCM eval_closure, bool definep);
+
+    // Module helpers
+    SCM current_module();
+    SCM set_current_module(SCM mod);
+    SCM current_module_lookup_closure();
+    SCM current_module_transformer();
+    SCM module_lookup_closure(SCM mod);
+    SCM module_variable(SCM mod, SCM sym);
+    SCM eval_closure_lookup(SCM eclo, SCM sym, bool definep);
+    bool is_module(SCM obj) const;
+    void post_boot_init_modules();
+
+    // Fluid / Dynamic State helpers
+    SCM fluid_ref(SCM fluid);
+    void fluid_set(SCM fluid, SCM val);
+    SCM current_dynamic_state();
+    SCM set_current_dynamic_state(SCM ds);
+    SCM make_dynamic_state(SCM parent = SCM_BOOL_F);
+
+    // Standard ports
+    SCM current_input_port();
+    SCM current_output_port();
+    SCM current_error_port();
+    SCM current_load_port();
+    SCM set_current_input_port(SCM p);
+    SCM set_current_output_port(SCM p);
+    SCM set_current_error_port(SCM p);
+
+    // Properties
+    SCM object_properties(SCM obj);
+    void set_object_properties(SCM obj, SCM props);
+    SCM source_properties(SCM obj);
+    void set_source_properties(SCM obj, SCM props);
+    SCM source_property(SCM obj, SCM key);
+    void set_source_property(SCM obj, SCM key, SCM val);
+    SCM procedure_properties(SCM proc);
+    void set_procedure_properties(SCM proc, SCM props);
+    SCM procedure_property(SCM proc, SCM key);
+    void set_procedure_property(SCM proc, SCM key, SCM val);
+
+    // Evaluation & Application (CEK Machine)
+    SCM eval(SCM expr, SCM env);
+    SCM primitive_eval(SCM expr);
+    SCM eval_string(std::string_view code);
+    SCM apply(SCM proc, const SCM* args, size_t nargs);
+    SCM apply_list(SCM proc, SCM arg_list);
+    SCM call0(SCM proc);
+    SCM call1(SCM proc, SCM a);
+    SCM call2(SCM proc, SCM a, SCM b);
+    SCM call3(SCM proc, SCM a, SCM b, SCM c);
+    SCM call4(SCM proc, SCM a, SCM b, SCM c, SCM d);
+    bool is_procedure(SCM x) const;
+
+    // Reader & Printer
+    SCM read_from_port(SCM port);
+    SCM read_from_string(std::string_view s);
+    void write_to_port(SCM obj, SCM port, bool display_mode = false);
+    std::string write_to_string(SCM obj, bool display_mode = false);
+
+    // Error throwing
+    [[noreturn]] void throw_scm(SCM key, SCM args);
+    [[noreturn]] void error(SCM key, const char* subr, const std::string& msg, SCM args = SCM_EOL, SCM rest = SCM_BOOL_F);
+    [[noreturn]] void misc_error(const char* subr, const std::string& msg, SCM args = SCM_EOL);
+    [[noreturn]] void wrong_type_arg(const char* subr, int pos, SCM bad_val, const char* expected = nullptr);
+    [[noreturn]] void wrong_num_args(const char* subr, SCM proc = SCM_BOOL_F);
+    [[noreturn]] void out_of_range(const char* subr, SCM bad_val);
+    [[noreturn]] void syserror(const char* subr, int errnum, const std::string& extra = "");
+    [[noreturn]] void num_overflow(const char* subr);
+
+    // Extensions & SMOBs
+    void register_extension(const std::string& lib, const std::string& init_fn, std::function<void()> fn);
+    void load_extension(const std::string& lib, const std::string& init_fn);
+    size_t make_smob_type(const SmobTypeInfo& info);
+    SmobTypeInfo& smob_info(size_t idx) { return smob_types_.at(idx); }
+
+    // Load path & startup
+    void init_load_path();
+    SCM search_load_path(const std::string& filename);
+    SCM primitive_load(const std::string& filename);
+    SCM primitive_load_path(const std::string& filename);
+    void load_startup_files();
+    void set_program_arguments(int argc, char** argv);
+    void set_program_arguments_list(SCM args);
+    SCM program_arguments() const noexcept { return program_args_; }
+
+    // Public state fields accessed by subsystem files
+    ReadOptions read_opts;
+    PrintOptions print_opts;
+    EvalOptions eval_opts;
+    DebugOptions debug_opts;
+
+    bool module_system_booted = false;
+    SCM module_type = SCM_BOOL_F;
+    SCM pre_modules_obarray = SCM_BOOL_F;
+    SCM the_module_fluid = SCM_BOOL_F;
+    SCM the_root_module_var = SCM_BOOL_F;
+    SCM resolve_module_var = SCM_BOOL_F;
+    SCM process_define_module_var = SCM_BOOL_F;
+    SCM process_use_modules_var = SCM_BOOL_F;
+    SCM module_export_var = SCM_BOOL_F;
+    SCM module_make_local_var = SCM_BOOL_F;
+
+    // Standard fluids
+    SCM cur_inport_fluid = SCM_BOOL_F;
+    SCM cur_outport_fluid = SCM_BOOL_F;
+    SCM cur_errport_fluid = SCM_BOOL_F;
+    SCM cur_loadport_fluid = SCM_BOOL_F;
+    SCM cur_reader_fluid = SCM_BOOL_F;
+    SCM the_last_stack_fluid = SCM_BOOL_F;
+    SCM default_dynamic_state = SCM_BOOL_F;
+    SCM current_dyn_state = SCM_BOOL_F;
+    size_t next_fluid_id = 0;
+
+    // CEK active state (per active trampoline)
+    SCM current_dynwind = SCM_EOL;
+    SCM current_cont = SCM_EOL;
+    uint64_t next_dw_id = 1;
+    int trampoline_depth = 0;
+
+    // Tables & hooks
+    SCM obj_props_table = SCM_BOOL_F;
+    SCM src_props_table = SCM_BOOL_F;
+    SCM struct_table = SCM_BOOL_F;
+    SCM required_vtable_fields = SCM_BOOL_F;
+    SCM vtable_vtable_no_extra = SCM_BOOL_F;
+    SCM read_hash_procedures = SCM_EOL;
+    SCM after_gc_hook = SCM_BOOL_F;
+    SCM before_gc_hook = SCM_BOOL_F;
+    SCM exit_hook = SCM_BOOL_F;
+    SCM features_var = SCM_BOOL_F;
+    SCM load_path_var = SCM_BOOL_F;
+    SCM load_extensions_var = SCM_BOOL_F;
+    SCM load_hook_var = SCM_BOOL_F;
+    SCM load_verbosely_var = SCM_BOOL_F;
+    SCM random_state_var = SCM_BOOL_F;
+    SCM program_args_ = SCM_EOL;
+    SCM gensym_counter_val = SCM::from_fixnum(0);
+    uint64_t gensym_counter = 0;
+    bool include_deprecated = true;
+    bool warn_deprecated = false;
+
+    // Cached common symbols
+    SCM sym_quote = SCM_BOOL_F;
+    SCM sym_quasiquote = SCM_BOOL_F;
+    SCM sym_unquote = SCM_BOOL_F;
+    SCM sym_unquote_splicing = SCM_BOOL_F;
+    SCM sym_syntax = SCM_BOOL_F;
+    SCM sym_quasisyntax = SCM_BOOL_F;
+    SCM sym_unsyntax = SCM_BOOL_F;
+    SCM sym_unsyntax_splicing = SCM_BOOL_F;
+    SCM sym_lambda = SCM_BOOL_F;
+    SCM sym_if = SCM_BOOL_F;
+    SCM sym_set_x = SCM_BOOL_F;
+    SCM sym_define = SCM_BOOL_F;
+    SCM sym_begin = SCM_BOOL_F;
+    SCM sym_let = SCM_BOOL_F;
+    SCM sym_let_star = SCM_BOOL_F;
+    SCM sym_letrec = SCM_BOOL_F;
+    SCM sym_cond = SCM_BOOL_F;
+    SCM sym_else = SCM_BOOL_F;
+    SCM sym_arrow = SCM_BOOL_F;
+    SCM sym_case = SCM_BOOL_F;
+    SCM sym_do = SCM_BOOL_F;
+    SCM sym_and = SCM_BOOL_F;
+    SCM sym_or = SCM_BOOL_F;
+    SCM sym_delay = SCM_BOOL_F;
+    SCM sym_at = SCM_BOOL_F;
+    SCM sym_atat = SCM_BOOL_F;
+    SCM sym_the_environment = SCM_BOOL_F;
+    SCM sym_eval_when = SCM_BOOL_F;
+    SCM sym_misc_error = SCM_BOOL_F;
+    SCM sym_wrong_type_arg = SCM_BOOL_F;
+    SCM sym_wrong_num_args = SCM_BOOL_F;
+    SCM sym_out_of_range = SCM_BOOL_F;
+    SCM sym_system_error = SCM_BOOL_F;
+    SCM sym_numerical_overflow = SCM_BOOL_F;
+    SCM sym_read_error = SCM_BOOL_F;
+    SCM sym_unbound_variable = SCM_BOOL_F;
+    SCM sym_syntax_error = SCM_BOOL_F;
+    SCM sym_goops_error = SCM_BOOL_F;
+    SCM sym_quit = SCM_BOOL_F;
+    SCM sym_name = SCM_BOOL_F;
+    SCM sym_documentation = SCM_BOOL_F;
+    SCM sym_source = SCM_BOOL_F;
+    SCM sym_filename = SCM_BOOL_F;
+    SCM sym_line = SCM_BOOL_F;
+    SCM sym_column = SCM_BOOL_F;
+    SCM sym_module = SCM_BOOL_F;
+    SCM sym_system_module = SCM_BOOL_F;
+    SCM sym_prefix = SCM_BOOL_F;
+    SCM sym_postfix = SCM_BOOL_F;
+
+    // GOOPS core cached classes/symbols
+    bool goops_loaded = false;
+    SCM metaclass_standard = SCM_BOOL_F;
+    SCM metaclass_operator = SCM_BOOL_F;
+    SCM goops_class_top = SCM_BOOL_F;
+    SCM goops_class_object = SCM_BOOL_F;
+    SCM goops_class_class = SCM_BOOL_F;
+    SCM goops_class_applicable = SCM_BOOL_F;
+    SCM goops_class_entity_class = SCM_BOOL_F;
+    SCM goops_class_entity = SCM_BOOL_F;
+    SCM goops_class_entity_with_setter = SCM_BOOL_F;
+    SCM goops_class_generic = SCM_BOOL_F;
+    SCM goops_class_generic_with_setter = SCM_BOOL_F;
+    SCM goops_class_method = SCM_BOOL_F;
+    SCM goops_class_simple_method = SCM_BOOL_F;
+    SCM goops_class_accessor_method = SCM_BOOL_F;
+    SCM goops_class_accessor = SCM_BOOL_F;
+    SCM goops_class_procedure_class = SCM_BOOL_F;
+    SCM goops_class_operator_class = SCM_BOOL_F;
+    SCM goops_class_operator_with_setter_class = SCM_BOOL_F;
+    SCM goops_class_extended_generic = SCM_BOOL_F;
+    SCM goops_class_extended_generic_with_setter = SCM_BOOL_F;
+    SCM goops_class_extended_accessor = SCM_BOOL_F;
+    SCM goops_class_foreign_class = SCM_BOOL_F;
+    SCM goops_class_foreign_object = SCM_BOOL_F;
+    SCM goops_class_foreign_slot = SCM_BOOL_F;
+    SCM goops_class_self = SCM_BOOL_F;
+    SCM goops_class_protected = SCM_BOOL_F;
+    SCM goops_class_opaque = SCM_BOOL_F;
+    SCM goops_class_read_only = SCM_BOOL_F;
+    SCM goops_class_protected_opaque = SCM_BOOL_F;
+    SCM goops_class_protected_read_only = SCM_BOOL_F;
+    SCM goops_class_scm = SCM_BOOL_F;
+    SCM goops_class_int = SCM_BOOL_F;
+    SCM goops_class_float = SCM_BOOL_F;
+    SCM goops_class_double = SCM_BOOL_F;
+    SCM goops_class_boolean = SCM_BOOL_F;
+    SCM goops_class_char = SCM_BOOL_F;
+    SCM goops_class_list = SCM_BOOL_F;
+    SCM goops_class_pair = SCM_BOOL_F;
+    SCM goops_class_null = SCM_BOOL_F;
+    SCM goops_class_string = SCM_BOOL_F;
+    SCM goops_class_symbol = SCM_BOOL_F;
+    SCM goops_class_vector = SCM_BOOL_F;
+    SCM goops_class_number = SCM_BOOL_F;
+    SCM goops_class_complex = SCM_BOOL_F;
+    SCM goops_class_real = SCM_BOOL_F;
+    SCM goops_class_integer = SCM_BOOL_F;
+    SCM goops_class_fraction = SCM_BOOL_F;
+    SCM goops_class_keyword = SCM_BOOL_F;
+    SCM goops_class_procedure = SCM_BOOL_F;
+    SCM goops_class_procedure_with_setter = SCM_BOOL_F;
+    SCM goops_class_primitive_generic = SCM_BOOL_F;
+    SCM goops_class_port = SCM_BOOL_F;
+    SCM goops_class_input_port = SCM_BOOL_F;
+    SCM goops_class_output_port = SCM_BOOL_F;
+    SCM goops_class_input_output_port = SCM_BOOL_F;
+    SCM goops_class_hashtable = SCM_BOOL_F;
+    SCM goops_class_fluid = SCM_BOOL_F;
+    SCM goops_class_unknown = SCM_BOOL_F;
+    SCM goops_class_uvec = SCM_BOOL_F;
+    SCM goops_class_array = SCM_BOOL_F;
+    SCM goops_no_applicable_method = SCM_BOOL_F;
+    SCM goops_module = SCM_BOOL_F;
+    SCM goops_lookup_closure = SCM_BOOL_F;
+    SCM goops_components = SCM_BOOL_F;
+    SCM goops_list_of_no_method = SCM_BOOL_F;
+    SCM goops_hell_mutex = SCM_BOOL_F;
+
+    // Primitive-generic subr handles
+    SCM subr_eqv_p = SCM_BOOL_F;
+    SCM subr_equal_p = SCM_BOOL_F;
+    SCM subr_write = SCM_BOOL_F;
+    SCM subr_display = SCM_BOOL_F;
+    SCM subr_num_eq = SCM_BOOL_F;
+    SCM subr_num_lt = SCM_BOOL_F;
+    SCM subr_num_le = SCM_BOOL_F;
+    SCM subr_num_gt = SCM_BOOL_F;
+    SCM subr_num_ge = SCM_BOOL_F;
+    SCM subr_add = SCM_BOOL_F;
+    SCM subr_sub = SCM_BOOL_F;
+    SCM subr_mul = SCM_BOOL_F;
+    SCM subr_div = SCM_BOOL_F;
+
+    std::vector<SCM> permanent_roots;
+    SCM permanent_object(SCM x) { permanent_roots.push_back(x); return x; }
+
+    std::unordered_map<std::string, SCM> symbol_table;
+    std::unordered_map<std::string, std::function<void()>> extensions;
+    std::vector<SmobTypeInfo> smob_types_;
+
+    // Subsystem initializers
+    void init_symbols();
+    void init_eq();
+    void init_list();
+    void init_vectors();
+    void init_chars();
+    void init_strings();
+    void init_srfi13_14();
+    void init_numbers();
+    void init_hashtab();
+    void init_properties();
+    void init_ports();
+    void init_read();
+    void init_print();
+    void init_struct();
+    void init_fluids();
+    void init_modules();
+    void init_eval();
+    void init_load();
+    void init_options();
+    void init_posix();
+    void init_stime();
+    void init_regex();
+    void init_socket();
+    void init_arrays();
+    void init_sort();
+    void init_random();
+    void init_srfi1_60();
+    void init_goops();
+    void init_environments();
+    void init_misc();
+    void init_error();
+
+private:
+    Heap heap_;
+    bool initialized_ = false;
+};
+
+// Global thread-local / singleton VM accessor
+VM& vm();
+
+// ============================================================================
+// Shared cross-module helper declarations
+// ============================================================================
+
+// Equality (eq.cpp)
+bool scm_eqv(SCM a, SCM b);
+bool scm_equal(SCM a, SCM b);
+
+// Hashing (hashtab.cpp)
+uint64_t scm_hash_string(std::string_view s);
+uint64_t scm_ihashq(SCM obj, uint64_t n);
+uint64_t scm_ihashv(SCM obj, uint64_t n);
+uint64_t scm_ihash(SCM obj, uint64_t n);
+SCM hash_ref(SCM table, SCM key, SCM dflt, int mode); // mode: 0=equal, 1=eq, 2=eqv
+SCM hash_set(SCM table, SCM key, SCM val, int mode);
+SCM hash_remove(SCM table, SCM key, int mode);
+SCM hash_create_handle(SCM table, SCM key, SCM init, int mode);
+SCM hash_get_handle(SCM table, SCM key, int mode);
+
+// Numbers (numbers.cpp)
+bool is_real_number(SCM x);
+bool is_rational_number(SCM x);
+bool is_integer_number(SCM x);
+bool is_exact(SCM x);
+bool is_inexact(SCM x);
+double scm_to_double(SCM x, const char* subr = "number");
+int64_t scm_to_int64(SCM x, const char* subr = "integer", int argpos = 1);
+uint64_t scm_to_uint64(SCM x, const char* subr = "integer", int argpos = 1);
+void scm_to_mpz(SCM x, mpz_t out, const char* subr = "integer", int argpos = 1);
+SCM scm_from_mpz(const mpz_t z);
+SCM scm_num_add(SCM a, SCM b);
+SCM scm_num_sub(SCM a, SCM b);
+SCM scm_num_mul(SCM a, SCM b);
+SCM scm_num_div(SCM a, SCM b);
+int scm_num_cmp(SCM a, SCM b); // <0, 0, >0 (for real numbers)
+bool scm_num_eq(SCM a, SCM b);
+SCM scm_string_to_number(std::string_view s, int radix = 10);
+std::string scm_number_to_string(SCM n, int radix = 10);
+SCM scm_exact_to_inexact(SCM n);
+SCM scm_inexact_to_exact(SCM n);
+SCM scm_quotient(SCM a, SCM b);
+SCM scm_remainder(SCM a, SCM b);
+SCM scm_modulo(SCM a, SCM b);
+SCM scm_gcd(SCM a, SCM b);
+SCM scm_lcm(SCM a, SCM b);
+SCM scm_ash(SCM n, SCM count);
+SCM scm_logand(SCM a, SCM b);
+SCM scm_logior(SCM a, SCM b);
+SCM scm_logxor(SCM a, SCM b);
+SCM scm_lognot(SCM a);
+
+// Lists (list.cpp)
+int64_t scm_ilength(SCM lst); // -1 if improper or circular
+bool is_proper_list(SCM lst);
+SCM scm_reverse(SCM lst);
+SCM scm_reverse_x(SCM lst, SCM newtail = SCM_EOL);
+SCM scm_append2(SCM a, SCM b);
+SCM scm_list_copy(SCM lst);
+SCM scm_assq(SCM key, SCM alist);
+SCM scm_assv(SCM key, SCM alist);
+SCM scm_assoc(SCM key, SCM alist);
+SCM scm_memq(SCM key, SCM lst);
+
+// Ports (ports.cpp)
+int port_getc(PortObj* p);
+int port_peekc(PortObj* p);
+void port_ungetc(PortObj* p, int c);
+void port_ungets(PortObj* p, std::string_view s);
+void port_putc(PortObj* p, char c);
+void port_puts(PortObj* p, std::string_view s);
+void port_flush(PortObj* p);
+void port_close(PortObj* p);
+SCM make_file_port(int fd, std::string_view filename, std::string_view mode, bool owns_fd = true);
+SCM make_input_string_port(std::string s);
+SCM make_output_string_port();
+void flush_all_ports();
+void simple_format_to_port(SCM port, std::string_view fmt, SCM args);
+
+// Structs (struct.cpp)
+bool is_struct_vtable(SCM x);
+SCM struct_layout(SCM s);
+SCM struct_vtable(SCM s);
+SCM struct_ref(SCM s, size_t idx);
+void struct_set(SCM s, size_t idx, SCM val);
+SCM make_struct_impl(SCM vtable, size_t tail_len, SCM init_list);
+SCM make_vtable_vtable_impl(SCM extra_fields, size_t tail_len, SCM init_list);
+SCM struct_vtable_name(SCM vt);
+void set_struct_vtable_name(SCM vt, SCM name);
+SCM struct_create_handle(SCM vt);
+bool struct_equal(SCM a, SCM b);
+
+// Arrays & Uniform Vectors (arrays.cpp)
+bool is_any_array(SCM x);
+bool array_equal(SCM a, SCM b);
+SCM uniform_vector_ref(UniformVectorObj* uv, size_t i);
+void uniform_vector_set(UniformVectorObj* uv, size_t i, SCM val);
+const char* uniform_type_tag(UniformType ut);
+SCM read_uniform_vector_body(UniformType ut, SCM list_val);
+
+// Chars (chars.cpp)
+const char* char_to_name(uint32_t c);
+int name_to_char(std::string_view name);
+
+// Strings (strings.cpp)
+SCM make_shared_substring(SCM str, size_t start, size_t end, bool read_only = false);
+
+// GOOPS (goops.cpp)
+SCM goops_class_of(SCM obj);
+SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs);
+
+// Eval/Stack helpers (eval.cpp)
+SCM build_stack_from_cont(SCM cont, SCM id = SCM_BOOL_F);
+void display_backtrace_impl(SCM stack, SCM port, int first = 0, int depth = -1);
+void display_error_impl(SCM stack, SCM port, SCM subr, SCM message, SCM args, SCM rest);
+
+} // namespace guile
