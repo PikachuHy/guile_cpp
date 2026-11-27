@@ -74,8 +74,19 @@ SCM VM::current_module_transformer() {
     return mod_field(mod, MODULE_INDEX_TRANSFORMER);
 }
 
-SCM VM::module_variable(SCM mod, SCM sym) {
+static SCM module_variable_uncached(VM& v, SCM mod, SCM sym,
+                                    SCM* visited_buf, size_t& visited_len, size_t visited_cap,
+                                    std::vector<SCM>& visited_ovf, bool& saw_binder) {
     if (!is_struct(mod)) return SCM_BOOL_F;
+    for (size_t i = 0; i < visited_len; ++i) {
+        if (visited_buf[i] == mod) return SCM_BOOL_F;
+    }
+    for (SCM m : visited_ovf) {
+        if (m == mod) return SCM_BOOL_F;
+    }
+    if (visited_len < visited_cap) visited_buf[visited_len++] = mod;
+    else visited_ovf.push_back(mod);
+
     SCM obarray = mod_field(mod, MODULE_INDEX_OBARRAY);
     if (is_hashtable(obarray)) {
         SCM b = hash_ref(obarray, sym, SCM_BOOL_F, 1);
@@ -83,22 +94,46 @@ SCM VM::module_variable(SCM mod, SCM sym) {
     }
     SCM binder = mod_field(mod, MODULE_INDEX_BINDER);
     if (binder.is_true()) {
-        SCM b = call3(binder, mod, sym, SCM_BOOL_F);
+        saw_binder = true;
+        SCM b = v.call3(binder, mod, sym, SCM_BOOL_F);
         if (b.is_true()) return b;
     }
     SCM uses = mod_field(mod, MODULE_INDEX_USES);
     while (is_pair(uses)) {
-        SCM b = module_variable(car(uses), sym);
+        SCM b = module_variable_uncached(v, car(uses), sym, visited_buf, visited_len, visited_cap, visited_ovf, saw_binder);
         if (b.is_true()) return b;
         uses = cdr(uses);
     }
     return SCM_BOOL_F;
 }
 
+SCM VM::module_variable(SCM mod, SCM sym) {
+    if (!is_struct(mod)) return SCM_BOOL_F;
+    size_t cidx = (((mod.bits >> 4) * 2654435761ULL) ^ ((sym.bits >> 4) * 2246822519ULL)) & (MOD_VAR_CACHE_SIZE - 1);
+    auto& ce = mod_var_cache[cidx];
+    if (ce.epoch == module_epoch && ce.mod_bits == mod.bits && ce.sym_bits == sym.bits) [[likely]] {
+        return SCM(ce.var_bits);
+    }
+    SCM visited_buf[128];
+    size_t visited_len = 0;
+    std::vector<SCM> visited_ovf;
+    bool saw_binder = false;
+    uint64_t ep = module_epoch;
+    SCM res = module_variable_uncached(*this, mod, sym, visited_buf, visited_len, 128, visited_ovf, saw_binder);
+    if (!saw_binder && ep == module_epoch) {
+        ce.mod_bits = mod.bits;
+        ce.sym_bits = sym.bits;
+        ce.var_bits = res.bits;
+        ce.epoch = ep;
+    }
+    return res;
+}
+
 SCM VM::eval_closure_lookup(SCM eclo, SCM sym, bool definep) {
     auto* ec = as_obj<EvalClosureObj>(eclo);
     if (definep) {
         if (ec->is_interface) return SCM_BOOL_F;
+        ++module_epoch;
         if (is_variable(module_make_local_var) && !as_obj<VariableObj>(module_make_local_var)->value.is_undefined()) {
             return call2(as_obj<VariableObj>(module_make_local_var)->value, ec->module, sym);
         }

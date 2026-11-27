@@ -194,6 +194,7 @@ SCM hash_create_handle(SCM table, SCM key, SCM init, int mode) {
             rehash_table(ht, mode);
         }
     }
+    if (mode == 1) ++vm().module_epoch;
     return entry;
 }
 
@@ -205,6 +206,7 @@ SCM hash_ref(SCM table, SCM key, SCM dflt, int mode) {
 SCM hash_set(SCM table, SCM key, SCM val, int mode) {
     SCM h = hash_create_handle(table, key, val, mode);
     set_cdr(h, val);
+    if (mode == 1) ++vm().module_epoch;
     return val;
 }
 
@@ -220,6 +222,7 @@ SCM hash_remove(SCM table, SCM key, int mode) {
             if (prev.is_null()) (*buckets)[idx] = cdr(cur);
             else set_cdr(prev, cdr(cur));
             if (is_hashtable(table) && as_obj<HashTableObj>(table)->count > 0) --as_obj<HashTableObj>(table)->count;
+            if (mode == 1) ++vm().module_epoch;
             return entry;
         }
         prev = cur;
@@ -446,6 +449,7 @@ void VM::init_hashtab() {
         auto* ht = as_obj<HashTableObj>(a[0]);
         for (SCM& b : ht->buckets) b = SCM_EOL;
         ht->count = 0;
+        ++module_epoch;
         return SCM_UNSPECIFIED;
     });
 

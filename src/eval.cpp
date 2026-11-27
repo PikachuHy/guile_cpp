@@ -658,6 +658,7 @@ void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, i
 }
 
 SCM run_cek(VM& v, CekState& st) {
+    v.check_c_stack();
     SCM base_dw = v.current_dynwind;
     int my_depth = ++v.trampoline_depth;
     // Root st.args across GC!
@@ -1348,7 +1349,15 @@ SCM run_cek(VM& v, CekState& st) {
 
                 if (is_closure(proc)) {
                     auto* cl = as_obj<ClosureObj>(proc);
-                    if (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_should_compile(cl) && bytecode_compile_closure(cl))) {
+                    // Avoid unbounded C-stack ping-pong between CEK and bytecode VM
+                    // on deep mutual recursion: when C stack is already past half the
+                    // limit and the closure is CEK-compatible (no bytecode-only upvals),
+                    // execute it directly on the heap-allocated CEK continuation stack.
+                    bool prefer_cek = (cl->inline_upval_cnt == 0 && cl->upvals.is_false() &&
+                                       is_pair(cl->body) &&
+                                       v.c_stack_used() > (v.c_stack_limit_bytes() >> 1));
+                    if (!prefer_cek &&
+                        (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_should_compile(cl) && bytecode_compile_closure(cl)))) {
                         st.val = bytecode_run_closure(cl, st.args.data(), nargs);
                         st.mode = StepMode::ApplyVal;
                         continue;
@@ -1616,6 +1625,7 @@ SCM run_cek(VM& v, CekState& st) {
                                 continue;
                             }
                             auto* cf = v.heap().alloc<ContFrameObj>(ContKind::MapLoop, st.cont);
+                            cf->expr = SCM_EOL;
                             cf->aux = fn;
                             cf->aux2 = next_lists_h;
                             cf->aux3 = SCM::from_fixnum(mode);
@@ -2524,8 +2534,7 @@ SCM run_cek(VM& v, CekState& st) {
                     st.mode = StepMode::ApplyVal;
                     continue;
                 }
-                SmallScmVec results = cf->vals;
-                if (mode == 0) results.push_back(st.val);
+                SCM rev_results = (mode == 0) ? v.cons(st.val, cf->expr) : SCM_EOL;
 
                 // Extract next elements from cf->aux2 (list of remaining lists)
                 SCM rem = cf->aux2;
@@ -2554,17 +2563,25 @@ SCM run_cek(VM& v, CekState& st) {
                     if (any_nonempty && (mode == 0 || mode == 1)) {
                         v.out_of_range(mode == 0 ? "map" : "for-each", cf->aux2);
                     }
-                    if (mode == 0) st.val = v.list_n(results.data(), results.size());
+                    if (mode == 0) {
+                        SCM out = SCM_EOL;
+                        SCM cur = rev_results;
+                        while (is_pair(cur)) {
+                            out = v.cons(car(cur), out);
+                            cur = cdr(cur);
+                        }
+                        st.val = out;
+                    }
                     else if (mode == 1) st.val = SCM_UNSPECIFIED;
                     // For and-map / or-map, st.val already holds the last result!
                     st.mode = StepMode::ApplyVal;
                     continue;
                 }
                 auto* ncf = v.heap().alloc<ContFrameObj>(ContKind::MapLoop, st.cont);
+                ncf->expr = rev_results;
                 ncf->aux = cf->aux;
                 ncf->aux2 = next_h;
                 ncf->aux3 = cf->aux3;
-                ncf->vals = std::move(results);
                 st.cont = SCM::from_obj(ncf);
                 st.mode = StepMode::ApplyProc;
                 st.proc = cf->aux;

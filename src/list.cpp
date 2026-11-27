@@ -157,15 +157,42 @@ SCM scm_memq(SCM key, SCM lst) {
     return SCM_BOOL_F;
 }
 
-static SCM copy_tree_rec(SCM obj, std::unordered_set<uint64_t>& visiting) {
+static SCM copy_tree_rec(SCM obj, std::unordered_set<uint64_t>& visiting, int depth) {
+    if (depth > 4096) {
+        vm().error(vm().make_symbol("stack-overflow"), "copy-tree", "Stack overflow");
+    }
     if (is_pair(obj)) {
-        if (!visiting.insert(obj.bits).second) {
-            vm().error(vm().sym_syntax_error, "copy-tree", "Bad expression: circular list");
+        SCM head = SCM_EOL;
+        SCM tail = SCM_EOL;
+        SCM cur = obj;
+        SCM slow = obj;
+        size_t step = 0;
+        std::vector<uint64_t> spine_visited;
+        bool track_set = (depth > 32);
+        while (is_pair(cur)) {
+            if (track_set) {
+                if (!visiting.insert(cur.bits).second) {
+                    for (uint64_t b : spine_visited) visiting.erase(b);
+                    vm().error(vm().sym_syntax_error, "copy-tree", "Bad expression: circular list");
+                }
+                spine_visited.push_back(cur.bits);
+            } else {
+                if (++step > 1 && cur == slow) {
+                    vm().error(vm().sym_syntax_error, "copy-tree", "Bad expression: circular list");
+                }
+                if ((step & 1) == 0 && is_pair(slow)) slow = cdr(slow);
+            }
+            SCM a = copy_tree_rec(car(cur), visiting, depth + 1);
+            SCM cell = vm().cons(a, SCM_EOL);
+            if (head.is_null()) head = tail = cell;
+            else { set_cdr(tail, cell); tail = cell; }
+            cur = cdr(cur);
         }
-        SCM a = copy_tree_rec(car(obj), visiting);
-        SCM d = copy_tree_rec(cdr(obj), visiting);
-        visiting.erase(obj.bits);
-        return vm().cons(a, d);
+        if (!cur.is_null()) {
+            set_cdr(tail, copy_tree_rec(cur, visiting, depth + 1));
+        }
+        for (uint64_t b : spine_visited) visiting.erase(b);
+        return head;
     }
     if (is_vector(obj)) {
         if (!visiting.insert(obj.bits).second) {
@@ -176,7 +203,7 @@ static SCM copy_tree_rec(SCM obj, std::unordered_set<uint64_t>& visiting) {
         SCM nv = vm().make_vector(n, SCM_UNSPECIFIED);
         auto* nvec = as_obj<VectorObj>(nv);
         for (size_t i = 0; i < n; ++i) {
-            nvec->elts[i] = copy_tree_rec(vec->elts[i], visiting);
+            nvec->elts[i] = copy_tree_rec(vec->elts[i], visiting, depth + 1);
         }
         visiting.erase(obj.bits);
         return nv;
@@ -186,7 +213,7 @@ static SCM copy_tree_rec(SCM obj, std::unordered_set<uint64_t>& visiting) {
 
 static SCM copy_tree_impl(SCM obj) {
     std::unordered_set<uint64_t> visiting;
-    return copy_tree_rec(obj, visiting);
+    return copy_tree_rec(obj, visiting, 0);
 }
 
 void VM::init_list() {

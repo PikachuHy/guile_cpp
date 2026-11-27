@@ -513,6 +513,25 @@ int main() {
                       (= (hash test-smob-1 1234567) (hash test-smob-2 1234567)))
             )", "(#t #t)");
         }
+
+        check_eval("nested named-let inside outer named-let tail-call arg", R"(
+            (let ((f (lambda (n)
+                       (let outer ((i 0) (acc 0))
+                         (if (>= i n)
+                             acc
+                             (outer (+ i 1)
+                                    (let inner ((j 0) (s acc))
+                                      (if (>= j i) s (inner (+ j 1) (+ s 1))))))))))
+              (list (f 5) (f 10)))
+        )", "(10 45)");
+
+        check_eval("deeply nested list printing exceeds 200 levels", R"(
+            (let loop ((n 300) (x "leaf"))
+              (if (= n 0)
+                  (let ((s (call-with-output-string (lambda (p) (write x p)))))
+                    (number? (string-contains s "\"leaf\"")))
+                  (loop (- n 1) (list x))))
+        )", "#t");
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";

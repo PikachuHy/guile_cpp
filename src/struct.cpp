@@ -227,6 +227,7 @@ void struct_set(SCM handle, size_t p, SCM val) {
         st->slots[p] = scm_to_uint64(val, "struct-set!", 3);
     } else if (ftype == 'p') {
         st->slots[p] = val.bits;
+        if (st->vtable == vm().module_type) ++vm().module_epoch;
     } else {
         vm().misc_error("struct-set!", "self fields immutable");
     }

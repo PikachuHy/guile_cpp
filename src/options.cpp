@@ -128,6 +128,7 @@ static SCM options_interface_debug(VM& v, const SCM* a, size_t nargs) {
         r = v.cons(v.make_symbol("frames"), v.cons(v.make_integer(v.debug_opts.frames), r));
         r = v.cons(v.make_symbol("indent"), v.cons(v.make_integer(v.debug_opts.indent), r));
         r = v.cons(v.make_symbol("width"), v.cons(v.make_integer(v.debug_opts.width), r));
+        r = v.cons(v.make_symbol("stack"), v.cons(v.make_uinteger(v.debug_opts.stack), r));
         return r;
     };
     if (nargs == 0 || a[0].is_undefined() || a[0].is_false()) return get_list();
@@ -160,6 +161,7 @@ static SCM options_interface_debug(VM& v, const SCM* a, size_t nargs) {
             else if (k == v.make_symbol("frames") && is_pair(cur)) { v.debug_opts.frames = static_cast<int>(scm_to_int64(car(cur), "debug-options", 1)); cur = cdr(cur); }
             else if (k == v.make_symbol("indent") && is_pair(cur)) { v.debug_opts.indent = static_cast<int>(scm_to_int64(car(cur), "debug-options", 1)); cur = cdr(cur); }
             else if (k == v.make_symbol("width") && is_pair(cur)) { v.debug_opts.width = static_cast<int>(scm_to_int64(car(cur), "debug-options", 1)); cur = cdr(cur); }
+            else if (k == v.make_symbol("stack") && is_pair(cur)) { int64_t s = scm_to_int64(car(cur), "debug-options", 1); v.debug_opts.stack = s > 0 ? static_cast<size_t>(s) : 0; cur = cdr(cur); }
         }
     }
     return get_list();

@@ -7,7 +7,7 @@ namespace guile {
 namespace {
 
 void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) {
-    if (depth > 200) {
+    if (depth > 4000) {
         port_puts(p, "...");
         return;
     }
@@ -52,16 +52,24 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
     case ObjTag::Pair: {
         port_putc(p, '(');
         SCM cur = obj;
+        SCM slow = obj;
         bool first = true;
+        bool cyclic = false;
         int len = 0;
         while (is_pair(cur)) {
             if (!first) port_putc(p, ' ');
             first = false;
-            if (++len > 10000) { port_puts(p, "..."); break; }
+            if (++len > 1000000) { port_puts(p, "..."); cyclic = true; break; }
             print_obj(car(cur), port_scm, p, display_mode, depth + 1);
             cur = cdr(cur);
+            if ((len & 1) == 0 && is_pair(slow)) slow = cdr(slow);
+            if (len > 1 && cur == slow && is_pair(cur)) {
+                port_puts(p, " . #0#");
+                cyclic = true;
+                break;
+            }
         }
-        if (!cur.is_null() && len <= 10000) {
+        if (!cur.is_null() && !cyclic) {
             port_puts(p, " . ");
             print_obj(cur, port_scm, p, display_mode, depth + 1);
         }

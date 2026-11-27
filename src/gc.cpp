@@ -624,6 +624,7 @@ __attribute__((noinline))
 void Heap::collect() {
     if (in_gc_) return;
     in_gc_ = true;
+    ++vm().module_epoch;
     auto t0 = std::chrono::steady_clock::now();
 
     std::vector<Obj*> worklist;

@@ -327,6 +327,7 @@ struct DebugOptions {
     bool procnames = true;
     bool cheap = true;
     bool trace = false;
+    size_t stack = 0; // 0 => default C-stack safety cap (5 MB)
 };
 
 // ============================================================================
@@ -440,6 +441,27 @@ public:
     // Error throwing
     [[noreturn]] void throw_scm(SCM key, SCM args);
     [[noreturn]] void error(SCM key, const char* subr, const std::string& msg, SCM args = SCM_EOL, SCM rest = SCM_BOOL_F);
+    inline size_t c_stack_used() const {
+        volatile char probe = 0;
+        void* base = heap_.stack_base();
+        if (!base) return 0;
+        ptrdiff_t used = static_cast<const char*>(base) - const_cast<const char*>(&probe);
+        if (used < 0) used = -used;
+        return static_cast<size_t>(used);
+    }
+    inline size_t c_stack_limit_bytes() const {
+        size_t limit_bytes = 5UL * 1024UL * 1024UL;
+        if (debug_opts.stack > 0) {
+            size_t opt_bytes = debug_opts.stack * sizeof(void*);
+            if (opt_bytes < limit_bytes) limit_bytes = opt_bytes;
+        }
+        return limit_bytes;
+    }
+    inline void check_c_stack() {
+        if (c_stack_used() > c_stack_limit_bytes()) [[unlikely]] {
+            error(make_symbol("stack-overflow"), nullptr, "Stack overflow", SCM_EOL, SCM_BOOL_F);
+        }
+    }
     [[noreturn]] void misc_error(const char* subr, const std::string& msg, SCM args = SCM_EOL);
     [[noreturn]] void wrong_type_arg(const char* subr, int pos, SCM bad_val, const char* expected = nullptr);
     [[noreturn]] void wrong_num_args(const char* subr, SCM proc = SCM_BOOL_F);
@@ -664,6 +686,15 @@ public:
     bool fast_callcc_ok = true;
     bool jit_enabled = true;
     uint64_t jit_epoch = 1;
+    uint64_t module_epoch = 1;
+    struct ModVarCacheEntry {
+        uint64_t mod_bits = 0;
+        uint64_t sym_bits = 0;
+        uint64_t var_bits = 0;
+        uint64_t epoch = 0;
+    };
+    static constexpr size_t MOD_VAR_CACHE_SIZE = 8192;
+    ModVarCacheEntry mod_var_cache[MOD_VAR_CACHE_SIZE];
     int bc_vm_depth = 0;
     int next_bc_inv_id = 0;
     std::vector<int> active_bc_invs;

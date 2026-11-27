@@ -1326,15 +1326,19 @@ struct FnCompiler {
             // Check if calling an inlined named-let loop in tail position!
             int li = find_local(op_expr);
             if (li >= 0 && locals[static_cast<size_t>(li)].is_loop) {
-                const auto& lp = loops[static_cast<size_t>(locals[static_cast<size_t>(li)].loop_id)];
+                if (!tail) { failed = true; return false; }
+                size_t loop_id = static_cast<size_t>(locals[static_cast<size_t>(li)].loop_id);
                 // Collect args
                 std::vector<SCM> cargs;
                 SCM a = arg_exprs;
                 while (is_pair(a)) { cargs.push_back(car(a)); a = cdr(a); }
-                if (!a.is_null() || cargs.size() != lp.param_slots.size()) { failed = true; return false; }
+                if (!a.is_null() || cargs.size() != loops[loop_id].param_slots.size()) { failed = true; return false; }
                 for (SCM ae : cargs) {
                     if (!compile_expr(ae, false)) return false;
                 }
+                // Re-index loops[loop_id] AFTER compiling args because nested
+                // named-lets inside argument expressions can reallocate `loops`.
+                const auto& lp = loops[loop_id];
                 for (size_t i = cargs.size(); i > 0; --i) {
                     uint16_t sl = lp.param_slots[i - 1];
                     // If boxed (captured by inner lambda inside loop), allocate fresh box for next iteration!
@@ -1759,6 +1763,7 @@ static inline void fast_hash_store(SCM ht_scm, HashTableObj* ht, SCM key, SCM va
 static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t entry_nargs,
                              ContinuationObj* resume_k = nullptr, SCM resume_val = SCM_UNSPECIFIED) {
     auto& v = vm();
+    v.check_c_stack();
     auto& eng = bc_engine();
 
     const size_t entry_sp = eng.active_sp;
