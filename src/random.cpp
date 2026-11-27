@@ -105,20 +105,15 @@ void VM::init_random() {
                 if (n <= 0) out_of_range("random", a[0]);
                 return make_uinteger(rstate_next_u64(rs) % static_cast<uint64_t>(n));
             }
-            mpz_t zn, zr;
-            mpz_init(zn); mpz_init(zr);
-            scm_to_mpz(a[0], zn, "random", 1);
-            if (mpz_sgn(zn) <= 0) { mpz_clear(zn); mpz_clear(zr); out_of_range("random", a[0]); }
-            size_t bits = mpz_sizeinbase(zn, 2);
-            mpz_set_ui(zr, 0);
-            for (size_t b = 0; b < bits; b += 64) {
-                mpz_mul_2exp(zr, zr, 64);
-                mpz_add_ui(zr, zr, rstate_next_u64(rs));
-            }
-            mpz_mod(zr, zr, zn);
-            SCM res = scm_from_mpz(zr);
-            mpz_clear(zn); mpz_clear(zr);
-            return res;
+            uint64_t scratch = 0;
+            BigIntView zn = scm_to_bigint_view(a[0], scratch, "random", 1);
+            if (zn.sgn() <= 0) out_of_range("random", a[0]);
+            size_t nlimbs = (zn.bit_length_abs() + 63) >> 6;
+            BigInt zr;
+            uint64_t* rp = zr.alloc_uninit(nlimbs);
+            for (size_t i = 0; i < nlimbs; ++i) rp[i] = rstate_next_u64(rs);
+            zr.set_size_and_normalize(nlimbs, false);
+            return scm_from_bigint(BigInt::mod(zr, zn));
         }
         if (is_real_obj(a[0])) {
             double n = as_obj<RealObj>(a[0])->val;

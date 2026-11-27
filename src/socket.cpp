@@ -17,31 +17,16 @@ int port_or_fd(SCM x, const char* subr, int pos) {
     return static_cast<int>(scm_to_int64(x, subr, pos));
 }
 
-void mpz_to_ipv6_bytes(SCM num, uint8_t out[16], const char* subr, int pos) {
-    std::memset(out, 0, 16);
-    mpz_t z;
-    mpz_init(z);
-    scm_to_mpz(num, z, subr, pos);
-    if (mpz_sgn(z) < 0 || (mpz_sgn(z) > 0 && mpz_sizeinbase(z, 2) > 128)) {
-        mpz_clear(z);
+void bigint_to_ipv6_bytes(SCM num, uint8_t out[16], const char* subr, int pos) {
+    uint64_t scratch = 0;
+    BigIntView z = scm_to_bigint_view(num, scratch, subr, pos);
+    if (!BigInt::to_be_bytes(z, out, 16)) {
         vm().out_of_range(subr, num);
     }
-    if (mpz_sgn(z) > 0) {
-        size_t count = 0;
-        uint8_t tmp[16]{};
-        mpz_export(tmp, &count, 1, 1, 1, 0, z);
-        if (count <= 16) std::memcpy(out + (16 - count), tmp, count);
-    }
-    mpz_clear(z);
 }
 
 SCM ipv6_bytes_to_scm(const uint8_t in[16]) {
-    mpz_t z;
-    mpz_init(z);
-    mpz_import(z, 16, 1, 1, 1, 0, in);
-    SCM res = scm_from_mpz(z);
-    mpz_clear(z);
-    return res;
+    return scm_from_bigint(BigInt::from_be_bytes(in, 16));
 }
 
 // Convert either a socket-address vector OR (fam arg1 [arg2 ...]) into sockaddr_storage
@@ -72,7 +57,7 @@ socklen_t fill_sockaddr(const SCM* args, size_t nargs, struct sockaddr_storage* 
         if (fields.size() < 3) vm().wrong_num_args(subr);
         auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(ss);
         sin6->sin6_family = AF_INET6;
-        mpz_to_ipv6_bytes(fields[1], sin6->sin6_addr.s6_addr, subr, 2);
+        bigint_to_ipv6_bytes(fields[1], sin6->sin6_addr.s6_addr, subr, 2);
         uint64_t port = scm_to_uint64(fields[2], subr, 3);
         if (port > 0xFFFFULL) vm().out_of_range(subr, fields[2]);
         sin6->sin6_port = htons(static_cast<uint16_t>(port));
@@ -224,7 +209,7 @@ void VM::init_socket() {
         }
         if (af == AF_INET6) {
             uint8_t raw[16]{};
-            mpz_to_ipv6_bytes(a[1], raw, "inet-ntop", 2);
+            bigint_to_ipv6_bytes(a[1], raw, "inet-ntop", 2);
             if (!::inet_ntop(af, raw, buf, sizeof(buf))) syserror("inet-ntop", errno);
             return make_string(buf);
         }

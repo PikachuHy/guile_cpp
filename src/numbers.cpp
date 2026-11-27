@@ -22,21 +22,27 @@ SCM VM::make_uinteger(uint64_t v) {
     if (v <= static_cast<uint64_t>(SCM::FIXNUM_MAX)) {
         return SCM::from_fixnum(static_cast<int64_t>(v));
     }
-    auto* b = heap_.alloc<BignumObj>();
-    mpz_set_ui(b->val, v);
-    return SCM::from_obj(b);
+    return heap_.alloc_scm<BignumObj>(v);
 }
 
-SCM scm_from_mpz(const mpz_t z) {
-    if (mpz_fits_slong_p(z)) {
-        int64_t v = mpz_get_si(z);
+SCM scm_from_bigint(BigInt&& z) {
+    if (z.fits_i64()) {
+        int64_t v = z.to_i64();
+        if (SCM::fits_fixnum(v)) return SCM::from_fixnum(v);
+    }
+    return vm().heap().alloc_scm<BignumObj>(std::move(z));
+}
+
+SCM scm_from_bigint(const BigInt& z) {
+    if (z.fits_i64()) {
+        int64_t v = z.to_i64();
         if (SCM::fits_fixnum(v)) return SCM::from_fixnum(v);
     }
     return vm().heap().alloc_scm<BignumObj>(z);
 }
 
-SCM VM::make_bignum(const mpz_t v) {
-    return scm_from_mpz(v);
+SCM VM::make_bignum(BigInt v) {
+    return scm_from_bigint(std::move(v));
 }
 
 SCM VM::make_real(double v) {
@@ -51,37 +57,54 @@ SCM VM::make_complex(double r, double i) {
 }
 
 SCM VM::make_fraction(SCM num, SCM den) {
-    mpz_t n, d, g;
-    mpz_init(n); mpz_init(d); mpz_init(g);
-    scm_to_mpz(num, n, "/", 1);
-    scm_to_mpz(den, d, "/", 2);
-    if (mpz_sgn(d) == 0) {
-        mpz_clear(n); mpz_clear(d); mpz_clear(g);
-        num_overflow("/");
+    // Fast fixnum/fixnum path
+    if (num.is_fixnum() && den.is_fixnum()) {
+        int64_t n = num.to_fixnum();
+        int64_t d = den.to_fixnum();
+        if (d == 0) num_overflow("/");
+        if (n == 0) return SCM::from_fixnum(0);
+        if (d < 0) { n = -n; d = -d; } // note: FIXNUM_MIN is -2^61, -FIXNUM_MIN fits in int64_t!
+        uint64_t un = (n >= 0) ? static_cast<uint64_t>(n) : static_cast<uint64_t>(-n);
+        uint64_t ud = static_cast<uint64_t>(d);
+        // Binary GCD on uint64_t
+        unsigned sa = static_cast<unsigned>(std::countr_zero(un));
+        unsigned sb = static_cast<unsigned>(std::countr_zero(ud));
+        unsigned sh = std::min(sa, sb);
+        uint64_t a = un >> sa, b = ud >> sb;
+        while (a != b) {
+            if (a > b) { a -= b; a >>= std::countr_zero(a); }
+            else       { b -= a; b >>= std::countr_zero(b); }
+        }
+        uint64_t g = a << sh;
+        if (g > 1) {
+            n /= static_cast<int64_t>(g);
+            d /= static_cast<int64_t>(g);
+        }
+        if (d == 1) return make_integer(n);
+        return heap_.alloc_scm<FractionObj>(make_integer(n), make_integer(d));
     }
-    if (mpz_sgn(n) == 0) {
-        mpz_clear(n); mpz_clear(d); mpz_clear(g);
-        return SCM::from_fixnum(0);
+
+    uint64_t sn_buf = 0, sd_buf = 0;
+    BigIntView nv = scm_to_bigint_view(num, sn_buf, "/", 1);
+    BigIntView dv = scm_to_bigint_view(den, sd_buf, "/", 2);
+    if (dv.is_zero()) num_overflow("/");
+    if (nv.is_zero()) return SCM::from_fixnum(0);
+    BigInt n(nv), d(dv);
+    if (d.is_neg()) {
+        n.negate();
+        d.abs_inplace();
     }
-    if (mpz_sgn(d) < 0) {
-        mpz_neg(n, n);
-        mpz_neg(d, d);
+    BigInt g = BigInt::gcd(n, d);
+    if (g.size() > 1 || g.low_u64() > 1) {
+        n = BigInt::divexact(n, g);
+        d = BigInt::divexact(d, g);
     }
-    mpz_gcd(g, n, d);
-    if (mpz_cmp_ui(g, 1) > 0) {
-        mpz_divexact(n, n, g);
-        mpz_divexact(d, d, g);
+    if (d.size() == 1 && d.data()[0] == 1) {
+        return scm_from_bigint(std::move(n));
     }
-    SCM res;
-    if (mpz_cmp_ui(d, 1) == 0) {
-        res = scm_from_mpz(n);
-    } else {
-        SCM sn = scm_from_mpz(n);
-        SCM sd = scm_from_mpz(d);
-        res = heap_.alloc_scm<FractionObj>(sn, sd);
-    }
-    mpz_clear(n); mpz_clear(d); mpz_clear(g);
-    return res;
+    SCM sn = scm_from_bigint(std::move(n));
+    SCM sd = scm_from_bigint(std::move(d));
+    return heap_.alloc_scm<FractionObj>(sn, sd);
 }
 
 bool is_exact(SCM x) {
@@ -125,21 +148,29 @@ bool is_integer_number(SCM x) {
     return false;
 }
 
-void scm_to_mpz(SCM x, mpz_t out, const char* subr, int argpos) {
+BigInt scm_to_bigint(SCM x, const char* subr, int argpos) {
+    if (x.is_fixnum()) return BigInt(x.to_fixnum());
+    if (is_bignum(x)) return as_obj<BignumObj>(x)->val;
+    vm().wrong_type_arg(subr, argpos, x, "exact integer");
+}
+
+BigIntView scm_to_bigint_view(SCM x, uint64_t& scratch_limb, const char* subr, int argpos) {
     if (x.is_fixnum()) {
-        mpz_set_si(out, x.to_fixnum());
-    } else if (is_bignum(x)) {
-        mpz_set(out, as_obj<BignumObj>(x)->val);
-    } else {
-        vm().wrong_type_arg(subr, argpos, x, "exact integer");
+        int64_t v = x.to_fixnum();
+        if (v == 0) return {&scratch_limb, 0, false};
+        if (v > 0) { scratch_limb = static_cast<uint64_t>(v); return {&scratch_limb, 1, false}; }
+        scratch_limb = 0ULL - static_cast<uint64_t>(v);
+        return {&scratch_limb, 1, true};
     }
+    if (is_bignum(x)) return as_obj<BignumObj>(x)->val.view();
+    vm().wrong_type_arg(subr, argpos, x, "exact integer");
 }
 
 int64_t scm_to_int64(SCM x, const char* subr, int argpos) {
     if (x.is_fixnum()) return x.to_fixnum();
     if (is_bignum(x)) {
         auto* b = as_obj<BignumObj>(x);
-        if (mpz_fits_slong_p(b->val)) return mpz_get_si(b->val);
+        if (b->val.fits_i64()) return b->val.to_i64();
         vm().out_of_range(subr, x);
     }
     vm().wrong_type_arg(subr, argpos, x, "exact integer");
@@ -153,111 +184,22 @@ uint64_t scm_to_uint64(SCM x, const char* subr, int argpos) {
     }
     if (is_bignum(x)) {
         auto* b = as_obj<BignumObj>(x);
-        if (mpz_sgn(b->val) < 0 || !mpz_fits_ulong_p(b->val)) vm().out_of_range(subr, x);
-        return mpz_get_ui(b->val);
+        if (!b->val.fits_u64()) vm().out_of_range(subr, x);
+        return b->val.to_u64();
     }
     vm().wrong_type_arg(subr, argpos, x, "exact non-negative integer");
-}
-
-// Exact IEEE 754 round-to-nearest-even conversion from GMP mpz to double
-static double mpz_to_double_exact(const mpz_t z) {
-    int sgn = mpz_sgn(z);
-    if (sgn == 0) return 0.0;
-    mpz_t a;
-    mpz_init(a);
-    mpz_abs(a, z);
-    size_t bits = mpz_sizeinbase(a, 2);
-    double res = 0.0;
-    if (bits <= 53) {
-        res = mpz_get_d(a);
-    } else if (bits > 1024) {
-        res = std::numeric_limits<double>::infinity();
-    } else {
-        size_t shift = bits - 53;
-        mpz_t q;
-        mpz_init(q);
-        mpz_tdiv_q_2exp(q, a, shift);
-        bool half = mpz_tstbit(a, shift - 1) != 0;
-        bool sticky = (shift >= 2) && (mpz_scan1(a, 0) < shift - 1);
-        if (half && (sticky || mpz_tstbit(q, 0) != 0)) {
-            mpz_add_ui(q, q, 1);
-        }
-        res = std::ldexp(mpz_get_d(q), static_cast<int>(shift));
-        mpz_clear(q);
-    }
-    mpz_clear(a);
-    return sgn < 0 ? -res : res;
-}
-
-// Exact IEEE 754 round-to-nearest-even conversion from exact fraction num/den to double
-static double frac_to_double_exact(const mpz_t num, const mpz_t den) {
-    int ns = mpz_sgn(num);
-    if (ns == 0) return 0.0;
-    bool neg = (ns < 0) != (mpz_sgn(den) < 0);
-    mpz_t n, d;
-    mpz_init(n); mpz_init(d);
-    mpz_abs(n, num); mpz_abs(d, den);
-    size_t nb = mpz_sizeinbase(n, 2);
-    size_t db = mpz_sizeinbase(d, 2);
-    double res = 0.0;
-    if (nb <= 53 && db <= 53) {
-        res = mpz_get_d(n) / mpz_get_d(d);
-    } else {
-        int64_t exp = static_cast<int64_t>(nb) - static_cast<int64_t>(db);
-        if (exp > 1025) {
-            res = std::numeric_limits<double>::infinity();
-        } else if (exp < -1076) {
-            res = 0.0;
-        } else {
-            // Scale so quotient has ~53..54 bits (or appropriate subnormal precision)
-            int64_t shift = 53 - exp;
-            if (exp < -1022) shift = 1075; // subnormal alignment
-            mpz_t sn, sd, q, r;
-            mpz_init(sn); mpz_init(sd); mpz_init(q); mpz_init(r);
-            if (shift >= 0) {
-                mpz_mul_2exp(sn, n, static_cast<mp_bitcnt_t>(shift));
-                mpz_set(sd, d);
-            } else {
-                mpz_set(sn, n);
-                mpz_mul_2exp(sd, d, static_cast<mp_bitcnt_t>(-shift));
-            }
-            mpz_tdiv_qr(q, r, sn, sd);
-            // If q has 54 bits (possible because nb-db can underestimate by 1), shift down 1
-            if (mpz_sizeinbase(q, 2) > 53 && exp >= -1022) {
-                int lsb = mpz_tstbit(q, 0);
-                mpz_tdiv_q_2exp(q, q, 1);
-                mpz_mul_2exp(r, r, 0);
-                if (lsb) mpz_add(r, r, sd);
-                mpz_mul_2exp(sd, sd, 1);
-                --shift;
-            }
-            // Round to nearest even: compare 2*r vs sd
-            mpz_mul_2exp(r, r, 1);
-            int cmp = mpz_cmp(r, sd);
-            if (cmp > 0 || (cmp == 0 && mpz_tstbit(q, 0) != 0)) {
-                mpz_add_ui(q, q, 1);
-            }
-            res = std::ldexp(mpz_get_d(q), static_cast<int>(-shift));
-            mpz_clear(sn); mpz_clear(sd); mpz_clear(q); mpz_clear(r);
-        }
-    }
-    mpz_clear(n); mpz_clear(d);
-    return neg ? -res : res;
 }
 
 double scm_to_double(SCM x, const char* subr) {
     if (x.is_fixnum()) return static_cast<double>(x.to_fixnum());
     if (is_real_obj(x)) return as_obj<RealObj>(x)->val;
-    if (is_bignum(x)) return mpz_to_double_exact(as_obj<BignumObj>(x)->val);
+    if (is_bignum(x)) return as_obj<BignumObj>(x)->val.to_double_exact();
     if (is_fraction(x)) {
         auto* f = as_obj<FractionObj>(x);
-        mpz_t zn, zd;
-        mpz_init(zn); mpz_init(zd);
-        scm_to_mpz(f->num, zn, subr, 1);
-        scm_to_mpz(f->den, zd, subr, 1);
-        double d = frac_to_double_exact(zn, zd);
-        mpz_clear(zn); mpz_clear(zd);
-        return d;
+        uint64_t sn = 0, sd = 0;
+        BigIntView zn = scm_to_bigint_view(f->num, sn, subr, 1);
+        BigIntView zd = scm_to_bigint_view(f->den, sd, subr, 1);
+        return BigRat::to_double_exact(zn, zd);
     }
     if (is_complex_obj(x) && as_obj<ComplexObj>(x)->imag == 0.0) {
         return as_obj<ComplexObj>(x)->real;
@@ -273,28 +215,53 @@ static std::complex<double> scm_to_complex(SCM x, const char* subr) {
     return {scm_to_double(x, subr), 0.0};
 }
 
-static void scm_to_mpq(SCM x, mpq_t out, const char* subr) {
-    if (x.is_fixnum()) {
-        mpq_set_si(out, x.to_fixnum(), 1);
-    } else if (is_bignum(x)) {
-        mpz_set(mpq_numref(out), as_obj<BignumObj>(x)->val);
-        mpz_set_ui(mpq_denref(out), 1);
-    } else if (is_fraction(x)) {
-        auto* f = as_obj<FractionObj>(x);
-        scm_to_mpz(f->num, mpq_numref(out), subr, 1);
-        scm_to_mpz(f->den, mpq_denref(out), subr, 1);
-    } else {
-        vm().wrong_type_arg(subr, 1, x, "exact rational");
+struct RatViews {
+    uint64_t sn = 0;
+    uint64_t sd = 1;
+    BigIntView num;
+    BigIntView den;
+
+    void init(SCM x, const char* subr) {
+        if (x.is_fixnum()) {
+            num = scm_to_bigint_view(x, sn, subr, 1);
+            sd = 1;
+            den = {&sd, 1, false};
+        } else if (is_bignum(x)) {
+            num = as_obj<BignumObj>(x)->val.view();
+            sd = 1;
+            den = {&sd, 1, false};
+        } else if (is_fraction(x)) {
+            auto* f = as_obj<FractionObj>(x);
+            num = scm_to_bigint_view(f->num, sn, subr, 1);
+            den = scm_to_bigint_view(f->den, sd, subr, 1);
+        } else {
+            vm().wrong_type_arg(subr, 1, x, "exact rational");
+        }
     }
+};
+
+static BigRat scm_to_bigrat(SCM x, const char* subr) {
+    if (x.is_fixnum()) {
+        return BigRat(BigInt(x.to_fixnum()), BigInt(int64_t(1)));
+    }
+    if (is_bignum(x)) {
+        return BigRat(as_obj<BignumObj>(x)->val, BigInt(int64_t(1)));
+    }
+    if (is_fraction(x)) {
+        auto* f = as_obj<FractionObj>(x);
+        return BigRat(scm_to_bigint(f->num, subr, 1), scm_to_bigint(f->den, subr, 1));
+    }
+    vm().wrong_type_arg(subr, 1, x, "exact rational");
 }
 
-static SCM scm_from_mpq(mpq_t q) {
-    mpq_canonicalize(q);
-    if (mpz_cmp_ui(mpq_denref(q), 1) == 0) {
-        return scm_from_mpz(mpq_numref(q));
+// Convert already-canonical BigRat (den > 0, gcd(|num|, den) == 1) to SCM without redundant GCD
+static SCM scm_from_bigrat_reduced(BigRat&& q) {
+    if (q.num.is_zero()) return SCM::from_fixnum(0);
+    if (q.den.size() == 1 && q.den.data()[0] == 1) {
+        return scm_from_bigint(std::move(q.num));
     }
-    SCM n = scm_from_mpz(mpq_numref(q));
-    SCM d = scm_from_mpz(mpq_denref(q));
+    SCM n = scm_from_bigint(std::move(q.num));
+    SCM d = scm_from_bigint(std::move(q.den));
     return vm().heap().alloc_scm<FractionObj>(n, d);
 }
 
@@ -315,25 +282,7 @@ SCM scm_inexact_to_exact(SCM n) {
     double d = as_obj<RealObj>(n)->val;
     if (!std::isfinite(d)) vm().out_of_range("inexact->exact", n);
     if (d == 0.0) return SCM::from_fixnum(0);
-    // Exact binary rational from IEEE 754 double: d = m * 2^e
-    int exp = 0;
-    double frac = std::frexp(d, &exp); // 0.5 <= |frac| < 1.0
-    int64_t mant = static_cast<int64_t>(std::ldexp(frac, 53));
-    int shift = exp - 53;
-    mpq_t q;
-    mpq_init(q);
-    if (shift >= 0) {
-        mpz_set_si(mpq_numref(q), mant);
-        mpz_mul_2exp(mpq_numref(q), mpq_numref(q), static_cast<mp_bitcnt_t>(shift));
-        mpz_set_ui(mpq_denref(q), 1);
-    } else {
-        mpz_set_si(mpq_numref(q), mant);
-        mpz_set_ui(mpq_denref(q), 1);
-        mpz_mul_2exp(mpq_denref(q), mpq_denref(q), static_cast<mp_bitcnt_t>(-shift));
-    }
-    SCM res = scm_from_mpq(q);
-    mpq_clear(q);
-    return res;
+    return scm_from_bigrat_reduced(BigRat::from_double(d));
 }
 
 // ============================================================================
@@ -342,9 +291,9 @@ SCM scm_inexact_to_exact(SCM n) {
 
 SCM scm_num_add(SCM a, SCM b) {
     if (a.is_fixnum() && b.is_fixnum()) {
-        __int128 r = static_cast<__int128>(a.to_fixnum()) + static_cast<__int128>(b.to_fixnum());
-        if (r >= SCM::FIXNUM_MIN && r <= SCM::FIXNUM_MAX) {
-            return SCM::from_fixnum(static_cast<int64_t>(r));
+        int64_t r;
+        if (!__builtin_add_overflow(a.to_fixnum(), b.to_fixnum(), &r) && SCM::fits_fixnum(r)) {
+            return SCM::from_fixnum(r);
         }
     }
     if (!is_number(a)) vm().wrong_type_arg("+", 1, a, "number");
@@ -360,30 +309,21 @@ SCM scm_num_add(SCM a, SCM b) {
         return vm().make_real(scm_to_double(a, "+") + scm_to_double(b, "+"));
     }
     if (is_fraction(a) || is_fraction(b)) {
-        mpq_t qa, qb, qr;
-        mpq_init(qa); mpq_init(qb); mpq_init(qr);
-        scm_to_mpq(a, qa, "+");
-        scm_to_mpq(b, qb, "+");
-        mpq_add(qr, qa, qb);
-        SCM res = scm_from_mpq(qr);
-        mpq_clear(qa); mpq_clear(qb); mpq_clear(qr);
-        return res;
+        RatViews ra, rb;
+        ra.init(a, "+"); rb.init(b, "+");
+        return scm_from_bigrat_reduced(BigRat::add_views(ra.num, ra.den, rb.num, rb.den));
     }
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(a, za, "+", 1);
-    scm_to_mpz(b, zb, "+", 2);
-    mpz_add(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "+", 1);
+    BigIntView zb = scm_to_bigint_view(b, sb, "+", 2);
+    return scm_from_bigint(BigInt::add(za, zb));
 }
 
 SCM scm_num_sub(SCM a, SCM b) {
     if (a.is_fixnum() && b.is_fixnum()) {
-        __int128 r = static_cast<__int128>(a.to_fixnum()) - static_cast<__int128>(b.to_fixnum());
-        if (r >= SCM::FIXNUM_MIN && r <= SCM::FIXNUM_MAX) {
-            return SCM::from_fixnum(static_cast<int64_t>(r));
+        int64_t r;
+        if (!__builtin_sub_overflow(a.to_fixnum(), b.to_fixnum(), &r) && SCM::fits_fixnum(r)) {
+            return SCM::from_fixnum(r);
         }
     }
     if (!is_number(a)) vm().wrong_type_arg("-", 1, a, "number");
@@ -399,23 +339,14 @@ SCM scm_num_sub(SCM a, SCM b) {
         return vm().make_real(scm_to_double(a, "-") - scm_to_double(b, "-"));
     }
     if (is_fraction(a) || is_fraction(b)) {
-        mpq_t qa, qb, qr;
-        mpq_init(qa); mpq_init(qb); mpq_init(qr);
-        scm_to_mpq(a, qa, "-");
-        scm_to_mpq(b, qb, "-");
-        mpq_sub(qr, qa, qb);
-        SCM res = scm_from_mpq(qr);
-        mpq_clear(qa); mpq_clear(qb); mpq_clear(qr);
-        return res;
+        RatViews ra, rb;
+        ra.init(a, "-"); rb.init(b, "-");
+        return scm_from_bigrat_reduced(BigRat::sub_views(ra.num, ra.den, rb.num, rb.den));
     }
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(a, za, "-", 1);
-    scm_to_mpz(b, zb, "-", 2);
-    mpz_sub(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "-", 1);
+    BigIntView zb = scm_to_bigint_view(b, sb, "-", 2);
+    return scm_from_bigint(BigInt::sub(za, zb));
 }
 
 static SCM scm_num_neg(SCM a) {
@@ -423,6 +354,7 @@ static SCM scm_num_neg(SCM a) {
         int64_t v = a.to_fixnum();
         if (v != SCM::FIXNUM_MIN) return SCM::from_fixnum(-v);
     }
+    if (is_bignum(a)) return scm_from_bigint(BigInt::neg(as_obj<BignumObj>(a)->val));
     if (is_real_obj(a)) return vm().make_real(-as_obj<RealObj>(a)->val);
     if (is_complex_obj(a)) {
         auto* c = as_obj<ComplexObj>(a);
@@ -433,9 +365,9 @@ static SCM scm_num_neg(SCM a) {
 
 SCM scm_num_mul(SCM a, SCM b) {
     if (a.is_fixnum() && b.is_fixnum()) {
-        __int128 r = static_cast<__int128>(a.to_fixnum()) * static_cast<__int128>(b.to_fixnum());
-        if (r >= SCM::FIXNUM_MIN && r <= SCM::FIXNUM_MAX) {
-            return SCM::from_fixnum(static_cast<int64_t>(r));
+        int64_t r;
+        if (!__builtin_mul_overflow(a.to_fixnum(), b.to_fixnum(), &r) && SCM::fits_fixnum(r)) {
+            return SCM::from_fixnum(r);
         }
     }
     if (!is_number(a)) vm().wrong_type_arg("*", 1, a, "number");
@@ -459,52 +391,29 @@ SCM scm_num_mul(SCM a, SCM b) {
         return vm().make_real(scm_to_double(a, "*") * scm_to_double(b, "*"));
     }
     if (is_fraction(a) || is_fraction(b)) {
-        mpq_t qa, qb, qr;
-        mpq_init(qa); mpq_init(qb); mpq_init(qr);
-        scm_to_mpq(a, qa, "*");
-        scm_to_mpq(b, qb, "*");
-        mpq_mul(qr, qa, qb);
-        SCM res = scm_from_mpq(qr);
-        mpq_clear(qa); mpq_clear(qb); mpq_clear(qr);
-        return res;
+        RatViews ra, rb;
+        ra.init(a, "*"); rb.init(b, "*");
+        return scm_from_bigrat_reduced(BigRat::mul_views(ra.num, ra.den, rb.num, rb.den));
     }
     if (is_bignum(a) && b.is_fixnum()) {
         int64_t bv = b.to_fixnum();
         if (bv == 0) return SCM::from_fixnum(0);
         if (bv == 1) return a;
-        auto* out = vm().heap().alloc<BignumObj>();
-        mpz_mul_si(out->val, as_obj<BignumObj>(a)->val, static_cast<long>(bv));
-        if (mpz_fits_slong_p(out->val)) {
-            int64_t v64 = static_cast<int64_t>(mpz_get_si(out->val));
-            if (SCM::fits_fixnum(v64)) return SCM::from_fixnum(v64);
-        }
-        return SCM::from_obj(out);
+        return scm_from_bigint(BigInt::mul_si(as_obj<BignumObj>(a)->val, bv));
     }
     if (a.is_fixnum() && is_bignum(b)) {
         int64_t av = a.to_fixnum();
         if (av == 0) return SCM::from_fixnum(0);
         if (av == 1) return b;
-        auto* out = vm().heap().alloc<BignumObj>();
-        mpz_mul_si(out->val, as_obj<BignumObj>(b)->val, static_cast<long>(av));
-        if (mpz_fits_slong_p(out->val)) {
-            int64_t v64 = static_cast<int64_t>(mpz_get_si(out->val));
-            if (SCM::fits_fixnum(v64)) return SCM::from_fixnum(v64);
-        }
-        return SCM::from_obj(out);
+        return scm_from_bigint(BigInt::mul_si(as_obj<BignumObj>(b)->val, av));
     }
     if (is_bignum(a) && is_bignum(b)) {
-        auto* out = vm().heap().alloc<BignumObj>();
-        mpz_mul(out->val, as_obj<BignumObj>(a)->val, as_obj<BignumObj>(b)->val);
-        return SCM::from_obj(out);
+        return scm_from_bigint(BigInt::mul(as_obj<BignumObj>(a)->val, as_obj<BignumObj>(b)->val));
     }
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(a, za, "*", 1);
-    scm_to_mpz(b, zb, "*", 2);
-    mpz_mul(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "*", 1);
+    BigIntView zb = scm_to_bigint_view(b, sb, "*", 2);
+    return scm_from_bigint(BigInt::mul(za, zb));
 }
 
 SCM scm_num_div(SCM a, SCM b) {
@@ -527,18 +436,10 @@ SCM scm_num_div(SCM a, SCM b) {
     if (is_exact_integer(a) && is_exact_integer(b)) {
         return vm().make_fraction(a, b);
     }
-    mpq_t qa, qb, qr;
-    mpq_init(qa); mpq_init(qb); mpq_init(qr);
-    scm_to_mpq(a, qa, "/");
-    scm_to_mpq(b, qb, "/");
-    if (mpq_sgn(qb) == 0) {
-        mpq_clear(qa); mpq_clear(qb); mpq_clear(qr);
-        vm().num_overflow("/");
-    }
-    mpq_div(qr, qa, qb);
-    SCM res = scm_from_mpq(qr);
-    mpq_clear(qa); mpq_clear(qb); mpq_clear(qr);
-    return res;
+    RatViews ra, rb;
+    ra.init(a, "/"); rb.init(b, "/");
+    if (rb.num.is_zero()) vm().num_overflow("/");
+    return scm_from_bigrat_reduced(BigRat::div_views(ra.num, ra.den, rb.num, rb.den));
 }
 
 // ============================================================================
@@ -548,14 +449,10 @@ SCM scm_num_div(SCM a, SCM b) {
 static int cmp_exact_vs_double(SCM ex, double d) {
     if (std::isnan(d)) return 2; // unordered
     if (std::isinf(d)) return d > 0 ? -1 : 1;
-    SCM ex_d = scm_inexact_to_exact(vm().make_real(d));
-    mpq_t qa, qb;
-    mpq_init(qa); mpq_init(qb);
-    scm_to_mpq(ex, qa, "<");
-    scm_to_mpq(ex_d, qb, "<");
-    int c = mpq_cmp(qa, qb);
-    mpq_clear(qa); mpq_clear(qb);
-    return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+    RatViews ra;
+    ra.init(ex, "<");
+    BigRat qb = BigRat::from_double(d);
+    return BigRat::cmp_views(ra.num, ra.den, qb.num, qb.den);
 }
 
 // Returns -1, 0, 1, or 2 if unordered (NaN)
@@ -569,21 +466,14 @@ int scm_num_cmp(SCM a, SCM b) {
 
     if (is_exact(a) && is_exact(b)) {
         if (is_exact_integer(a) && is_exact_integer(b)) {
-            mpz_t za, zb;
-            mpz_init(za); mpz_init(zb);
-            scm_to_mpz(a, za, "<", 1);
-            scm_to_mpz(b, zb, "<", 2);
-            int c = mpz_cmp(za, zb);
-            mpz_clear(za); mpz_clear(zb);
-            return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+            uint64_t sa = 0, sb = 0;
+            BigIntView za = scm_to_bigint_view(a, sa, "<", 1);
+            BigIntView zb = scm_to_bigint_view(b, sb, "<", 2);
+            return BigInt::cmp(za, zb);
         }
-        mpq_t qa, qb;
-        mpq_init(qa); mpq_init(qb);
-        scm_to_mpq(a, qa, "<");
-        scm_to_mpq(b, qb, "<");
-        int c = mpq_cmp(qa, qb);
-        mpq_clear(qa); mpq_clear(qb);
-        return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+        RatViews ra, rb;
+        ra.init(a, "<"); rb.init(b, "<");
+        return BigRat::cmp_views(ra.num, ra.den, rb.num, rb.den);
     }
     if (is_exact(a) && is_inexact(b)) {
         return cmp_exact_vs_double(a, scm_to_double(b, "<"));
@@ -642,70 +532,93 @@ static SCM extract_integer_as_exact(SCM x, const char* subr, int pos, bool& was_
 }
 
 SCM scm_quotient(SCM a, SCM b) {
+    if (a.is_fixnum() && b.is_fixnum()) {
+        int64_t vb = b.to_fixnum();
+        if (vb == 0) vm().num_overflow("quotient");
+        return vm().make_integer(a.to_fixnum() / vb);
+    }
     bool ia = false, ib = false;
     SCM ea = extract_integer_as_exact(a, "quotient", 1, ia);
     SCM eb = extract_integer_as_exact(b, "quotient", 2, ib);
-    mpz_t za, zb, zq;
-    mpz_init(za); mpz_init(zb); mpz_init(zq);
-    scm_to_mpz(ea, za, "quotient", 1);
-    scm_to_mpz(eb, zb, "quotient", 2);
-    if (mpz_sgn(zb) == 0) {
-        mpz_clear(za); mpz_clear(zb); mpz_clear(zq);
-        vm().num_overflow("quotient");
-    }
-    mpz_tdiv_q(zq, za, zb);
-    SCM res = scm_from_mpz(zq);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zq);
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(ea, sa, "quotient", 1);
+    BigIntView zb = scm_to_bigint_view(eb, sb, "quotient", 2);
+    if (zb.is_zero()) vm().num_overflow("quotient");
+    SCM res = scm_from_bigint(BigInt::tdiv_q(za, zb));
     return (ia || ib) ? scm_exact_to_inexact(res) : res;
 }
 
 SCM scm_remainder(SCM a, SCM b) {
+    if (a.is_fixnum() && b.is_fixnum()) {
+        int64_t vb = b.to_fixnum();
+        if (vb == 0) vm().num_overflow("remainder");
+        return SCM::from_fixnum(a.to_fixnum() % vb);
+    }
+    if (is_bignum(a) && b.is_fixnum()) {
+        int64_t vb = b.to_fixnum();
+        if (vb == 0) vm().num_overflow("remainder");
+        return vm().make_integer(BigInt::tdiv_r_si(as_obj<BignumObj>(a)->val, vb));
+    }
     bool ia = false, ib = false;
     SCM ea = extract_integer_as_exact(a, "remainder", 1, ia);
     SCM eb = extract_integer_as_exact(b, "remainder", 2, ib);
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(ea, za, "remainder", 1);
-    scm_to_mpz(eb, zb, "remainder", 2);
-    if (mpz_sgn(zb) == 0) {
-        mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-        vm().num_overflow("remainder");
-    }
-    mpz_tdiv_r(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(ea, sa, "remainder", 1);
+    BigIntView zb = scm_to_bigint_view(eb, sb, "remainder", 2);
+    if (zb.is_zero()) vm().num_overflow("remainder");
+    SCM res = scm_from_bigint(BigInt::tdiv_r(za, zb));
     return (ia || ib) ? scm_exact_to_inexact(res) : res;
 }
 
 SCM scm_modulo(SCM a, SCM b) {
+    if (a.is_fixnum() && b.is_fixnum()) {
+        int64_t va = a.to_fixnum(), vb = b.to_fixnum();
+        if (vb == 0) vm().num_overflow("modulo");
+        int64_t r = va % vb;
+        if (r != 0 && ((va < 0) != (vb < 0))) r += vb;
+        return SCM::from_fixnum(r);
+    }
+    if (is_bignum(a) && b.is_fixnum()) {
+        int64_t vb = b.to_fixnum();
+        if (vb == 0) vm().num_overflow("modulo");
+        int64_t r = BigInt::tdiv_r_si(as_obj<BignumObj>(a)->val, vb);
+        if (r != 0 && ((r < 0) != (vb < 0))) r += vb;
+        return vm().make_integer(r);
+    }
     bool ia = false, ib = false;
     SCM ea = extract_integer_as_exact(a, "modulo", 1, ia);
     SCM eb = extract_integer_as_exact(b, "modulo", 2, ib);
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(ea, za, "modulo", 1);
-    scm_to_mpz(eb, zb, "modulo", 2);
-    if (mpz_sgn(zb) == 0) {
-        mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-        vm().num_overflow("modulo");
-    }
-    mpz_fdiv_r(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(ea, sa, "modulo", 1);
+    BigIntView zb = scm_to_bigint_view(eb, sb, "modulo", 2);
+    if (zb.is_zero()) vm().num_overflow("modulo");
+    SCM res = scm_from_bigint(BigInt::fdiv_r(za, zb));
     return (ia || ib) ? scm_exact_to_inexact(res) : res;
 }
 
 SCM scm_gcd(SCM a, SCM b) {
+    if (a.is_fixnum() && b.is_fixnum()) {
+        uint64_t ua = a.to_fixnum() >= 0 ? static_cast<uint64_t>(a.to_fixnum()) : static_cast<uint64_t>(-a.to_fixnum());
+        uint64_t ub = b.to_fixnum() >= 0 ? static_cast<uint64_t>(b.to_fixnum()) : static_cast<uint64_t>(-b.to_fixnum());
+        if (ua == 0) return vm().make_uinteger(ub);
+        if (ub == 0) return vm().make_uinteger(ua);
+        unsigned sa = static_cast<unsigned>(std::countr_zero(ua));
+        unsigned sb = static_cast<unsigned>(std::countr_zero(ub));
+        unsigned sh = std::min(sa, sb);
+        ua >>= sa; ub >>= sb;
+        while (ua != ub) {
+            if (ua > ub) { ua -= ub; ua >>= std::countr_zero(ua); }
+            else         { ub -= ua; ub >>= std::countr_zero(ub); }
+        }
+        return vm().make_uinteger(ua << sh);
+    }
     bool ia = false, ib = false;
     SCM ea = extract_integer_as_exact(a, "gcd", 1, ia);
     SCM eb = extract_integer_as_exact(b, "gcd", 2, ib);
-    mpz_t za, zb, zg;
-    mpz_init(za); mpz_init(zb); mpz_init(zg);
-    scm_to_mpz(ea, za, "gcd", 1);
-    scm_to_mpz(eb, zb, "gcd", 2);
-    mpz_gcd(zg, za, zb);
-    SCM res = scm_from_mpz(zg);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zg);
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(ea, sa, "gcd", 1);
+    BigIntView zb = scm_to_bigint_view(eb, sb, "gcd", 2);
+    SCM res = scm_from_bigint(BigInt::gcd(za, zb));
     return (ia || ib) ? scm_exact_to_inexact(res) : res;
 }
 
@@ -713,13 +626,10 @@ SCM scm_lcm(SCM a, SCM b) {
     bool ia = false, ib = false;
     SCM ea = extract_integer_as_exact(a, "lcm", 1, ia);
     SCM eb = extract_integer_as_exact(b, "lcm", 2, ib);
-    mpz_t za, zb, zl;
-    mpz_init(za); mpz_init(zb); mpz_init(zl);
-    scm_to_mpz(ea, za, "lcm", 1);
-    scm_to_mpz(eb, zb, "lcm", 2);
-    mpz_lcm(zl, za, zb);
-    SCM res = scm_from_mpz(zl);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zl);
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(ea, sa, "lcm", 1);
+    BigIntView zb = scm_to_bigint_view(eb, sb, "lcm", 2);
+    SCM res = scm_from_bigint(BigInt::lcm(za, zb));
     return (ia || ib) ? scm_exact_to_inexact(res) : res;
 }
 
@@ -727,86 +637,68 @@ SCM scm_logand(SCM a, SCM b) {
     if (a.is_fixnum() && b.is_fixnum()) {
         return SCM::from_fixnum(a.to_fixnum() & b.to_fixnum());
     }
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(a, za, "logand", 1);
-    scm_to_mpz(b, zb, "logand", 2);
-    mpz_and(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "logand", 1);
+    BigIntView zb = scm_to_bigint_view(b, sb, "logand", 2);
+    return scm_from_bigint(BigInt::bit_and(za, zb));
 }
 
 SCM scm_logior(SCM a, SCM b) {
     if (a.is_fixnum() && b.is_fixnum()) {
         return SCM::from_fixnum(a.to_fixnum() | b.to_fixnum());
     }
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(a, za, "logior", 1);
-    scm_to_mpz(b, zb, "logior", 2);
-    mpz_ior(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "logior", 1);
+    BigIntView zb = scm_to_bigint_view(b, sb, "logior", 2);
+    return scm_from_bigint(BigInt::bit_ior(za, zb));
 }
 
 SCM scm_logxor(SCM a, SCM b) {
     if (a.is_fixnum() && b.is_fixnum()) {
         return SCM::from_fixnum(a.to_fixnum() ^ b.to_fixnum());
     }
-    mpz_t za, zb, zr;
-    mpz_init(za); mpz_init(zb); mpz_init(zr);
-    scm_to_mpz(a, za, "logxor", 1);
-    scm_to_mpz(b, zb, "logxor", 2);
-    mpz_xor(zr, za, zb);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zb); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0, sb = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "logxor", 1);
+    BigIntView zb = scm_to_bigint_view(b, sb, "logxor", 2);
+    return scm_from_bigint(BigInt::bit_xor(za, zb));
 }
 
 SCM scm_lognot(SCM a) {
     if (a.is_fixnum()) return SCM::from_fixnum(~a.to_fixnum());
-    mpz_t za, zr;
-    mpz_init(za); mpz_init(zr);
-    scm_to_mpz(a, za, "lognot", 1);
-    mpz_com(zr, za);
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(za); mpz_clear(zr);
-    return res;
+    uint64_t sa = 0;
+    BigIntView za = scm_to_bigint_view(a, sa, "lognot", 1);
+    return scm_from_bigint(BigInt::bit_not(za));
 }
 
 SCM scm_ash(SCM n, SCM count) {
     int64_t cnt = scm_to_int64(count, "ash", 2);
-    mpz_t zn, zr;
-    mpz_init(zn); mpz_init(zr);
-    scm_to_mpz(n, zn, "ash", 1);
-    if (cnt >= 0) {
-        if (cnt > 100000000LL) {
-            mpz_clear(zn); mpz_clear(zr);
-            vm().num_overflow("ash");
+    if (n.is_fixnum()) {
+        int64_t vn = n.to_fixnum();
+        if (cnt == 0 || vn == 0) return n;
+        if (cnt < 0) {
+            if (-cnt >= 63) return SCM::from_fixnum(vn < 0 ? -1 : 0);
+            return SCM::from_fixnum(vn >> (-cnt));
         }
-        mpz_mul_2exp(zr, zn, static_cast<mp_bitcnt_t>(cnt));
+        if (cnt < 61) {
+            int64_t r = vn * (int64_t(1) << cnt);
+            // Check no overflow by shifting back
+            if ((r >> cnt) == vn && SCM::fits_fixnum(r)) return SCM::from_fixnum(r);
+        }
+    }
+    uint64_t sn = 0;
+    BigIntView zn = scm_to_bigint_view(n, sn, "ash", 1);
+    if (cnt >= 0) {
+        if (cnt > 100000000LL) vm().num_overflow("ash");
+        return scm_from_bigint(BigInt::mul_2exp(zn, static_cast<size_t>(cnt)));
     } else {
         uint64_t rsh = static_cast<uint64_t>(-cnt);
-        mpz_fdiv_q_2exp(zr, zn, static_cast<mp_bitcnt_t>(rsh));
+        return scm_from_bigint(BigInt::fdiv_q_2exp(zn, static_cast<size_t>(rsh)));
     }
-    SCM res = scm_from_mpz(zr);
-    mpz_clear(zn); mpz_clear(zr);
-    return res;
 }
 
 // ============================================================================
 // String <-> Number Parsing & Formatting (Full R5RS + Guile 1.8.8)
 // ============================================================================
-
-static int digit_val(char c, int radix) {
-    int d = -1;
-    if (c >= '0' && c <= '9') d = c - '0';
-    else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
-    else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
-    return (d >= 0 && d < radix) ? d : -1;
-}
 
 static SCM parse_ureal(std::string_view s, int radix, int exactness, bool negative) {
     if (s.empty()) return SCM_BOOL_F;
@@ -828,6 +720,24 @@ static SCM parse_ureal(std::string_view s, int radix, int exactness, bool negati
         return vm().make_real(std::numeric_limits<double>::quiet_NaN());
     }
 
+    // Helper: parse unsigned integer with optional trailing '#' wildcards (using fast BigInt::from_string_unsigned)
+    auto parse_uint_fast = [&](std::string_view p, BigInt& out, bool& local_hash) -> bool {
+        if (p.empty()) return false;
+        size_t hash_pos = p.find('#');
+        if (hash_pos == std::string_view::npos) {
+            return BigInt::from_string_unsigned(p, radix, out);
+        }
+        if (hash_pos == 0) return false;
+        // All characters from hash_pos onward must be '#'
+        for (size_t k = hash_pos; k < p.size(); ++k) {
+            if (p[k] != '#') return false;
+        }
+        local_hash = true;
+        std::string replaced(p);
+        for (size_t k = hash_pos; k < replaced.size(); ++k) replaced[k] = '0';
+        return BigInt::from_string_unsigned(replaced, radix, out);
+    };
+
     // Check for fraction: uint / uint
     auto slash = s.find('/');
     if (slash != std::string_view::npos) {
@@ -835,38 +745,12 @@ static SCM parse_ureal(std::string_view s, int radix, int exactness, bool negati
         auto rhs = s.substr(slash + 1);
         if (lhs.empty() || rhs.empty()) return SCM_BOOL_F;
         bool has_hash = false;
-        auto parse_uint = [&](std::string_view p, mpz_t out) -> bool {
-            mpz_set_ui(out, 0);
-            bool seen_digit = false;
-            bool seen_hash = false;
-            for (char c : p) {
-                if (c == '#') {
-                    if (!seen_digit) return false;
-                    seen_hash = true;
-                    has_hash = true;
-                    mpz_mul_ui(out, out, static_cast<unsigned long>(radix));
-                } else {
-                    if (seen_hash) return false;
-                    int d = digit_val(c, radix);
-                    if (d < 0) return false;
-                    seen_digit = true;
-                    mpz_mul_ui(out, out, static_cast<unsigned long>(radix));
-                    mpz_add_ui(out, out, static_cast<unsigned long>(d));
-                }
-            }
-            return seen_digit;
-        };
-        mpz_t zn, zd;
-        mpz_init(zn); mpz_init(zd);
-        if (!parse_uint(lhs, zn) || !parse_uint(rhs, zd) || mpz_sgn(zd) == 0) {
-            mpz_clear(zn); mpz_clear(zd);
+        BigInt zn, zd;
+        if (!parse_uint_fast(lhs, zn, has_hash) || !parse_uint_fast(rhs, zd, has_hash) || zd.is_zero()) {
             return SCM_BOOL_F;
         }
-        if (negative) mpz_neg(zn, zn);
-        SCM sn = scm_from_mpz(zn);
-        SCM sd = scm_from_mpz(zd);
-        mpz_clear(zn); mpz_clear(zd);
-        SCM res = vm().make_fraction(sn, sd);
+        if (negative) zn.negate();
+        SCM res = vm().make_fraction(scm_from_bigint(std::move(zn)), scm_from_bigint(std::move(zd)));
         if (exactness == 2 || (exactness == 0 && has_hash)) {
             res = scm_exact_to_inexact(res);
         }
@@ -937,7 +821,6 @@ static SCM parse_ureal(std::string_view s, int radix, int exactness, bool negati
 
         if (exactness == 1) {
             // Exact decimal: parse exact rational m * 10^e!
-            // Strip sign
             std::string_view nv = norm;
             bool neg2 = false;
             if (!nv.empty() && nv[0] == '-') { neg2 = true; nv.remove_prefix(1); }
@@ -947,31 +830,23 @@ static SCM parse_ureal(std::string_view s, int radix, int exactness, bool negati
             if (epos != std::string_view::npos) {
                 try { exp10 = std::stoll(std::string(nv.substr(epos + 1))); } catch (...) { return SCM_BOOL_F; }
             }
-            mpz_t num, den;
-            mpz_init_set_ui(num, 0);
-            mpz_init_set_ui(den, 1);
+            std::string digits_only;
+            digits_only.reserve(mant_sv.size());
             bool after_dot = false;
             for (char c : mant_sv) {
                 if (c == '.') { after_dot = true; continue; }
-                mpz_mul_ui(num, num, 10);
-                mpz_add_ui(num, num, static_cast<unsigned long>(c - '0'));
+                digits_only.push_back(c);
                 if (after_dot) --exp10;
             }
-            if (neg2) mpz_neg(num, num);
-            mpz_t p10;
-            mpz_init(p10);
-            if (exp10 >= 0) {
-                mpz_ui_pow_ui(p10, 10, static_cast<unsigned long>(exp10));
-                mpz_mul(num, num, p10);
-            } else {
-                mpz_ui_pow_ui(p10, 10, static_cast<unsigned long>(-exp10));
-                mpz_mul(den, den, p10);
+            BigInt num, den(int64_t(1));
+            if (!BigInt::from_string_unsigned(digits_only, 10, num)) return SCM_BOOL_F;
+            if (neg2) num.negate();
+            if (exp10 > 0) {
+                num = BigInt::mul(num, BigInt::ui_pow_ui(10, static_cast<uint64_t>(exp10)));
+            } else if (exp10 < 0) {
+                den = BigInt::ui_pow_ui(10, static_cast<uint64_t>(-exp10));
             }
-            mpz_clear(p10);
-            SCM sn = scm_from_mpz(num);
-            SCM sd = scm_from_mpz(den);
-            mpz_clear(num); mpz_clear(den);
-            return vm().make_fraction(sn, sd);
+            return vm().make_fraction(scm_from_bigint(std::move(num)), scm_from_bigint(std::move(den)));
         }
         errno = 0;
         char* endp = nullptr;
@@ -983,30 +858,11 @@ static SCM parse_ureal(std::string_view s, int radix, int exactness, bool negati
         return vm().make_real(d);
     }
 
-    // Integer in given radix
-    mpz_t z;
-    mpz_init_set_ui(z, 0);
-    bool seen_digit = false;
-    bool seen_hash = false;
-    for (char c : s) {
-        if (c == '#') {
-            if (!seen_digit) { mpz_clear(z); return SCM_BOOL_F; }
-            seen_hash = true;
-            has_hash = true;
-            mpz_mul_ui(z, z, static_cast<unsigned long>(radix));
-        } else {
-            if (seen_hash) { mpz_clear(z); return SCM_BOOL_F; }
-            int d = digit_val(c, radix);
-            if (d < 0) { mpz_clear(z); return SCM_BOOL_F; }
-            seen_digit = true;
-            mpz_mul_ui(z, z, static_cast<unsigned long>(radix));
-            mpz_add_ui(z, z, static_cast<unsigned long>(d));
-        }
-    }
-    if (!seen_digit) { mpz_clear(z); return SCM_BOOL_F; }
-    if (negative) mpz_neg(z, z);
-    SCM res = scm_from_mpz(z);
-    mpz_clear(z);
+    // Integer in given radix (uses O(n) power-of-2 or subquadratic D&C decimal parsing!)
+    BigInt z;
+    if (!parse_uint_fast(s, z, has_hash)) return SCM_BOOL_F;
+    if (negative) z.negate();
+    SCM res = scm_from_bigint(std::move(z));
     if (exactness == 2 || (exactness == 0 && has_hash)) {
         return scm_exact_to_inexact(res);
     }
@@ -1130,32 +986,23 @@ static std::string double_to_string_radix(double d, int radix) {
     bool neg = std::signbit(d);
     double ad = std::fabs(d);
     static const char* digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    // Split into exact integer + fractional parts via mpq_set_d
-    mpq_t q;
-    mpq_init(q);
-    mpq_set_d(q, ad);
-    mpz_t ip, rem;
-    mpz_init(ip); mpz_init(rem);
-    mpz_tdiv_qr(ip, rem, mpq_numref(q), mpq_denref(q));
-    char* istr = mpz_get_str(nullptr, -radix, ip); // negative radix => uppercase
+    BigRat q = BigRat::from_double(ad);
+    BigInt ip, rem;
+    BigInt::tdiv_qr(q.num, q.den, ip, rem);
     std::string res = neg ? "-" : "";
-    res += istr;
-    free(istr);
+    res += BigInt::to_string(ip, -radix); // negative radix => uppercase
     res.push_back('.');
-    if (mpz_sgn(rem) == 0) {
+    if (rem.is_zero()) {
         res.push_back('0');
     } else {
         int max_frac = 54;
-        for (int i = 0; i < max_frac && mpz_sgn(rem) != 0; ++i) {
-            mpz_mul_ui(rem, rem, static_cast<unsigned long>(radix));
-            mpz_t dig;
-            mpz_init(dig);
-            mpz_tdiv_qr(dig, rem, rem, mpq_denref(q));
-            res.push_back(digits[mpz_get_ui(dig)]);
-            mpz_clear(dig);
+        for (int i = 0; i < max_frac && !rem.is_zero(); ++i) {
+            rem = BigInt::mul_ui(rem, static_cast<uint64_t>(radix));
+            BigInt dig;
+            BigInt::tdiv_qr(rem, q.den, dig, rem);
+            res.push_back(digits[dig.low_u64()]);
         }
     }
-    mpz_clear(ip); mpz_clear(rem); mpq_clear(q);
     return res;
 }
 
@@ -1163,19 +1010,11 @@ std::string scm_number_to_string(SCM n, int radix) {
     if (n.is_fixnum()) {
         int64_t v = n.to_fixnum();
         if (radix == 10) return std::to_string(v);
-        mpz_t z;
-        mpz_init_set_si(z, v);
-        char* str = mpz_get_str(nullptr, radix, z);
-        std::string res(str);
-        free(str);
-        mpz_clear(z);
-        return res;
+        SmallIntView sv(v);
+        return BigInt::to_string(sv, radix);
     }
     if (is_bignum(n)) {
-        char* str = mpz_get_str(nullptr, radix, as_obj<BignumObj>(n)->val);
-        std::string res(str);
-        free(str);
-        return res;
+        return BigInt::to_string(as_obj<BignumObj>(n)->val, radix);
     }
     if (is_fraction(n)) {
         auto* f = as_obj<FractionObj>(n);
@@ -1255,13 +1094,13 @@ void VM::init_numbers() {
         bool inx = false;
         SCM ex = extract_integer_as_exact(a[0], "odd?", 1, inx);
         if (ex.is_fixnum()) return SCM::from_bool((ex.to_fixnum() & 1) != 0);
-        return SCM::from_bool(mpz_odd_p(as_obj<BignumObj>(ex)->val) != 0);
+        return SCM::from_bool(as_obj<BignumObj>(ex)->val.is_odd());
     });
     define_proc("even?", 1, 0, false, [](const SCM* a, size_t) -> SCM {
         bool inx = false;
         SCM ex = extract_integer_as_exact(a[0], "even?", 1, inx);
         if (ex.is_fixnum()) return SCM::from_bool((ex.to_fixnum() & 1) == 0);
-        return SCM::from_bool(mpz_even_p(as_obj<BignumObj>(ex)->val) != 0);
+        return SCM::from_bool(as_obj<BignumObj>(ex)->val.is_even());
     });
 
     // Variadic arithmetic (primitive-generic capable, raw_varargs = zero rest-list boxing!)
@@ -1487,24 +1326,24 @@ void VM::init_numbers() {
     define_proc("remainder", 2, 0, false, [](const SCM* a, size_t) -> SCM { return scm_remainder(a[0], a[1]); });
     define_proc("modulo", 2, 0, false, [](const SCM* a, size_t) -> SCM { return scm_modulo(a[0], a[1]); });
 
-    define_proc("gcd", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        SCM acc = SCM::from_fixnum(0);
-        while (is_pair(lst)) {
-            acc = scm_gcd(acc, car(lst));
-            lst = cdr(lst);
-        }
-        return acc;
-    });
-    define_proc("lcm", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        SCM acc = SCM::from_fixnum(1);
-        while (is_pair(lst)) {
-            acc = scm_lcm(acc, car(lst));
-            lst = cdr(lst);
-        }
-        return acc;
-    });
+    {
+        SCM s_gcd = define_proc("gcd", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
+            if (nargs == 2) return scm_gcd(a[0], a[1]);
+            SCM acc = SCM::from_fixnum(0);
+            for (size_t i = 0; i < nargs; ++i) acc = scm_gcd(acc, a[i]);
+            return acc;
+        });
+        as_obj<SubrObj>(s_gcd)->raw_varargs = true;
+    }
+    {
+        SCM s_lcm = define_proc("lcm", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
+            if (nargs == 2) return scm_lcm(a[0], a[1]);
+            SCM acc = SCM::from_fixnum(1);
+            for (size_t i = 0; i < nargs; ++i) acc = scm_lcm(acc, a[i]);
+            return acc;
+        });
+        as_obj<SubrObj>(s_lcm)->raw_varargs = true;
+    }
 
     define_proc("numerator", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         SCM x = a[0];
@@ -1538,25 +1377,23 @@ void VM::init_numbers() {
             if (is_exact_integer(x)) return x;
             if (is_fraction(x)) {
                 auto* f = as_obj<FractionObj>(x);
-                mpz_t n, d, q, r;
-                mpz_init(n); mpz_init(d); mpz_init(q); mpz_init(r);
-                scm_to_mpz(f->num, n, name, 1);
-                scm_to_mpz(f->den, d, name, 1);
-                if (mode == 0) mpz_fdiv_q(q, n, d);
-                else if (mode == 1) mpz_cdiv_q(q, n, d);
-                else if (mode == 2) mpz_tdiv_q(q, n, d);
+                uint64_t sn = 0, sd = 0;
+                BigIntView n = scm_to_bigint_view(f->num, sn, name, 1);
+                BigIntView d = scm_to_bigint_view(f->den, sd, name, 1);
+                BigInt q;
+                if (mode == 0) q = BigInt::fdiv_q(n, d);
+                else if (mode == 1) q = BigInt::cdiv_q(n, d);
+                else if (mode == 2) q = BigInt::tdiv_q(n, d);
                 else {
-                    // Round to nearest, ties to even
-                    mpz_fdiv_qr(q, r, n, d);
-                    mpz_mul_2exp(r, r, 1);
-                    int cmp = mpz_cmp(r, d);
-                    if (cmp > 0 || (cmp == 0 && mpz_odd_p(q))) {
-                        mpz_add_ui(q, q, 1);
+                    BigInt r;
+                    BigInt::fdiv_qr(n, d, q, r);
+                    r = BigInt::mul_2exp(r, 1);
+                    int cmp = BigInt::cmp(r, d);
+                    if (cmp > 0 || (cmp == 0 && q.is_odd())) {
+                        q = BigInt::add_ui(q, 1);
                     }
                 }
-                SCM res = scm_from_mpz(q);
-                mpz_clear(n); mpz_clear(d); mpz_clear(q); mpz_clear(r);
-                return res;
+                return scm_from_bigint(std::move(q));
             }
             if (is_real_obj(x)) {
                 double d = as_obj<RealObj>(x)->val;
@@ -1668,29 +1505,26 @@ void VM::init_numbers() {
         return make_real(std::numeric_limits<double>::quiet_NaN());
     });
     define_proc("modulo-expt", 3, 0, false, [this](const SCM* a, size_t) -> SCM {
-        mpz_t n, k, m, r;
-        mpz_init(n); mpz_init(k); mpz_init(m); mpz_init(r);
-        scm_to_mpz(a[0], n, "modulo-expt", 1);
-        scm_to_mpz(a[1], k, "modulo-expt", 2);
-        scm_to_mpz(a[2], m, "modulo-expt", 3);
-        if (mpz_sgn(m) == 0) {
-            mpz_clear(n); mpz_clear(k); mpz_clear(m); mpz_clear(r);
-            num_overflow("modulo-expt");
-        }
-        bool neg_m = mpz_sgn(m) < 0;
-        if (neg_m) mpz_neg(m, m);
-        if (mpz_sgn(k) < 0) {
-            if (mpz_invert(n, n, m) == 0) {
-                mpz_clear(n); mpz_clear(k); mpz_clear(m); mpz_clear(r);
+        uint64_t sn = 0, sk = 0, sm = 0;
+        BigIntView nv = scm_to_bigint_view(a[0], sn, "modulo-expt", 1);
+        BigIntView kv = scm_to_bigint_view(a[1], sk, "modulo-expt", 2);
+        BigIntView mv = scm_to_bigint_view(a[2], sm, "modulo-expt", 3);
+        if (mv.is_zero()) num_overflow("modulo-expt");
+        bool neg_m = mv.sgn() < 0;
+        BigIntView abs_m = mv.abs_view();
+        BigInt base_owned, exp_owned;
+        BigIntView base_v = nv, exp_v = kv;
+        if (kv.sgn() < 0) {
+            if (!BigInt::modinv(nv, abs_m, base_owned)) {
                 num_overflow("modulo-expt");
             }
-            mpz_neg(k, k);
+            base_v = base_owned.view();
+            exp_owned = BigInt::neg(kv);
+            exp_v = exp_owned.view();
         }
-        mpz_powm(r, n, k, m);
-        if (neg_m && mpz_sgn(r) != 0) mpz_sub(r, r, m);
-        SCM res = scm_from_mpz(r);
-        mpz_clear(n); mpz_clear(k); mpz_clear(m); mpz_clear(r);
-        return res;
+        BigInt r = BigInt::powm(base_v, exp_v, abs_m);
+        if (neg_m && !r.is_zero()) r = BigInt::sub(r, abs_m);
+        return scm_from_bigint(std::move(r));
     });
 
     auto int_expt_impl = [this](SCM base, SCM exp_scm) -> SCM {
@@ -1707,26 +1541,19 @@ void VM::init_numbers() {
         uint64_t e = neg ? static_cast<uint64_t>(-k) : static_cast<uint64_t>(k);
 
         if (is_exact_integer(base)) {
-            mpz_t zb, zr;
-            mpz_init(zb); mpz_init(zr);
-            scm_to_mpz(base, zb, "expt", 1);
-            mpz_pow_ui(zr, zb, static_cast<unsigned long>(e));
-            SCM res = scm_from_mpz(zr);
-            mpz_clear(zb); mpz_clear(zr);
+            uint64_t sb = 0;
+            BigIntView zb = scm_to_bigint_view(base, sb, "expt", 1);
+            SCM res = scm_from_bigint(BigInt::pow_ui(zb, e));
             return neg ? scm_num_div(SCM::from_fixnum(1), res) : res;
         }
         if (is_fraction(base)) {
             auto* f = as_obj<FractionObj>(base);
-            mpz_t zn, zd, rn, rd;
-            mpz_init(zn); mpz_init(zd); mpz_init(rn); mpz_init(rd);
-            scm_to_mpz(f->num, zn, "expt", 1);
-            scm_to_mpz(f->den, zd, "expt", 1);
-            mpz_pow_ui(rn, zn, static_cast<unsigned long>(e));
-            mpz_pow_ui(rd, zd, static_cast<unsigned long>(e));
-            SCM sn = scm_from_mpz(rn);
-            SCM sd = scm_from_mpz(rd);
-            mpz_clear(zn); mpz_clear(zd); mpz_clear(rn); mpz_clear(rd);
-            return neg ? make_fraction(sd, sn) : make_fraction(sn, sd);
+            uint64_t sn = 0, sd = 0;
+            BigIntView zn = scm_to_bigint_view(f->num, sn, "expt", 1);
+            BigIntView zd = scm_to_bigint_view(f->den, sd, "expt", 1);
+            SCM s_num = scm_from_bigint(BigInt::pow_ui(zn, e));
+            SCM s_den = scm_from_bigint(BigInt::pow_ui(zd, e));
+            return neg ? make_fraction(s_den, s_num) : make_fraction(s_num, s_den);
         }
         // Binary exponentiation for inexact/complex
         SCM acc = make_real(1.0);
@@ -1823,25 +1650,34 @@ void VM::init_numbers() {
         return make_real(std::atan2(scm_to_double(a[0], "$atan2"), scm_to_double(a[1], "$atan2")));
     });
 
-    // Bitwise ops
-    define_proc("logand", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        SCM acc = SCM::from_fixnum(-1);
-        while (is_pair(lst)) { acc = scm_logand(acc, car(lst)); lst = cdr(lst); }
-        return acc;
-    });
-    define_proc("logior", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        SCM acc = SCM::from_fixnum(0);
-        while (is_pair(lst)) { acc = scm_logior(acc, car(lst)); lst = cdr(lst); }
-        return acc;
-    });
-    define_proc("logxor", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
-        SCM lst = nargs > 0 ? a[0] : SCM_EOL;
-        SCM acc = SCM::from_fixnum(0);
-        while (is_pair(lst)) { acc = scm_logxor(acc, car(lst)); lst = cdr(lst); }
-        return acc;
-    });
+    // Bitwise ops (raw_varargs = zero rest-list boxing!)
+    {
+        SCM s_and = define_proc("logand", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
+            if (nargs == 2) return scm_logand(a[0], a[1]);
+            SCM acc = SCM::from_fixnum(-1);
+            for (size_t i = 0; i < nargs; ++i) acc = scm_logand(acc, a[i]);
+            return acc;
+        });
+        as_obj<SubrObj>(s_and)->raw_varargs = true;
+    }
+    {
+        SCM s_ior = define_proc("logior", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
+            if (nargs == 2) return scm_logior(a[0], a[1]);
+            SCM acc = SCM::from_fixnum(0);
+            for (size_t i = 0; i < nargs; ++i) acc = scm_logior(acc, a[i]);
+            return acc;
+        });
+        as_obj<SubrObj>(s_ior)->raw_varargs = true;
+    }
+    {
+        SCM s_xor = define_proc("logxor", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
+            if (nargs == 2) return scm_logxor(a[0], a[1]);
+            SCM acc = SCM::from_fixnum(0);
+            for (size_t i = 0; i < nargs; ++i) acc = scm_logxor(acc, a[i]);
+            return acc;
+        });
+        as_obj<SubrObj>(s_xor)->raw_varargs = true;
+    }
     define_proc("lognot", 1, 0, false, [](const SCM* a, size_t) -> SCM { return scm_lognot(a[0]); });
     define_proc("logtest", 2, 0, false, [](const SCM* a, size_t) -> SCM {
         SCM r = scm_logand(a[0], a[1]);
@@ -1850,53 +1686,40 @@ void VM::init_numbers() {
     define_proc("logbit?", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         int64_t idx = scm_to_int64(a[0], "logbit?", 1);
         if (idx < 0) out_of_range("logbit?", a[0]);
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[1], z, "logbit?", 2);
-        int bit = mpz_tstbit(z, static_cast<mp_bitcnt_t>(idx));
-        mpz_clear(z);
-        return SCM::from_bool(bit != 0);
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[1], scratch, "logbit?", 2);
+        return SCM::from_bool(BigInt::tstbit(z, static_cast<size_t>(idx)));
     });
     define_proc("ash", 2, 0, false, [](const SCM* a, size_t) -> SCM { return scm_ash(a[0], a[1]); });
     define_proc("logcount", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[0], z, "logcount", 1);
-        mp_bitcnt_t cnt;
-        if (mpz_sgn(z) >= 0) {
-            cnt = mpz_popcount(z);
-        } else {
-            mpz_com(z, z);
-            cnt = mpz_popcount(z);
+        if (a[0].is_fixnum()) {
+            int64_t v = a[0].to_fixnum();
+            uint64_t u = (v >= 0) ? static_cast<uint64_t>(v) : static_cast<uint64_t>(~v);
+            return SCM::from_fixnum(static_cast<int64_t>(std::popcount(u)));
         }
-        mpz_clear(z);
-        return make_uinteger(cnt);
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[0], scratch, "logcount", 1);
+        return make_uinteger(BigInt::logcount(z));
     });
     define_proc("integer-length", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[0], z, "integer-length", 1);
-        if (mpz_sgn(z) == 0) { mpz_clear(z); return SCM::from_fixnum(0); }
-        if (mpz_sgn(z) < 0) mpz_com(z, z);
-        size_t len = (mpz_sgn(z) == 0) ? 0 : mpz_sizeinbase(z, 2);
-        mpz_clear(z);
-        return make_uinteger(len);
+        if (a[0].is_fixnum()) {
+            int64_t v = a[0].to_fixnum();
+            uint64_t u = (v >= 0) ? static_cast<uint64_t>(v) : static_cast<uint64_t>(~v);
+            return SCM::from_fixnum(u == 0 ? 0 : static_cast<int64_t>(64 - std::countl_zero(u)));
+        }
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[0], scratch, "integer-length", 1);
+        return make_uinteger(BigInt::integer_length(z));
     });
     define_proc("bit-extract", 3, 0, false, [this](const SCM* a, size_t) -> SCM {
         int64_t start = scm_to_int64(a[1], "bit-extract", 2);
         int64_t end = scm_to_int64(a[2], "bit-extract", 3);
         if (start < 0 || end < start) out_of_range("bit-extract", a[1]);
-        mpz_t z, shifted, mask, res;
-        mpz_init(z); mpz_init(shifted); mpz_init(mask); mpz_init(res);
-        scm_to_mpz(a[0], z, "bit-extract", 1);
-        mpz_fdiv_q_2exp(shifted, z, static_cast<mp_bitcnt_t>(start));
-        mpz_set_ui(mask, 1);
-        mpz_mul_2exp(mask, mask, static_cast<mp_bitcnt_t>(end - start));
-        mpz_sub_ui(mask, mask, 1);
-        mpz_and(res, shifted, mask);
-        SCM out = scm_from_mpz(res);
-        mpz_clear(z); mpz_clear(shifted); mpz_clear(mask); mpz_clear(res);
-        return out;
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[0], scratch, "bit-extract", 1);
+        BigInt shifted = BigInt::fdiv_q_2exp(z, static_cast<size_t>(start));
+        BigInt mask = BigInt::sub_ui(BigInt::mul_2exp(BigInt(int64_t(1)), static_cast<size_t>(end - start)), 1);
+        return scm_from_bigint(BigInt::bit_and(shifted, mask));
     });
     define_proc("integer-expt", 2, 0, false, [int_expt_impl](const SCM* a, size_t) -> SCM {
         return int_expt_impl(a[0], a[1]);
@@ -1920,13 +1743,8 @@ void VM::init_numbers() {
         if (scm_num_cmp(eps, SCM::from_fixnum(0)) < 0) eps = scm_num_neg(eps);
 
         auto exact_floor = [](SCM q) -> SCM {
-            mpq_t mq; mpq_init(mq);
-            scm_to_mpq(q, mq, "rationalize");
-            mpz_t fl; mpz_init(fl);
-            mpz_fdiv_q(fl, mpq_numref(mq), mpq_denref(mq));
-            SCM res = scm_from_mpz(fl);
-            mpz_clear(fl); mpq_clear(mq);
-            return res;
+            BigRat mq = scm_to_bigrat(q, "rationalize");
+            return scm_from_bigint(BigInt::fdiv_q(mq.num, mq.den));
         };
 
         SCM int_part = exact_floor(ex);

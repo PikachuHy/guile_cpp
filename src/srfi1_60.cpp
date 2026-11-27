@@ -7,25 +7,18 @@ namespace guile {
 static void init_srfi_60_extension() {
     auto& v = vm();
     v.define_proc("log2-binary-factors", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[0], z, "log2-binary-factors", 1);
-        if (mpz_sgn(z) == 0) { mpz_clear(z); return v.make_integer(-1); }
-        mp_bitcnt_t idx = mpz_scan1(z, 0);
-        mpz_clear(z);
-        return v.make_uinteger(idx);
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[0], scratch, "log2-binary-factors", 1);
+        if (z.is_zero()) return v.make_integer(-1);
+        return v.make_uinteger(BigInt::scan1(z, 0));
     });
     v.define_proc("copy-bit", 3, 0, false, [](const SCM* a, size_t) -> SCM {
         uint64_t idx = scm_to_uint64(a[0], "copy-bit", 1);
         bool bit = a[2].is_true();
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[1], z, "copy-bit", 2);
-        if (bit) mpz_setbit(z, static_cast<mp_bitcnt_t>(idx));
-        else mpz_clrbit(z, static_cast<mp_bitcnt_t>(idx));
-        SCM res = scm_from_mpz(z);
-        mpz_clear(z);
-        return res;
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[1], scratch, "copy-bit", 2);
+        return scm_from_bigint(bit ? BigInt::setbit(z, static_cast<size_t>(idx))
+                                   : BigInt::clrbit(z, static_cast<size_t>(idx)));
     });
     v.define_proc("rotate-bit-field", 4, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t count = scm_to_int64(a[1], "rotate-bit-field", 2);
@@ -36,73 +29,57 @@ static void init_srfi_60_extension() {
         if (width <= 1) return a[0];
         int64_t r = ((count % width) + width) % width;
         if (r == 0) return a[0];
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[0], z, "rotate-bit-field", 1);
-        std::vector<int> bits(static_cast<size_t>(width));
+        BigInt z = scm_to_bigint(a[0], "rotate-bit-field", 1);
+        std::vector<bool> bits(static_cast<size_t>(width));
         for (int64_t i = 0; i < width; ++i) {
-            bits[static_cast<size_t>(i)] = mpz_tstbit(z, static_cast<mp_bitcnt_t>(start + i));
+            bits[static_cast<size_t>(i)] = BigInt::tstbit(z, static_cast<size_t>(start + i));
         }
         for (int64_t i = 0; i < width; ++i) {
             int64_t src = (i - r + width) % width;
-            if (bits[static_cast<size_t>(src)]) mpz_setbit(z, static_cast<mp_bitcnt_t>(start + i));
-            else mpz_clrbit(z, static_cast<mp_bitcnt_t>(start + i));
+            if (bits[static_cast<size_t>(src)]) z.setbit_inplace(static_cast<size_t>(start + i));
+            else z.clrbit_inplace(static_cast<size_t>(start + i));
         }
-        SCM res = scm_from_mpz(z);
-        mpz_clear(z);
-        return res;
+        return scm_from_bigint(std::move(z));
     });
     v.define_proc("reverse-bit-field", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t start = scm_to_int64(a[1], "reverse-bit-field", 2);
         int64_t end = scm_to_int64(a[2], "reverse-bit-field", 3);
         if (start < 0 || end < start) v.out_of_range("reverse-bit-field", a[1]);
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[0], z, "reverse-bit-field", 1);
+        BigInt z = scm_to_bigint(a[0], "reverse-bit-field", 1);
         for (int64_t l = start, r = end - 1; l < r; ++l, --r) {
-            int bl = mpz_tstbit(z, static_cast<mp_bitcnt_t>(l));
-            int br = mpz_tstbit(z, static_cast<mp_bitcnt_t>(r));
-            if (br) mpz_setbit(z, static_cast<mp_bitcnt_t>(l)); else mpz_clrbit(z, static_cast<mp_bitcnt_t>(l));
-            if (bl) mpz_setbit(z, static_cast<mp_bitcnt_t>(r)); else mpz_clrbit(z, static_cast<mp_bitcnt_t>(r));
+            bool bl = BigInt::tstbit(z, static_cast<size_t>(l));
+            bool br = BigInt::tstbit(z, static_cast<size_t>(r));
+            if (br) z.setbit_inplace(static_cast<size_t>(l)); else z.clrbit_inplace(static_cast<size_t>(l));
+            if (bl) z.setbit_inplace(static_cast<size_t>(r)); else z.clrbit_inplace(static_cast<size_t>(r));
         }
-        SCM res = scm_from_mpz(z);
-        mpz_clear(z);
-        return res;
+        return scm_from_bigint(std::move(z));
     });
     v.define_proc("integer->list", 1, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        mpz_t z;
-        mpz_init(z);
-        scm_to_mpz(a[0], z, "integer->list", 1);
+        uint64_t scratch = 0;
+        BigIntView z = scm_to_bigint_view(a[0], scratch, "integer->list", 1);
         int64_t len = 0;
         if (nargs >= 2 && !a[1].is_undefined()) {
             len = scm_to_int64(a[1], "integer->list", 2);
-            if (len < 0) { mpz_clear(z); v.out_of_range("integer->list", a[1]); }
+            if (len < 0) v.out_of_range("integer->list", a[1]);
         } else {
-            mpz_t t; mpz_init_set(t, z);
-            if (mpz_sgn(t) < 0) mpz_com(t, t);
-            len = (mpz_sgn(t) == 0) ? 0 : static_cast<int64_t>(mpz_sizeinbase(t, 2));
-            mpz_clear(t);
+            len = static_cast<int64_t>(BigInt::integer_length(z));
         }
         SCM res = SCM_EOL;
         for (int64_t i = 0; i < len; ++i) {
-            res = v.cons(SCM::from_bool(mpz_tstbit(z, static_cast<mp_bitcnt_t>(i)) != 0), res);
+            res = v.cons(SCM::from_bool(BigInt::tstbit(z, static_cast<size_t>(i))), res);
         }
-        mpz_clear(z);
         return res;
     });
     auto list_to_int = [&v](const SCM* a, size_t) -> SCM {
-        mpz_t z;
-        mpz_init_set_ui(z, 0);
+        BigInt z(int64_t(0));
         SCM lst = a[0];
         while (is_pair(lst)) {
-            mpz_mul_2exp(z, z, 1);
-            if (car(lst).is_true()) mpz_add_ui(z, z, 1);
+            z = BigInt::mul_2exp(z, 1);
+            if (car(lst).is_true()) z = BigInt::add_ui(z, 1);
             lst = cdr(lst);
         }
-        if (!lst.is_null()) { mpz_clear(z); v.wrong_type_arg("list->integer", 1, a[0], "proper list"); }
-        SCM res = scm_from_mpz(z);
-        mpz_clear(z);
-        return res;
+        if (!lst.is_null()) v.wrong_type_arg("list->integer", 1, a[0], "proper list");
+        return scm_from_bigint(std::move(z));
     };
     v.define_proc("list->integer", 1, 0, false, list_to_int);
     v.define_proc("booleans->integer", 0, 0, true, [list_to_int](const SCM* a, size_t nargs) -> SCM {

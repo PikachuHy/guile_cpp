@@ -33,7 +33,7 @@ uint64_t scm_ihashv(SCM obj, uint64_t n) {
         return (bits ^ (bits >> 32)) % n;
     }
     if (is_bignum(obj)) {
-        return mpz_get_ui(as_obj<BignumObj>(obj)->val) % n;
+        return as_obj<BignumObj>(obj)->val.low_u64() % n;
     }
     if (is_fraction(obj)) {
         auto* f = as_obj<FractionObj>(obj);

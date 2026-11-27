@@ -40,7 +40,7 @@ static bool scm_eqv_builtin(SCM a, SCM b) {
             return real_eqv_bits(ca->real, cb->real) && real_eqv_bits(ca->imag, cb->imag);
         }
         if (ta == ObjTag::Bignum && tb == ObjTag::Bignum) {
-            return mpz_cmp(as_obj<BignumObj>(a)->val, as_obj<BignumObj>(b)->val) == 0;
+            return BigInt::cmp(as_obj<BignumObj>(a)->val, as_obj<BignumObj>(b)->val) == 0;
         }
         if (ta == ObjTag::Fraction && tb == ObjTag::Fraction) {
             auto* fa = as_obj<FractionObj>(a);

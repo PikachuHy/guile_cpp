@@ -8,16 +8,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
 
-# Find GMP
-find_path(GMP_INCLUDE_DIR gmp.h
-    HINTS /opt/homebrew/include /usr/local/include /usr/include)
-find_library(GMP_LIBRARY gmp
-    HINTS /opt/homebrew/lib /usr/local/lib /usr/lib)
-
-if(NOT GMP_INCLUDE_DIR OR NOT GMP_LIBRARY)
-    message(FATAL_ERROR "GMP library not found")
-endif()
-
 set(GUILE_CPP_SOURCES
     src/gc.cpp
     src/error.cpp
@@ -28,6 +18,7 @@ set(GUILE_CPP_SOURCES
     src/chars.cpp
     src/strings.cpp
     src/srfi13_14.cpp
+    src/bigint.cpp
     src/numbers.cpp
     src/hashtab.cpp
     src/properties.cpp
@@ -70,9 +61,8 @@ target_compile_options(guile_cpp PRIVATE
 )
 target_include_directories(guile_cpp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${GMP_INCLUDE_DIR}
 )
-target_link_libraries(guile_cpp PUBLIC ${GMP_LIBRARY} pthread)
+target_link_libraries(guile_cpp PUBLIC pthread)
 target_compile_definitions(guile_cpp PUBLIC
     GUILE_CPP_PKGDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/share/guile"
     GUILE_CPP_LIBRARY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/share/guile/1.8"

@@ -15,7 +15,7 @@
 #include <variant>
 #include <regex.h>
 #include <dirent.h>
-#include <gmp.h>
+#include "guile_cpp/bigint.hpp"
 
 namespace guile {
 
@@ -263,11 +263,12 @@ struct WeakVectorObj : Obj {
 };
 
 struct BignumObj : Obj {
-    mpz_t val;
-    BignumObj() : Obj(ObjTag::Bignum) { mpz_init(val); }
-    explicit BignumObj(int64_t v) : Obj(ObjTag::Bignum) { mpz_init_set_si(val, v); }
-    explicit BignumObj(const mpz_t v) : Obj(ObjTag::Bignum) { mpz_init_set(val, v); }
-    ~BignumObj() { mpz_clear(val); }
+    BigInt val;
+    BignumObj() : Obj(ObjTag::Bignum) {}
+    explicit BignumObj(int64_t v) : Obj(ObjTag::Bignum), val(v) {}
+    explicit BignumObj(uint64_t v) : Obj(ObjTag::Bignum), val(v) {}
+    explicit BignumObj(const BigInt& v) : Obj(ObjTag::Bignum), val(v) {}
+    explicit BignumObj(BigInt&& v) noexcept : Obj(ObjTag::Bignum), val(std::move(v)) {}
 };
 
 struct FractionObj : Obj {

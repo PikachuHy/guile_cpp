@@ -534,6 +534,250 @@ int main() {
         )", "#t");
     }
 
+    // ------------------------------------------------------------------------
+    // Comprehensive Portable BigInt / BigRat Stress Tests (Zero-GMP Backend)
+    // ------------------------------------------------------------------------
+    {
+        auto check_true = [](const char* name, bool cond) {
+            if (cond) {
+                ++g_pass;
+            } else {
+                ++g_fail;
+                std::cerr << "FAIL [" << name << "]\n";
+            }
+        };
+
+        // Deterministic PRNG for reproducible multi-limb numbers
+        uint64_t rng = 0x9e3779b97f4a7c15ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return rng * 2685821657736338717ULL;
+        };
+        auto rand_bigint = [&](size_t limbs, bool neg = false) -> BigInt {
+            BigInt x;
+            if (limbs == 0) return x;
+            uint64_t* p = x.alloc_uninit(limbs);
+            for (size_t i = 0; i < limbs; ++i) p[i] = next_u64();
+            if (p[limbs - 1] == 0) p[limbs - 1] = 1;
+            x.set_size_and_normalize(limbs, neg);
+            return x;
+        };
+        auto all_ones = [](size_t bits) -> BigInt {
+            return BigInt::sub(BigInt::mul_2exp(BigInt(int64_t(1)), bits), BigInt(int64_t(1)));
+        };
+
+        // 1. Worst-case all-ones squaring & multiplication across EVERY tier & FFT precision boundary
+        //    (2^k - 1)^2 == 2^(2k) - 2^(k+1) + 1
+        {
+            const size_t ks[] = {
+                64, 128, 256, 1792, 1856, 2432, 7040, 8960, 12288,
+                16384, 32768, 65536, 131072, 262144, 524288, 1048576, 1500000
+            };
+            bool ok = true;
+            for (size_t k : ks) {
+                BigInt a = all_ones(k);
+                BigInt sq = BigInt::sqr(a);
+                BigInt expected = BigInt::add(
+                    BigInt::sub(BigInt::mul_2exp(BigInt(int64_t(1)), 2 * k),
+                                BigInt::mul_2exp(BigInt(int64_t(1)), k + 1)),
+                    BigInt(int64_t(1)));
+                if (BigInt::cmp(sq, expected) != 0) {
+                    std::cerr << "All-ones sqr mismatch at k=" << k << "\n";
+                    ok = false;
+                    break;
+                }
+                if (k <= 524288) {
+                    BigInt b = all_ones(k + 37);
+                    BigInt pr = BigInt::mul(a, b);
+                    BigInt exp2 = BigInt::add(
+                        BigInt::sub(
+                            BigInt::sub(BigInt::mul_2exp(BigInt(int64_t(1)), 2 * k + 37),
+                                        BigInt::mul_2exp(BigInt(int64_t(1)), k)),
+                            BigInt::mul_2exp(BigInt(int64_t(1)), k + 37)),
+                        BigInt(int64_t(1)));
+                    if (BigInt::cmp(pr, exp2) != 0) {
+                        std::cerr << "All-ones mul mismatch at k=" << k << "\n";
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            check_true("BigInt all-ones mul/sqr across Schoolbook/Karatsuba/Toom3/FFT16/15/14", ok);
+        }
+
+        // 2. Random multiplication distributivity & sqr == mul across all tier boundaries
+        {
+            const size_t sizes[] = {1, 2, 3, 4, 5, 7, 8, 15, 16, 27, 28, 29, 37, 38, 39,
+                                    64, 109, 110, 111, 139, 140, 141, 191, 192, 193, 256, 512, 1024};
+            bool ok = true;
+            for (size_t n : sizes) {
+                BigInt a = rand_bigint(n);
+                BigInt b = rand_bigint(n);
+                BigInt c = rand_bigint(std::max<size_t>(1, n / 2 + 1));
+                if (BigInt::cmp(BigInt::sqr(a), BigInt::mul(a, a)) != 0) { ok = false; break; }
+                if (BigInt::cmp(BigInt::mul(a, b), BigInt::mul(b, a)) != 0) { ok = false; break; }
+                BigInt lhs = BigInt::mul(BigInt::add(a, b), c);
+                BigInt rhs = BigInt::add(BigInt::mul(a, c), BigInt::mul(b, c));
+                if (BigInt::cmp(lhs, rhs) != 0) { ok = false; break; }
+            }
+            check_true("BigInt random mul/sqr distributivity across all thresholds", ok);
+        }
+
+        // 3. Division across 1-limb GM, Knuth D 3by2, Burnikel-Ziegler, and Newton-Raphson Barrett
+        {
+            const size_t dsizes[] = {1, 2, 3, 4, 8, 32, 63, 64, 65, 128, 192, 256, 512, 1535, 1536, 1537, 2048, 4096};
+            bool ok = true;
+            for (size_t nb : dsizes) {
+                BigInt b = rand_bigint(nb);
+                BigInt a = rand_bigint(nb * 2 + (nb % 7));
+                BigInt q, r;
+                BigInt::tdiv_qr(a, b, q, r);
+                BigInt check = BigInt::add(BigInt::mul(q, b), r);
+                if (BigInt::cmp(check, a) != 0 || r.is_neg() || BigInt::cmp_abs(r, b) >= 0) {
+                    std::cerr << "Division identity failed at nb=" << nb << "\n";
+                    ok = false;
+                    break;
+                }
+                // Edge case: all-ones divisor and power-of-2 divisor (Newton reciprocal boundary!)
+                BigInt b_ones = all_ones(nb * 64);
+                BigInt::tdiv_qr(a, b_ones, q, r);
+                if (BigInt::cmp(BigInt::add(BigInt::mul(q, b_ones), r), a) != 0 ||
+                    BigInt::cmp_abs(r, b_ones) >= 0) {
+                    std::cerr << "All-ones divisor failed at nb=" << nb << "\n";
+                    ok = false;
+                    break;
+                }
+                BigInt b_p2 = BigInt::mul_2exp(BigInt(int64_t(1)), nb * 64 - 1);
+                BigInt::tdiv_qr(a, b_p2, q, r);
+                if (BigInt::cmp(BigInt::add(BigInt::mul(q, b_p2), r), a) != 0 ||
+                    BigInt::cmp_abs(r, b_p2) >= 0) {
+                    std::cerr << "Power-of-2 divisor failed at nb=" << nb << "\n";
+                    ok = false;
+                    break;
+                }
+                if (nb <= 256) {
+                    BigInt prod = BigInt::mul(q, b);
+                    if (BigInt::cmp(BigInt::divexact(prod, b), q) != 0) {
+                        std::cerr << "divexact failed at nb=" << nb << "\n";
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            check_true("BigInt tdiv_qr/divexact across GM/KnuthD/BZ/Barrett + edge divisors", ok);
+        }
+
+        // 4. GCD (1-limb, Lehmer64, Lehmer128, Half-GCD), LCM, modinv, powm (odd & even moduli)
+        {
+            bool ok = true;
+            const size_t gsizes[] = {1, 2, 8, 16, 48, 64, 128, 300, 600};
+            for (size_t n : gsizes) {
+                BigInt g = rand_bigint(std::max<size_t>(1, n / 3));
+                BigInt u = rand_bigint(n);
+                BigInt v = rand_bigint(n);
+                BigInt gu = BigInt::mul(g, u);
+                BigInt gv = BigInt::mul(g, v);
+                BigInt got = BigInt::gcd(gu, gv);
+                BigInt g_uv = BigInt::gcd(u, v);
+                if (BigInt::cmp(got, BigInt::mul(g, g_uv)) != 0) {
+                    std::cerr << "GCD homogeneity failed at n=" << n << "\n";
+                    ok = false;
+                    break;
+                }
+            }
+            // modinv + powm (odd, even, power-of-2, negative exponent)
+            for (int trial = 0; trial < 8 && ok; ++trial) {
+                BigInt m = rand_bigint(trial < 4 ? 16 : 32);
+                if (trial % 2 == 0) {
+                    // Make odd
+                    if (!BigInt::tstbit(m, 0)) m = BigInt::add_ui(m, 1);
+                } else {
+                    // Make even (multiple of 2^13)
+                    m = BigInt::mul_2exp(m, 13);
+                }
+                BigInt a = rand_bigint(16);
+                while (BigInt::cmp(BigInt::gcd(a, m), BigInt(int64_t(1))) != 0) {
+                    a = BigInt::add_ui(a, 1);
+                }
+                BigInt inv;
+                if (!BigInt::modinv(a, m, inv) ||
+                    BigInt::cmp(BigInt::mod(BigInt::mul(a, inv), m), BigInt(int64_t(1))) != 0) {
+                    std::cerr << "modinv failed trial=" << trial << "\n";
+                    ok = false;
+                    break;
+                }
+                BigInt e(int64_t(17 + trial * 13));
+                BigInt p_pos = BigInt::powm(a, e, m);
+                BigInt p_inv = BigInt::powm(inv, e, m);
+                if (BigInt::cmp(BigInt::mod(BigInt::mul(p_pos, p_inv), m), BigInt(int64_t(1))) != 0) {
+                    std::cerr << "powm(a,e)*powm(inv,e) != 1 trial=" << trial << "\n";
+                    ok = false;
+                    break;
+                }
+            }
+            check_true("BigInt gcd/modinv/powm (Lehmer/HGCD, odd & even CRT moduli)", ok);
+        }
+
+        // 5. Base conversion round-trip across ALL 35 radices (2..36) at small, medium, large sizes
+        {
+            bool ok = true;
+            BigInt vals[3] = { rand_bigint(3), rand_bigint(40), rand_bigint(300) };
+            for (const BigInt& x : vals) {
+                for (int r = 2; r <= 36; ++r) {
+                    std::string s = BigInt::to_string(x, r);
+                    BigInt parsed;
+                    if (!BigInt::from_string_unsigned(s, r, parsed) || BigInt::cmp(parsed, x) != 0) {
+                        std::cerr << "Base round-trip failed radix=" << r << " size=" << x.size() << "\n";
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            check_true("BigInt to_string/from_string round-trip across all radices 2..36", ok);
+        }
+
+        // 6. Exact IEEE-754 round-to-nearest-even to_double_exact + signed two's-complement bitwise
+        {
+            bool ok = true;
+            // Tie-to-even at 53-bit boundary:
+            // 2^53 + 1 -> rounds down to 2^53 (even)
+            // 2^53 + 3 -> rounds up to 2^53 + 4 (even)
+            BigInt base = BigInt::mul_2exp(BigInt(int64_t(1)), 53);
+            double d1 = BigInt::to_double_exact(BigInt::add_ui(base, 1));
+            double d2 = BigInt::to_double_exact(BigInt::add_ui(base, 3));
+            double d3 = BigInt::to_double_exact(BigInt::neg(BigInt::add_ui(base, 3)));
+            if (d1 != 9007199254740992.0 || d2 != 9007199254740996.0 || d3 != -9007199254740996.0) ok = false;
+            // Overflow to +inf / -inf
+            BigInt huge = BigInt::mul_2exp(BigInt(int64_t(1)), 1024);
+            if (!std::isinf(BigInt::to_double_exact(huge)) || BigInt::to_double_exact(huge) <= 0) ok = false;
+            if (!std::isinf(BigInt::to_double_exact(BigInt::neg(huge))) || BigInt::to_double_exact(BigInt::neg(huge)) >= 0) ok = false;
+
+            // De Morgan laws on negative multi-limb integers: ~(a & b) == (~a) | (~b), ~(a | b) == (~a) & (~b)
+            BigInt x = rand_bigint(10, true);
+            BigInt y = rand_bigint(7, false);
+            if (BigInt::cmp(BigInt::bit_not(BigInt::bit_and(x, y)),
+                            BigInt::bit_ior(BigInt::bit_not(x), BigInt::bit_not(y))) != 0) ok = false;
+            if (BigInt::cmp(BigInt::bit_not(BigInt::bit_ior(x, y)),
+                            BigInt::bit_and(BigInt::bit_not(x), BigInt::bit_not(y))) != 0) ok = false;
+            if (BigInt::cmp(BigInt::bit_xor(BigInt::bit_xor(x, y), y), x) != 0) ok = false;
+
+            // BigRat exactness
+            BigRat r1(rand_bigint(6, true), rand_bigint(5, false));
+            BigRat r2(rand_bigint(5, false), rand_bigint(6, false));
+            BigRat sum = BigRat::add(r1, r2);
+            BigRat diff = BigRat::sub(sum, r2);
+            if (BigRat::cmp(diff, r1) != 0) ok = false;
+            BigRat prod = BigRat::mul(r1, r2);
+            BigRat quot = BigRat::div(prod, r2);
+            if (BigRat::cmp(quot, r1) != 0) ok = false;
+
+            check_true("BigInt to_double_exact ties-to-even + two's-complement bitwise + BigRat", ok);
+        }
+    }
+
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";
     return g_fail == 0 ? 0 : 1;
 }
