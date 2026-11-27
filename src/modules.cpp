@@ -74,21 +74,76 @@ SCM VM::current_module_transformer() {
     return mod_field(mod, MODULE_INDEX_TRANSFORMER);
 }
 
+// Compact open-addressed visited set: tiny 256B stack table (safe for C-stack limit),
+// spills to heap open-addressed table only when a module graph exceeds 24 modules.
+struct ModVisitedSet {
+    static constexpr size_t SMALL_CAP = 32; // power of 2 -> 256 bytes on stack
+    uint64_t small_slots[SMALL_CAP];
+    size_t count = 0;
+    std::vector<uint64_t> big_slots;
+
+    ModVisitedSet() noexcept { std::memset(small_slots, 0, sizeof(small_slots)); }
+
+    bool insert(uint64_t bits) {
+        if (big_slots.empty()) {
+            if (count < 24) {
+                size_t idx = ((bits >> 4) * 2654435761ULL) & (SMALL_CAP - 1);
+                while (true) {
+                    uint64_t cur = small_slots[idx];
+                    if (cur == bits) return false;
+                    if (cur == 0) {
+                        small_slots[idx] = bits;
+                        ++count;
+                        return true;
+                    }
+                    idx = (idx + 1) & (SMALL_CAP - 1);
+                }
+            }
+            big_slots.assign(512, 0);
+            for (size_t i = 0; i < SMALL_CAP; ++i) {
+                uint64_t b = small_slots[i];
+                if (b != 0) {
+                    size_t idx = ((b >> 4) * 2654435761ULL) & (big_slots.size() - 1);
+                    while (big_slots[idx] != 0) idx = (idx + 1) & (big_slots.size() - 1);
+                    big_slots[idx] = b;
+                }
+            }
+        }
+        if ((count + 1) * 4 >= big_slots.size() * 3) {
+            std::vector<uint64_t> next(big_slots.size() * 2, 0);
+            for (uint64_t b : big_slots) {
+                if (b != 0) {
+                    size_t idx = ((b >> 4) * 2654435761ULL) & (next.size() - 1);
+                    while (next[idx] != 0) idx = (idx + 1) & (next.size() - 1);
+                    next[idx] = b;
+                }
+            }
+            big_slots.swap(next);
+        }
+        size_t mask = big_slots.size() - 1;
+        size_t idx = ((bits >> 4) * 2654435761ULL) & mask;
+        while (true) {
+            uint64_t cur = big_slots[idx];
+            if (cur == bits) return false;
+            if (cur == 0) {
+                big_slots[idx] = bits;
+                ++count;
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+};
+
 static SCM module_variable_uncached(VM& v, SCM mod, SCM sym,
-                                    SCM* visited_buf, size_t& visited_len, size_t visited_cap,
-                                    std::vector<SCM>& visited_ovf, bool& saw_binder) {
+                                    ModVisitedSet& visited, bool& saw_binder) {
     if (!is_struct(mod)) return SCM_BOOL_F;
-    for (size_t i = 0; i < visited_len; ++i) {
-        if (visited_buf[i] == mod) return SCM_BOOL_F;
-    }
-    for (SCM m : visited_ovf) {
-        if (m == mod) return SCM_BOOL_F;
-    }
-    if (visited_len < visited_cap) visited_buf[visited_len++] = mod;
-    else visited_ovf.push_back(mod);
+    if (!visited.insert(mod.bits)) return SCM_BOOL_F;
 
     SCM obarray = mod_field(mod, MODULE_INDEX_OBARRAY);
     if (is_hashtable(obarray)) {
+        auto* ht = as_obj<HashTableObj>(obarray);
+        if (!ht->is_module_obarray) ht->is_module_obarray = true;
         SCM b = hash_ref(obarray, sym, SCM_BOOL_F, 1);
         if (b.is_true()) return b;
     }
@@ -100,31 +155,129 @@ static SCM module_variable_uncached(VM& v, SCM mod, SCM sym,
     }
     SCM uses = mod_field(mod, MODULE_INDEX_USES);
     while (is_pair(uses)) {
-        SCM b = module_variable_uncached(v, car(uses), sym, visited_buf, visited_len, visited_cap, visited_ovf, saw_binder);
+        SCM b = module_variable_uncached(v, car(uses), sym, visited, saw_binder);
         if (b.is_true()) return b;
         uses = cdr(uses);
     }
     return SCM_BOOL_F;
 }
 
+static inline uint64_t mix_sym_hash(SCM sym) noexcept {
+    uint64_t h = is_symbol(sym) ? as_obj<SymbolObj>(sym)->hash
+               : is_keyword(sym) ? (as_obj<KeywordObj>(sym)->symbol.bits ^ 0x9e3779b97f4a7c15ULL)
+               : sym.bits;
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return h;
+}
+
+static inline SCM fast_obarray_ref(HashTableObj* ht, SCM sym, uint64_t mixed_h) noexcept {
+    if (ht->count == 0) return SCM_BOOL_F;
+    size_t sz = ht->buckets.size();
+    if (sz == 0) return SCM_BOOL_F;
+    size_t idx = ((sz & (sz - 1)) == 0) ? static_cast<size_t>(mixed_h & (sz - 1)) : static_cast<size_t>(mixed_h % sz);
+    SCM cur = ht->buckets[idx];
+    while (is_pair(cur)) {
+        SCM entry = car(cur);
+        if (is_pair(entry) && car(entry) == sym) return cdr(entry);
+        cur = cdr(cur);
+    }
+    return SCM_BOOL_F;
+}
+
+static SCM module_variable_stamped(VM& v, SCM mod, SCM sym, uint64_t mixed_h,
+                                   uint32_t stamp, bool& saw_binder) {
+    if (!is_struct(mod)) return SCM_BOOL_F;
+    auto* st = as_obj<StructObj>(mod);
+    if (st->visit_stamp == stamp) return SCM_BOOL_F;
+    st->visit_stamp = stamp;
+
+    size_t nslots = st->slots.size();
+    if (nslots > MODULE_INDEX_OBARRAY) {
+        SCM obarray(st->slots[MODULE_INDEX_OBARRAY]);
+        if (is_hashtable(obarray)) {
+            auto* ht = as_obj<HashTableObj>(obarray);
+            if (!ht->is_module_obarray) ht->is_module_obarray = true;
+            SCM b = fast_obarray_ref(ht, sym, mixed_h);
+            if (b.is_true()) return b;
+        }
+    }
+    if (nslots > MODULE_INDEX_BINDER) {
+        SCM binder(st->slots[MODULE_INDEX_BINDER]);
+        if (binder.is_true()) {
+            saw_binder = true;
+            SCM res = v.call3(binder, mod, sym, SCM_BOOL_F);
+            if (res.is_true()) return res;
+        }
+    }
+    if (nslots > MODULE_INDEX_USES) {
+        SCM uses(st->slots[MODULE_INDEX_USES]);
+        while (is_pair(uses)) {
+            SCM b = module_variable_stamped(v, car(uses), sym, mixed_h, stamp, saw_binder);
+            if (b.is_true()) return b;
+            uses = cdr(uses);
+        }
+    }
+    return SCM_BOOL_F;
+}
+
 SCM VM::module_variable(SCM mod, SCM sym) {
     if (!is_struct(mod)) return SCM_BOOL_F;
+    uint32_t sym_ep = is_symbol(sym) ? as_obj<SymbolObj>(sym)->def_epoch : 0;
     size_t cidx = (((mod.bits >> 4) * 2654435761ULL) ^ ((sym.bits >> 4) * 2246822519ULL)) & (MOD_VAR_CACHE_SIZE - 1);
     auto& ce = mod_var_cache[cidx];
-    if (ce.epoch == module_epoch && ce.mod_bits == mod.bits && ce.sym_bits == sym.bits) [[likely]] {
+    if (ce.mod_epoch == module_epoch && ce.gc_epoch == mod_cache_epoch &&
+        ce.sym_epoch == sym_ep &&
+        ce.mod_bits == mod.bits && ce.sym_bits == sym.bits) [[likely]] {
         return SCM(ce.var_bits);
     }
-    SCM visited_buf[128];
-    size_t visited_len = 0;
-    std::vector<SCM> visited_ovf;
-    bool saw_binder = false;
     uint64_t ep = module_epoch;
-    SCM res = module_variable_uncached(*this, mod, sym, visited_buf, visited_len, 128, visited_ovf, saw_binder);
-    if (!saw_binder && ep == module_epoch) {
+    uint64_t gep = mod_cache_epoch;
+    uint64_t mh = mix_sym_hash(sym);
+    // Fast-path: check mod's own obarray first before walking uses DAG
+    auto* st = as_obj<StructObj>(mod);
+    if (!st->slots.empty()) {
+        SCM ob(st->slots[MODULE_INDEX_OBARRAY]);
+        if (is_hashtable(ob)) {
+            auto* ht = as_obj<HashTableObj>(ob);
+            if (!ht->is_module_obarray) ht->is_module_obarray = true;
+            SCM local = fast_obarray_ref(ht, sym, mh);
+            if (local.is_true()) {
+                ce.mod_bits = mod.bits;
+                ce.sym_bits = sym.bits;
+                ce.var_bits = local.bits;
+                ce.mod_epoch = ep;
+                ce.gc_epoch = gep;
+                ce.sym_epoch = sym_ep;
+                return local;
+            }
+        }
+    }
+    bool saw_binder = false;
+    SCM res = SCM_BOOL_F;
+    if (mod_search_depth == 0) [[likely]] {
+        uint32_t stamp = ++mod_visit_stamp;
+        if (stamp == 0) {
+            for (Obj* cur = heap_.all_objects(); cur; cur = cur->gc_next) {
+                if (cur->tag == ObjTag::Struct) static_cast<StructObj*>(cur)->visit_stamp = 0;
+            }
+            stamp = ++mod_visit_stamp;
+        }
+        struct DepthGuard { int& d; ~DepthGuard() { --d; } } dg{++mod_search_depth};
+        res = module_variable_stamped(*this, mod, sym, mh, stamp, saw_binder);
+    } else {
+        ModVisitedSet visited;
+        res = module_variable_uncached(*this, mod, sym, visited, saw_binder);
+    }
+    uint32_t sym_ep_after = is_symbol(sym) ? as_obj<SymbolObj>(sym)->def_epoch : 0;
+    if (!saw_binder && ep == module_epoch && gep == mod_cache_epoch && sym_ep == sym_ep_after) {
         ce.mod_bits = mod.bits;
         ce.sym_bits = sym.bits;
         ce.var_bits = res.bits;
-        ce.epoch = ep;
+        ce.mod_epoch = ep;
+        ce.gc_epoch = gep;
+        ce.sym_epoch = sym_ep;
     }
     return res;
 }
@@ -133,13 +286,15 @@ SCM VM::eval_closure_lookup(SCM eclo, SCM sym, bool definep) {
     auto* ec = as_obj<EvalClosureObj>(eclo);
     if (definep) {
         if (ec->is_interface) return SCM_BOOL_F;
-        ++module_epoch;
+        if (is_symbol(sym)) ++as_obj<SymbolObj>(sym)->def_epoch;
+        else ++module_epoch;
         if (is_variable(module_make_local_var) && !as_obj<VariableObj>(module_make_local_var)->value.is_undefined()) {
             return call2(as_obj<VariableObj>(module_make_local_var)->value, ec->module, sym);
         }
         // Fallback if called before module-make-local-var! is defined
         SCM obarray = mod_field(ec->module, MODULE_INDEX_OBARRAY);
         if (is_hashtable(obarray)) {
+            as_obj<HashTableObj>(obarray)->is_module_obarray = true;
             SCM h = hash_create_handle(obarray, sym, SCM_BOOL_F, 1);
             if (cdr(h).is_false()) set_cdr(h, make_variable(SCM_UNDEFINED));
             return cdr(h);
@@ -211,6 +366,7 @@ static SCM env_top_level(SCM env) {
 void VM::init_modules() {
     if (!is_hashtable(pre_modules_obarray)) {
         pre_modules_obarray = make_hashtable(1533, WeakKind::None);
+        as_obj<HashTableObj>(pre_modules_obarray)->is_module_obarray = true;
     }
     if (!is_fluid(the_module_fluid)) {
         the_module_fluid = make_fluid(SCM_BOOL_F);

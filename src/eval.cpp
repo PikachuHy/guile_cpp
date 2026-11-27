@@ -1534,7 +1534,7 @@ SCM run_cek(VM& v, CekState& st) {
                         }
                         case SpecialSubr::Eval: {
                             if (nargs != 2) v.wrong_num_args("eval", proc);
-                            SCM form = st.args[0];
+                            SCM form = is_pair(st.args[0]) ? scm_copy_tree(st.args[0]) : st.args[0];
                             SCM mod = st.args[1];
                             if (v.is_module(mod)) {
                                 SCM old_mod = v.set_current_module(mod);
@@ -1563,7 +1563,7 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::LocalEval: {
                             if (nargs < 1 || nargs > 2) v.wrong_num_args("local-eval", proc);
                             st.mode = StepMode::Eval;
-                            st.expr = st.args[0];
+                            st.expr = is_pair(st.args[0]) ? scm_copy_tree(st.args[0]) : st.args[0];
                             st.env = (nargs == 2) ? st.args[1] : (v.current_module_lookup_closure().is_true() ? v.list1(v.current_module_lookup_closure()) : SCM_EOL);
                             continue;
                         }
@@ -2418,6 +2418,35 @@ SCM run_cek(VM& v, CekState& st) {
             }
 
             case ContKind::MacroExpand: {
+                // Guile 1.8 semantics: MemoizingMacro (defmacro / define-macro / procedure->memoizing-macro)
+                // overwrites the macro call pair in-place so the macro is expanded ONCE, never again!
+                if (is_macro(cf->aux) && as_obj<MacroObj>(cf->aux)->kind == MacroKind::MemoizingMacro &&
+                    is_pair(cf->expr) && st.val != cf->expr) {
+                    // Check target pair doesn't appear inside expanded form (prevent cycles)
+                    auto contains_cell = [](auto& self, SCM val, SCM target, int depth) noexcept -> bool {
+                        if (!is_pair(val)) return false;
+                        if (val == target) return true;
+                        if (depth > 24) return true;
+                        SCM cur = val;
+                        int steps = 0;
+                        while (is_pair(cur)) {
+                            if (cur == target || ++steps > 256) return true;
+                            if (self(self, car(cur), target, depth + 1)) return true;
+                            cur = cdr(cur);
+                        }
+                        return cur == target;
+                    };
+                    if (!contains_cell(contains_cell, st.val, cf->expr, 0)) {
+                        auto* p = as_obj<PairObj>(cf->expr);
+                        if (is_pair(st.val)) {
+                            p->car = car(st.val);
+                            p->cdr = cdr(st.val);
+                        } else if (is_macro(v.builtin_begin_macro)) {
+                            p->car = v.builtin_begin_macro;
+                            p->cdr = v.list1(st.val);
+                        }
+                    }
+                }
                 // Evaluate the expanded form in the original env!
                 st.mode = StepMode::Eval;
                 st.env = cf->env;
@@ -2653,6 +2682,22 @@ SCM VM::apply(SCM proc, const SCM* args, size_t nargs) {
         if (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_compile_closure(cl))) {
             return bytecode_run_closure(cl, args, nargs);
         }
+    } else if (is_subr(proc) && !debug_opts.debug) {
+        auto* sub = as_obj<SubrObj>(proc);
+        if (sub->special == SpecialSubr::None && !sub->rst &&
+            nargs >= static_cast<size_t>(sub->req) &&
+            nargs <= static_cast<size_t>(sub->req) + static_cast<size_t>(sub->opt)) {
+            if (nargs == static_cast<size_t>(sub->req) && sub->opt == 0) {
+                return sub->raw_fn ? sub->raw_fn(args, nargs) : sub->fn(args, nargs);
+            }
+            SCM full_args[16];
+            size_t total = static_cast<size_t>(sub->req) + static_cast<size_t>(sub->opt);
+            if (total <= 16) {
+                for (size_t i = 0; i < nargs; ++i) full_args[i] = args[i];
+                for (size_t i = nargs; i < total; ++i) full_args[i] = SCM_UNDEFINED;
+                return sub->raw_fn ? sub->raw_fn(full_args, nargs) : sub->fn(full_args, nargs);
+            }
+        }
     }
     CekState st;
     st.mode = StepMode::ApplyProc;
@@ -2751,11 +2796,13 @@ void VM::init_eval() {
     define("the-last-stack", the_last_stack_fluid);
 
     // Register built-in syntax macros
-    auto reg_syntax = [this](const char* name, BuiltinSyntax bs) {
+    auto reg_syntax = [this](const char* name, BuiltinSyntax bs) -> SCM {
         SCM sym = make_symbol(name);
         auto* m = heap_.alloc<MacroObj>(MacroKind::BuiltinMacro, SCM_BOOL_F, sym);
         m->extra = static_cast<uint32_t>(bs);
-        define_sym(sym, SCM::from_obj(m));
+        SCM ms = SCM::from_obj(m);
+        define_sym(sym, ms);
+        return ms;
     };
     reg_syntax("quote", BuiltinSyntax::Quote);
     reg_syntax("quasiquote", BuiltinSyntax::Quasiquote);
@@ -2763,7 +2810,7 @@ void VM::init_eval() {
     reg_syntax("if", BuiltinSyntax::If);
     reg_syntax("set!", BuiltinSyntax::SetX);
     reg_syntax("define", BuiltinSyntax::Define);
-    reg_syntax("begin", BuiltinSyntax::Begin);
+    builtin_begin_macro = reg_syntax("begin", BuiltinSyntax::Begin);
     reg_syntax("let", BuiltinSyntax::Let);
     reg_syntax("let*", BuiltinSyntax::LetStar);
     reg_syntax("letrec", BuiltinSyntax::Letrec);

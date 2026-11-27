@@ -83,10 +83,28 @@ public:
 
     inline bool contains_live(uintptr_t ptr) const noexcept {
         if (ptr < min_addr_ || ptr >= max_addr_) return false;
-        for (const auto& r : ranges_) {
-            if (ptr < r.lo) return false;
-            if (ptr < r.hi) {
-                if ((ptr - r.lo) % sizeof(T) != 0) return false;
+        size_t n = ranges_.size();
+        if (n <= 8) {
+            for (size_t i = 0; i < n; ++i) {
+                const auto& r = ranges_[i];
+                if (ptr < r.lo) return false;
+                if (ptr < r.hi) {
+                    if ((ptr - r.lo) % sizeof(T) != 0) return false;
+                    auto* o = reinterpret_cast<const Obj*>(ptr);
+                    return (o->flags & OBJ_FLAG_FREE) == 0;
+                }
+            }
+            return false;
+        }
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (ptr < ranges_[mid].lo) {
+                hi = mid;
+            } else if (ptr >= ranges_[mid].hi) {
+                lo = mid + 1;
+            } else {
+                if ((ptr - ranges_[mid].lo) % sizeof(T) != 0) return false;
                 auto* o = reinterpret_cast<const Obj*>(ptr);
                 return (o->flags & OBJ_FLAG_FREE) == 0;
             }
@@ -174,10 +192,23 @@ public:
             return dynwind_pool_.alloc(std::forward<Args>(args)...);
         } else if constexpr (std::is_same_v<T, ContinuationObj>) {
             return continuation_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, StringObj>) {
+            return string_pool_.alloc(std::forward<Args>(args)...);
+        } else if constexpr (std::is_same_v<T, SymbolObj>) {
+            return symbol_pool_.alloc(std::forward<Args>(args)...);
         } else {
             T* obj = new T(std::forward<Args>(args)...);
             obj->gc_next = head_;
             head_ = obj;
+            if constexpr (std::is_same_v<T, WeakVectorObj> || std::is_same_v<T, EnvironmentObj>) {
+                weak_containers_.push_back(obj);
+            } else if constexpr (std::is_same_v<T, HashTableObj>) {
+                if (obj->weak != WeakKind::None) weak_containers_.push_back(obj);
+            } else if constexpr (std::is_same_v<T, GuardianObj>) {
+                guardians_.push_back(obj);
+            } else if constexpr (std::is_same_v<T, PortObj>) {
+                ports_.push_back(obj);
+            }
             return obj;
         }
     }
@@ -208,14 +239,22 @@ public:
     size_t gc_times() const noexcept { return gc_times_; }
     double gc_time_sec() const noexcept { return gc_time_sec_; }
     size_t gc_threshold() const noexcept { return gc_threshold_; }
+    void set_min_gc_threshold(size_t n) noexcept {
+        min_gc_threshold_ = n;
+        if (gc_threshold_ < n) gc_threshold_ = n;
+    }
+    void set_initial_gc_threshold(size_t n) noexcept {
+        if (gc_times_ == 0 && gc_threshold_ < n) gc_threshold_ = n;
+    }
 
     size_t pair_live() const noexcept { return pair_pool_.live(); }
     size_t closure_live() const noexcept { return closure_pool_.live(); }
     size_t var_live() const noexcept { return var_pool_.live(); }
     size_t eval_closure_live() const noexcept { return eval_closure_pool_.live(); }
 
-    // For iterating non-slab live objects (ports, structs, symbols, hash tables, etc.)
+    // For iterating non-slab live objects (ports, structs, hash tables, etc.)
     Obj* all_objects() const noexcept { return head_; }
+    const std::vector<PortObj*>& open_ports() const noexcept { return ports_; }
 
     // Custom mark callback for VM internal tables
     std::function<void(std::function<void(SCM)>&)> vm_marker;
@@ -242,8 +281,13 @@ private:
     SlabPool<EvalClosureObj, 256> eval_closure_pool_;
     SlabPool<DynWindObj, 2048> dynwind_pool_;
     SlabPool<ContinuationObj, 1024> continuation_pool_;
+    SlabPool<StringObj, 2048> string_pool_;
+    SlabPool<SymbolObj, 1024> symbol_pool_;
 
     std::vector<uintptr_t> non_slab_ptrs_;
+    std::vector<Obj*> weak_containers_;
+    std::vector<GuardianObj*> guardians_;
+    std::vector<PortObj*> ports_;
     std::vector<SCM*> explicit_roots_;
     std::vector<SCM> permanent_roots_;
     GcRootSpan* root_spans_ = nullptr;
@@ -252,7 +296,8 @@ private:
     size_t live_count_ = 0;
     size_t alloc_since_gc_ = 0;
     size_t total_allocated_ = 0;
-    size_t gc_threshold_ = 131072;
+    size_t min_gc_threshold_ = 262144;
+    size_t gc_threshold_ = 262144;
     size_t gc_times_ = 0;
     double gc_time_sec_ = 0.0;
     bool gc_enabled_ = true;
@@ -412,6 +457,7 @@ public:
     void set_object_properties(SCM obj, SCM props);
     SCM source_properties(SCM obj);
     void set_source_properties(SCM obj, SCM props);
+    void set_source_position(SCM pair_obj, SCM filename, int32_t line, int32_t col);
     SCM source_property(SCM obj, SCM key);
     void set_source_property(SCM obj, SCM key, SCM val);
     SCM procedure_properties(SCM proc);
@@ -509,6 +555,7 @@ public:
     SCM cur_loadport_fluid = SCM_BOOL_F;
     SCM cur_reader_fluid = SCM_BOOL_F;
     SCM the_last_stack_fluid = SCM_BOOL_F;
+    SCM builtin_begin_macro = SCM_BOOL_F;
     SCM default_dynamic_state = SCM_BOOL_F;
     SCM current_dyn_state = SCM_BOOL_F;
     size_t next_fluid_id = 0;
@@ -522,6 +569,12 @@ public:
     // Tables & hooks
     SCM obj_props_table = SCM_BOOL_F;
     SCM src_props_table = SCM_BOOL_F;
+    struct SrcPosEntry {
+        SCM filename;
+        int32_t line;
+        int32_t col;
+    };
+    std::unordered_map<const Obj*, SrcPosEntry> src_pos_map;
     SCM struct_table = SCM_BOOL_F;
     SCM required_vtable_fields = SCM_BOOL_F;
     SCM vtable_vtable_no_extra = SCM_BOOL_F;
@@ -687,13 +740,18 @@ public:
     bool jit_enabled = true;
     uint64_t jit_epoch = 1;
     uint64_t module_epoch = 1;
+    uint64_t mod_cache_epoch = 1;
+    uint32_t mod_visit_stamp = 0;
+    int mod_search_depth = 0;
     struct ModVarCacheEntry {
         uint64_t mod_bits = 0;
         uint64_t sym_bits = 0;
         uint64_t var_bits = 0;
-        uint64_t epoch = 0;
+        uint64_t mod_epoch = 0;
+        uint64_t gc_epoch = 0;
+        uint32_t sym_epoch = 0;
     };
-    static constexpr size_t MOD_VAR_CACHE_SIZE = 8192;
+    static constexpr size_t MOD_VAR_CACHE_SIZE = 16384;
     ModVarCacheEntry mod_var_cache[MOD_VAR_CACHE_SIZE];
     int bc_vm_depth = 0;
     int next_bc_inv_id = 0;
@@ -823,6 +881,7 @@ SCM scm_lognot(SCM a);
 int64_t scm_ilength(SCM lst); // -1 if improper or circular
 bool is_proper_list(SCM lst);
 SCM scm_reverse(SCM lst);
+SCM scm_copy_tree(SCM obj);
 SCM scm_reverse_x(SCM lst, SCM newtail = SCM_EOL);
 SCM scm_append2(SCM a, SCM b);
 SCM scm_list_copy(SCM lst);
@@ -833,8 +892,60 @@ SCM scm_memq(SCM key, SCM lst);
 
 // Ports (ports.cpp)
 int port_getc(PortObj* p);
+inline int port_getc_fast(PortObj* p) {
+    if (p && !p->closed && p->is_input && p->unread_buf.empty()) [[likely]] {
+        if (p->kind == PortKind::File) {
+            if (p->read_pos < p->read_buf.size()) [[likely]] {
+                int c = static_cast<unsigned char>(p->read_buf[p->read_pos++]);
+                if (c == '\n') { ++p->line; p->column = 0; }
+                else if (c == '\t') { p->column = (p->column + 8) & ~7L; }
+                else { ++p->column; }
+                return c;
+            }
+        } else if (p->kind == PortKind::String) {
+            if (p->str_pos < p->str_buf.size()) [[likely]] {
+                int c = static_cast<unsigned char>(p->str_buf[p->str_pos++]);
+                if (c == '\n') { ++p->line; p->column = 0; }
+                else if (c == '\t') { p->column = (p->column + 8) & ~7L; }
+                else { ++p->column; }
+                return c;
+            }
+        }
+    }
+    return port_getc(p);
+}
 int port_peekc(PortObj* p);
 void port_ungetc(PortObj* p, int c);
+inline int port_peekc_fast(PortObj* p) {
+    if (p && !p->closed && p->is_input) [[likely]] {
+        if (!p->unread_buf.empty()) return static_cast<unsigned char>(p->unread_buf.back());
+        if (p->kind == PortKind::File && p->read_pos < p->read_buf.size()) [[likely]] {
+            return static_cast<unsigned char>(p->read_buf[p->read_pos]);
+        }
+        if (p->kind == PortKind::String && p->str_pos < p->str_buf.size()) [[likely]] {
+            return static_cast<unsigned char>(p->str_buf[p->str_pos]);
+        }
+    }
+    return port_peekc(p);
+}
+inline void port_ungetc_fast(PortObj* p, int c) {
+    if (c == EOF || !p) return;
+    if (p->unread_buf.empty() && c != '\n' && c != '\t' && p->column > 0) [[likely]] {
+        if (p->kind == PortKind::File && p->read_pos > 0 &&
+            static_cast<unsigned char>(p->read_buf[p->read_pos - 1]) == static_cast<unsigned char>(c)) [[likely]] {
+            --p->read_pos;
+            --p->column;
+            return;
+        }
+        if (p->kind == PortKind::String && p->str_pos > 0 &&
+            static_cast<unsigned char>(p->str_buf[p->str_pos - 1]) == static_cast<unsigned char>(c)) [[likely]] {
+            --p->str_pos;
+            --p->column;
+            return;
+        }
+    }
+    port_ungetc(p, c);
+}
 void port_ungets(PortObj* p, std::string_view s);
 void port_putc(PortObj* p, char c);
 void port_puts(PortObj* p, std::string_view s);

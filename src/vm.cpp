@@ -38,6 +38,7 @@ void VM::init(void* stack_base, bool load_boot) {
         mark(cur_loadport_fluid);
         mark(cur_reader_fluid);
         mark(the_last_stack_fluid);
+        mark(builtin_begin_macro);
         mark(default_dynamic_state);
         mark(current_dyn_state);
         mark(current_dynwind);
@@ -181,6 +182,7 @@ void VM::init(void* stack_base, bool load_boot) {
     default_dynamic_state = heap_.alloc_scm<DynamicStateObj>();
     current_dyn_state = default_dynamic_state;
     pre_modules_obarray = make_hashtable(1533, WeakKind::None);
+    as_obj<HashTableObj>(pre_modules_obarray)->is_module_obarray = true;
     the_module_fluid = make_fluid(SCM_BOOL_F);
 
     // Initialize subsystems in dependency order (mirrors libguile/init.c!)

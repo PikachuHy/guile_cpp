@@ -140,6 +140,11 @@ SCM make_struct_impl(SCM vtable, size_t tail_len, SCM init_list) {
         st->is_entity = true;
     }
     init_struct_fields(st, handle, layout, tail_len, init_list);
+    if (vtable == vm().module_type) {
+        if (!st->slots.empty() && is_hashtable(SCM(st->slots[0]))) {
+            as_obj<HashTableObj>(SCM(st->slots[0]))->is_module_obarray = true;
+        }
+    }
     return handle;
 }
 
@@ -227,7 +232,12 @@ void struct_set(SCM handle, size_t p, SCM val) {
         st->slots[p] = scm_to_uint64(val, "struct-set!", 3);
     } else if (ftype == 'p') {
         st->slots[p] = val.bits;
-        if (st->vtable == vm().module_type) ++vm().module_epoch;
+        if (st->vtable == vm().module_type) {
+            if (p == 0 && is_hashtable(val)) {
+                as_obj<HashTableObj>(val)->is_module_obarray = true;
+            }
+            if (p <= 2) ++vm().module_epoch;
+        }
     } else {
         vm().misc_error("struct-set!", "self fields immutable");
     }

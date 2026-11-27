@@ -18,13 +18,21 @@ bool is_delimiter(int c) {
     vm().error(vm().sym_read_error, "scm_lreadr", full, args, SCM_BOOL_F);
 }
 
+inline SCM port_filename_scm(PortObj* p) {
+    if (p->filename.empty()) return SCM_BOOL_F;
+    if (p->filename_scm.is_false()) {
+        p->filename_scm = vm().make_string(p->filename);
+    }
+    return p->filename_scm;
+}
+
 void skip_whitespace_and_comments(PortObj* p) {
     while (true) {
-        int c = port_getc(p);
+        int c = port_getc_fast(p);
         if (c == EOF) return;
-        if (std::isspace(static_cast<unsigned char>(c))) continue;
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v') continue;
         if (c == ';') {
-            while ((c = port_getc(p)) != EOF && c != '\n') {}
+            while ((c = port_getc_fast(p)) != EOF && c != '\n') {}
             continue;
         }
         if (c == '#') {
@@ -54,21 +62,22 @@ void skip_whitespace_and_comments(PortObj* p) {
                 }
                 continue;
             }
-            port_ungetc(p, c);
+            port_ungetc_fast(p, c);
             return;
         }
-        port_ungetc(p, c);
+        port_ungetc_fast(p, c);
         return;
     }
 }
 
 std::string read_token(PortObj* p) {
     std::string tok;
+    tok.reserve(24);
     while (true) {
-        int c = port_getc(p);
+        int c = port_getc_fast(p);
         if (c == EOF) break;
         if (is_delimiter(c)) {
-            port_ungetc(p, c);
+            port_ungetc_fast(p, c);
             break;
         }
         tok.push_back(static_cast<char>(c));
@@ -80,12 +89,13 @@ SCM read_expr(PortObj* p, SCM port_scm);
 
 SCM read_string(PortObj* p) {
     std::string s;
+    s.reserve(32);
     while (true) {
-        int c = port_getc(p);
+        int c = port_getc_fast(p);
         if (c == EOF) read_error(p, "end of file in string constant");
         if (c == '"') break;
         if (c == '\\') {
-            int esc = port_getc(p);
+            int esc = port_getc_fast(p);
             if (esc == EOF) read_error(p, "end of file in string escape");
             switch (esc) {
             case 'n': s.push_back('\n'); break;
@@ -137,10 +147,10 @@ SCM read_string(PortObj* p) {
 
 SCM read_list(PortObj* p, SCM port_scm, char close_ch, long start_line, long start_col) {
     skip_whitespace_and_comments(p);
-    int c = port_peekc(p);
+    int c = port_peekc_fast(p);
     if (c == EOF) read_error(p, "end of file");
     if (c == close_ch) {
-        port_getc(p);
+        port_getc_fast(p);
         return SCM_EOL;
     }
 
@@ -149,22 +159,22 @@ SCM read_list(PortObj* p, SCM port_scm, char close_ch, long start_line, long sta
 
     while (true) {
         skip_whitespace_and_comments(p);
-        c = port_peekc(p);
+        c = port_peekc_fast(p);
         if (c == EOF) read_error(p, "end of file");
         if (c == close_ch) {
-            port_getc(p);
+            port_getc_fast(p);
             break;
         }
         // Check for dotted pair '.'
         if (c == '.') {
-            port_getc(p);
-            int next = port_peekc(p);
+            port_getc_fast(p);
+            int next = port_peekc_fast(p);
             if (is_delimiter(next)) {
                 skip_whitespace_and_comments(p);
                 SCM last = read_expr(p, port_scm);
                 if (last.is_eof()) read_error(p, "end of file");
                 skip_whitespace_and_comments(p);
-                int endc = port_getc(p);
+                int endc = port_getc_fast(p);
                 if (endc != close_ch) read_error(p, "missing close paren after dotted cdr");
                 if (head.is_null()) {
                     // Guile 1.8 extension: (. x) reads as x!
@@ -173,30 +183,19 @@ SCM read_list(PortObj* p, SCM port_scm, char close_ch, long start_line, long sta
                 set_cdr(tail, last);
                 break;
             } else {
-                port_ungetc(p, '.');
+                port_ungetc_fast(p, '.');
             }
         }
 
-        long elem_line = p->line;
-        long elem_col = p->column;
         SCM elem = read_expr(p, port_scm);
         if (elem.is_eof()) read_error(p, "end of file");
         SCM cell = vm().cons(elem, SCM_EOL);
-        if (vm().read_opts.positions) {
-            SCM props = vm().list3(
-                vm().cons(vm().sym_filename, p->filename.empty() ? SCM_BOOL_F : vm().make_string(p->filename)),
-                vm().cons(vm().sym_line, vm().make_integer(elem_line)),
-                vm().cons(vm().sym_column, vm().make_integer(elem_col)));
-            vm().set_source_properties(cell, props);
-        }
         if (head.is_null()) {
             head = tail = cell;
             if (vm().read_opts.positions) {
-                SCM props = vm().list3(
-                    vm().cons(vm().sym_filename, p->filename.empty() ? SCM_BOOL_F : vm().make_string(p->filename)),
-                    vm().cons(vm().sym_line, vm().make_integer(start_line)),
-                    vm().cons(vm().sym_column, vm().make_integer(start_col)));
-                vm().set_source_properties(head, props);
+                vm().set_source_position(head, port_filename_scm(p),
+                                         static_cast<int32_t>(start_line),
+                                         static_cast<int32_t>(start_col));
             }
         } else {
             set_cdr(tail, cell);
@@ -437,16 +436,14 @@ SCM read_expr(PortObj* p, SCM port_scm) {
     skip_whitespace_and_comments(p);
     long start_line = p->line;
     long start_col = p->column;
-    int c = port_getc(p);
+    int c = port_getc_fast(p);
     if (c == EOF) return SCM_EOF;
 
     auto attach_pos = [&](SCM pair_obj) -> SCM {
         if (vm().read_opts.positions && is_pair(pair_obj)) {
-            SCM props = vm().list3(
-                vm().cons(vm().sym_filename, p->filename.empty() ? SCM_BOOL_F : vm().make_string(p->filename)),
-                vm().cons(vm().sym_line, vm().make_integer(start_line)),
-                vm().cons(vm().sym_column, vm().make_integer(start_col)));
-            vm().set_source_properties(pair_obj, props);
+            vm().set_source_position(pair_obj, port_filename_scm(p),
+                                     static_cast<int32_t>(start_line),
+                                     static_cast<int32_t>(start_col));
         }
         return pair_obj;
     };

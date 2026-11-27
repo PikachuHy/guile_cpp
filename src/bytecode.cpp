@@ -315,6 +315,7 @@ struct FnCompiler {
 
     // Lookup global syntax (returns BSyn::None if lexically shadowed or not a builtin macro)
     BSyn resolve_bsyn(SCM sym) const {
+        if (is_macro(sym)) return get_bsyn(sym);
         if (!is_symbol(sym)) return BSyn::None;
         if (is_lexically_bound(sym)) return BSyn::None;
         SCM var = vm().sym2var(sym, eval_closure, false);
@@ -706,19 +707,26 @@ struct FnCompiler {
         SCM op_expr = car(expr);
         SCM arg_exprs = cdr(expr);
 
-        // Check builtin syntax / user macros
-        if (is_symbol(op_expr)) {
-            if (!is_lexically_bound(op_expr)) {
+        // Check builtin syntax / user macros (including memoized BuiltinMacro objects in car)
+        if (is_symbol(op_expr) || is_macro(op_expr)) {
+            SCM mac_val = SCM_BOOL_F;
+            if (is_macro(op_expr)) {
+                mac_val = op_expr;
+            } else if (!is_lexically_bound(op_expr)) {
                 SCM var = vm().sym2var(op_expr, eval_closure, false);
                 if (is_variable(var) && is_macro(as_obj<VariableObj>(var)->value)) {
-                    auto* mac = as_obj<MacroObj>(as_obj<VariableObj>(var)->value);
-                    if (mac->kind != MacroKind::BuiltinMacro) {
-                        // User macro (defmacro/syncase/etc.) -> bail to CEK for exact semantics
-                        failed = true;
-                        return false;
-                    }
-                    BSyn bs = static_cast<BSyn>(mac->extra);
-                    switch (bs) {
+                    mac_val = as_obj<VariableObj>(var)->value;
+                }
+            }
+            if (is_macro(mac_val)) {
+                auto* mac = as_obj<MacroObj>(mac_val);
+                if (mac->kind != MacroKind::BuiltinMacro) {
+                    // User macro (defmacro/syncase/etc.) -> bail to CEK for exact semantics
+                    failed = true;
+                    return false;
+                }
+                BSyn bs = static_cast<BSyn>(mac->extra);
+                switch (bs) {
                     case BSyn::Quote: {
                         if (!is_pair(arg_exprs) || !cdr(arg_exprs).is_null()) { failed = true; return false; }
                         SCM q = car(arg_exprs);
@@ -917,9 +925,25 @@ struct FnCompiler {
                                 break;
                             }
                             if (arrow_unbound && is_pair(cbody)) {
-                                if (car(cbody) == vm().sym_arrow ||
-                                    (is_pair(cdr(cbody)) && car(cdr(cbody)) == vm().sym_arrow)) {
-                                    failed = true; return false; // let CEK handle => & SRFI-61
+                                if (car(cbody) == vm().sym_arrow) {
+                                    if (!is_pair(cdr(cbody)) || !cdr(cdr(cbody)).is_null()) {
+                                        failed = true; return false;
+                                    }
+                                    if (!compile_expr(test_e, false)) return false;
+                                    uint16_t tmp = alloc_slot();
+                                    emit(enc_u24(OP_LOCAL_SET, tmp));
+                                    emit(enc_u24(OP_LOCAL_REF, tmp));
+                                    uint32_t jf = emit_jump(OP_JUMP_IF_FALSE);
+                                    if (!compile_expr(car(cdr(cbody)), false)) return false;
+                                    emit(enc_u24(OP_LOCAL_REF, tmp));
+                                    emit(enc_u24(tail ? OP_TAIL_CALL : OP_CALL, 1));
+                                    if (!tail) end_jumps.push_back(emit_jump(OP_JUMP));
+                                    if (!patch_jump(jf)) return false;
+                                    cur = cdr(cur);
+                                    continue;
+                                }
+                                if (is_pair(cdr(cbody)) && car(cdr(cbody)) == vm().sym_arrow) {
+                                    failed = true; return false; // let CEK handle SRFI-61
                                 }
                             }
                             if (cbody.is_null()) {
@@ -1320,9 +1344,10 @@ struct FnCompiler {
                         failed = true;
                         return false;
                     }
-                }
             }
+        }
 
+        if (is_symbol(op_expr)) {
             // Check if calling an inlined named-let loop in tail position!
             int li = find_local(op_expr);
             if (li >= 0 && locals[static_cast<size_t>(li)].is_loop) {
@@ -1649,7 +1674,7 @@ static inline size_t fast_hashq_val(SCM key, size_t sz) noexcept {
     h ^= (h >> 33);
     h *= 0xff51afd7ed558ccdULL;
     h ^= (h >> 33);
-    return static_cast<size_t>(h % sz);
+    return ((sz & (sz - 1)) == 0) ? static_cast<size_t>(h & (sz - 1)) : static_cast<size_t>(h % sz);
 }
 
 static inline size_t fast_hashv_val(SCM key, size_t sz) noexcept {
@@ -1658,7 +1683,7 @@ static inline size_t fast_hashv_val(SCM key, size_t sz) noexcept {
         h ^= (h >> 33);
         h *= 0xff51afd7ed558ccdULL;
         h ^= (h >> 33);
-        return static_cast<size_t>(h % sz);
+        return ((sz & (sz - 1)) == 0) ? static_cast<size_t>(h & (sz - 1)) : static_cast<size_t>(h % sz);
     }
     ObjTag t = key.to_obj()->tag;
     if (t == ObjTag::Real || t == ObjTag::Bignum || t == ObjTag::Fraction || t == ObjTag::Complex) {
@@ -2133,7 +2158,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                     sp_idx = fn_slot + 1;
                                     DISPATCH();
                                 }
-                            } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 2 || tbc->has_loop)) {
+                            } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 16 || tbc->has_loop)) {
                                 sync_gc();
                                 bool compiled = jit_try_compile(tcl, tbc);
                                 RELOAD_STK();
@@ -2392,7 +2417,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                     stk[sp_idx++] = SCM(jr);
                                     goto L_RETURN;
                                 }
-                            } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 2 || tbc->has_loop)) {
+                            } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 16 || tbc->has_loop)) {
                                 sync_gc();
                                 bool compiled = jit_try_compile(tcl, tbc);
                                 RELOAD_STK();
@@ -3435,13 +3460,497 @@ bool bytecode_should_compile(ClosureObj* cl) noexcept {
     return false;
 }
 
+// Pre-compilation expander for MemoizingMacro (defmacro / define-macro / procedure->memoizing-macro).
+// Expands memoizing macros across a closure body BEFORE prescan & bytecode emission so that
+// macro-heavy code (like TeXmacs's with / when / for / and-with / receive / ahash-with) compiles
+// cleanly to fast bytecode + ARM64 JIT instead of falling back to the CEK interpreter.
+struct MemoMacroExpander {
+    SCM eval_clo;
+    SCM macro_env;
+    std::vector<SCM> bound; // only SymbolObjs (always rooted in intern table)
+    int budget = 512;
+    bool ok = true;
+
+    bool is_bound(SCM sym) const noexcept {
+        for (SCM s : bound) if (s == sym) return true;
+        return false;
+    }
+
+    void push_formals(SCM formals) {
+        SCM f = formals;
+        while (is_pair(f)) {
+            if (is_symbol(car(f))) bound.push_back(car(f));
+            f = cdr(f);
+        }
+        if (is_symbol(f)) bound.push_back(f);
+    }
+
+    SCM expand_list(SCM lst, int depth) {
+        if (!is_pair(lst) || !ok) return lst;
+        // Walk and only allocate a new spine if any element actually changes
+        SCM head = SCM_EOL;
+        SCM tail = SCM_EOL;
+        bool changed = false;
+        SCM cur = lst;
+        while (is_pair(cur)) {
+            SCM orig = car(cur);
+            SCM ne = expand_expr(orig, depth);
+            if (!ok) return lst;
+            if (!changed && ne != orig) {
+                changed = true;
+                // Copy prefix up to cur
+                SCM p = lst;
+                while (p != cur) {
+                    SCM cell = vm().cons(car(p), SCM_EOL);
+                    if (head.is_null()) head = tail = cell;
+                    else { set_cdr(tail, cell); tail = cell; }
+                    p = cdr(p);
+                }
+            }
+            if (changed) {
+                SCM cell = vm().cons(ne, SCM_EOL);
+                if (head.is_null()) head = tail = cell;
+                else { set_cdr(tail, cell); tail = cell; }
+            }
+            cur = cdr(cur);
+        }
+        if (!changed) return lst;
+        if (!cur.is_null()) set_cdr(tail, cur);
+        return head;
+    }
+
+    SCM expand_qq(SCM x, int qq_depth, int depth) {
+        if (!is_pair(x) || !ok) return x;
+        if (depth > 64) { ok = false; return x; }
+        auto& v = vm();
+        SCM a = car(x);
+        SCM d = cdr(x);
+        if (a == v.sym_quasiquote) {
+            SCM nd = expand_qq(d, qq_depth + 1, depth + 1);
+            return (nd == d) ? x : v.cons(a, nd);
+        }
+        if (a == v.sym_unquote || a == v.sym_unquote_splicing) {
+            if (qq_depth == 1) {
+                if (is_pair(d) && cdr(d).is_null()) {
+                    SCM ne = expand_expr(car(d), depth + 1);
+                    return (ne == car(d)) ? x : v.list2(a, ne);
+                }
+                return x;
+            }
+            SCM nd = expand_qq(d, qq_depth - 1, depth + 1);
+            return (nd == d) ? x : v.cons(a, nd);
+        }
+        SCM na = expand_qq(a, qq_depth, depth + 1);
+        SCM nd = expand_qq(d, qq_depth, depth + 1);
+        return (na == a && nd == d) ? x : v.cons(na, nd);
+    }
+
+    SCM expand_expr(SCM expr, int depth) {
+        if (!ok || !is_pair(expr)) return expr;
+        if (depth > 48 || budget <= 0) { ok = false; return expr; }
+
+        SCM op = car(expr);
+        SCM args = cdr(expr);
+        SCM mac_val = SCM_BOOL_F;
+        if (is_macro(op)) {
+            mac_val = op;
+        } else if (is_symbol(op) && !is_bound(op)) {
+            SCM var = vm().sym2var(op, eval_clo, false);
+            if (is_variable(var) && is_macro(as_obj<VariableObj>(var)->value)) {
+                mac_val = as_obj<VariableObj>(var)->value;
+            }
+        }
+
+        if (is_macro(mac_val)) {
+            auto* mac = as_obj<MacroObj>(mac_val);
+            if (mac->kind == MacroKind::MemoizingMacro) {
+                --budget;
+                SCM expanded = SCM_BOOL_F;
+                try {
+                    expanded = vm().call2(mac->transformer, expr, macro_env);
+                } catch (const SchemeThrow&) {
+                    ok = false;
+                    return expr;
+                }
+                if (expanded == expr) { ok = false; return expr; }
+                return expand_expr(expanded, depth + 1);
+            }
+            if (mac->kind != MacroKind::BuiltinMacro) {
+                // Non-memoizing Macro or Syntax -> cannot expand ahead of time
+                ok = false;
+                return expr;
+            }
+            BSyn bs = static_cast<BSyn>(mac->extra);
+            switch (bs) {
+            case BSyn::Quote:
+            case BSyn::At:
+            case BSyn::AtAt:
+            case BSyn::TheEnvironment:
+                return expr;
+            case BSyn::Quasiquote: {
+                if (!is_pair(args) || !cdr(args).is_null()) return expr;
+                SCM nq = expand_qq(car(args), 1, depth + 1);
+                return (nq == car(args)) ? expr : vm().list2(op, nq);
+            }
+            case BSyn::Lambda: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM formals = car(args);
+                SCM body = cdr(args);
+                size_t saved = bound.size();
+                push_formals(formals);
+                SCM nbody = expand_list(body, depth + 1);
+                bound.resize(saved);
+                return (nbody == body) ? expr : vm().cons(op, vm().cons(formals, nbody));
+            }
+            case BSyn::Let: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM first = car(args);
+                SCM rest = cdr(args);
+                SCM loop_sym = SCM_BOOL_F;
+                SCM bindings = first;
+                SCM body = rest;
+                if (is_symbol(first) && is_pair(rest) && is_pair(cdr(rest))) {
+                    loop_sym = first;
+                    bindings = car(rest);
+                    body = cdr(rest);
+                }
+                // Expand all binding init expressions in the OUTER scope
+                SCM nb_head = SCM_EOL, nb_tail = SCM_EOL;
+                bool b_changed = false;
+                size_t saved = bound.size();
+                std::vector<SCM> new_vars;
+                SCM b = bindings;
+                while (is_pair(b)) {
+                    SCM e = car(b);
+                    SCM ne = e;
+                    if (is_pair(e) && is_symbol(car(e)) && is_pair(cdr(e)) && cdr(cdr(e)).is_null()) {
+                        new_vars.push_back(car(e));
+                        SCM nv = expand_expr(car(cdr(e)), depth + 1);
+                        if (!ok) return expr;
+                        if (nv != car(cdr(e))) ne = vm().list2(car(e), nv);
+                    }
+                    if (!b_changed && ne != e) {
+                        b_changed = true;
+                        SCM p = bindings;
+                        while (p != b) {
+                            SCM cell = vm().cons(car(p), SCM_EOL);
+                            if (nb_head.is_null()) nb_head = nb_tail = cell;
+                            else { set_cdr(nb_tail, cell); nb_tail = cell; }
+                            p = cdr(p);
+                        }
+                    }
+                    if (b_changed) {
+                        SCM cell = vm().cons(ne, SCM_EOL);
+                        if (nb_head.is_null()) nb_head = nb_tail = cell;
+                        else { set_cdr(nb_tail, cell); nb_tail = cell; }
+                    }
+                    b = cdr(b);
+                }
+                SCM nbindings = b_changed ? nb_head : bindings;
+                if (is_symbol(loop_sym)) bound.push_back(loop_sym);
+                for (SCM s : new_vars) bound.push_back(s);
+                SCM nbody = expand_list(body, depth + 1);
+                bound.resize(saved);
+                if (!b_changed && nbody == body) return expr;
+                if (is_symbol(loop_sym)) return vm().cons(op, vm().cons(loop_sym, vm().cons(nbindings, nbody)));
+                return vm().cons(op, vm().cons(nbindings, nbody));
+            }
+            case BSyn::LetStar: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM bindings = car(args);
+                SCM body = cdr(args);
+                SCM nb_head = SCM_EOL, nb_tail = SCM_EOL;
+                bool b_changed = false;
+                size_t saved = bound.size();
+                SCM b = bindings;
+                while (is_pair(b)) {
+                    SCM e = car(b);
+                    SCM ne = e;
+                    if (is_pair(e) && is_symbol(car(e)) && is_pair(cdr(e)) && cdr(cdr(e)).is_null()) {
+                        SCM nv = expand_expr(car(cdr(e)), depth + 1);
+                        if (!ok) { bound.resize(saved); return expr; }
+                        if (nv != car(cdr(e))) ne = vm().list2(car(e), nv);
+                        bound.push_back(car(e));
+                    }
+                    if (!b_changed && ne != e) {
+                        b_changed = true;
+                        SCM p = bindings;
+                        while (p != b) {
+                            SCM cell = vm().cons(car(p), SCM_EOL);
+                            if (nb_head.is_null()) nb_head = nb_tail = cell;
+                            else { set_cdr(nb_tail, cell); nb_tail = cell; }
+                            p = cdr(p);
+                        }
+                    }
+                    if (b_changed) {
+                        SCM cell = vm().cons(ne, SCM_EOL);
+                        if (nb_head.is_null()) nb_head = nb_tail = cell;
+                        else { set_cdr(nb_tail, cell); nb_tail = cell; }
+                    }
+                    b = cdr(b);
+                }
+                SCM nbindings = b_changed ? nb_head : bindings;
+                SCM nbody = expand_list(body, depth + 1);
+                bound.resize(saved);
+                if (!b_changed && nbody == body) return expr;
+                return vm().cons(op, vm().cons(nbindings, nbody));
+            }
+            case BSyn::Letrec: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM bindings = car(args);
+                SCM body = cdr(args);
+                size_t saved = bound.size();
+                SCM b = bindings;
+                while (is_pair(b)) {
+                    if (is_pair(car(b)) && is_symbol(car(car(b)))) bound.push_back(car(car(b)));
+                    b = cdr(b);
+                }
+                SCM nb_head = SCM_EOL, nb_tail = SCM_EOL;
+                bool b_changed = false;
+                b = bindings;
+                while (is_pair(b)) {
+                    SCM e = car(b);
+                    SCM ne = e;
+                    if (is_pair(e) && is_symbol(car(e)) && is_pair(cdr(e)) && cdr(cdr(e)).is_null()) {
+                        SCM nv = expand_expr(car(cdr(e)), depth + 1);
+                        if (!ok) { bound.resize(saved); return expr; }
+                        if (nv != car(cdr(e))) ne = vm().list2(car(e), nv);
+                    }
+                    if (!b_changed && ne != e) {
+                        b_changed = true;
+                        SCM p = bindings;
+                        while (p != b) {
+                            SCM cell = vm().cons(car(p), SCM_EOL);
+                            if (nb_head.is_null()) nb_head = nb_tail = cell;
+                            else { set_cdr(nb_tail, cell); nb_tail = cell; }
+                            p = cdr(p);
+                        }
+                    }
+                    if (b_changed) {
+                        SCM cell = vm().cons(ne, SCM_EOL);
+                        if (nb_head.is_null()) nb_head = nb_tail = cell;
+                        else { set_cdr(nb_tail, cell); nb_tail = cell; }
+                    }
+                    b = cdr(b);
+                }
+                SCM nbindings = b_changed ? nb_head : bindings;
+                SCM nbody = expand_list(body, depth + 1);
+                bound.resize(saved);
+                if (!b_changed && nbody == body) return expr;
+                return vm().cons(op, vm().cons(nbindings, nbody));
+            }
+            case BSyn::Cond: {
+                SCM head = SCM_EOL, tail = SCM_EOL;
+                bool changed = false;
+                SCM cur = args;
+                while (is_pair(cur)) {
+                    SCM cl = car(cur);
+                    SCM ncl = cl;
+                    if (is_pair(cl)) {
+                        SCM t = car(cl);
+                        SCM cb = cdr(cl);
+                        SCM nt = (t == vm().sym_else && !is_bound(t)) ? t : expand_expr(t, depth + 1);
+                        if (!ok) return expr;
+                        SCM ncb = cb;
+                        if (is_pair(cb) && car(cb) == vm().sym_arrow && !is_bound(vm().sym_arrow) && is_pair(cdr(cb))) {
+                            SCM nr = expand_list(cdr(cb), depth + 1);
+                            if (nr != cdr(cb)) ncb = vm().cons(car(cb), nr);
+                        } else {
+                            ncb = expand_list(cb, depth + 1);
+                        }
+                        if (!ok) return expr;
+                        if (nt != t || ncb != cb) ncl = vm().cons(nt, ncb);
+                    }
+                    if (!changed && ncl != cl) {
+                        changed = true;
+                        SCM p = args;
+                        while (p != cur) {
+                            SCM cell = vm().cons(car(p), SCM_EOL);
+                            if (head.is_null()) head = tail = cell;
+                            else { set_cdr(tail, cell); tail = cell; }
+                            p = cdr(p);
+                        }
+                    }
+                    if (changed) {
+                        SCM cell = vm().cons(ncl, SCM_EOL);
+                        if (head.is_null()) head = tail = cell;
+                        else { set_cdr(tail, cell); tail = cell; }
+                    }
+                    cur = cdr(cur);
+                }
+                return changed ? vm().cons(op, head) : expr;
+            }
+            case BSyn::Case: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM key = car(args);
+                SCM clauses = cdr(args);
+                SCM nkey = expand_expr(key, depth + 1);
+                if (!ok) return expr;
+                SCM head = SCM_EOL, tail = SCM_EOL;
+                bool changed = false;
+                SCM cur = clauses;
+                while (is_pair(cur)) {
+                    SCM cl = car(cur);
+                    SCM ncl = cl;
+                    if (is_pair(cl)) {
+                        SCM ncb = expand_list(cdr(cl), depth + 1);
+                        if (!ok) return expr;
+                        if (ncb != cdr(cl)) ncl = vm().cons(car(cl), ncb);
+                    }
+                    if (!changed && ncl != cl) {
+                        changed = true;
+                        SCM p = clauses;
+                        while (p != cur) {
+                            SCM cell = vm().cons(car(p), SCM_EOL);
+                            if (head.is_null()) head = tail = cell;
+                            else { set_cdr(tail, cell); tail = cell; }
+                            p = cdr(p);
+                        }
+                    }
+                    if (changed) {
+                        SCM cell = vm().cons(ncl, SCM_EOL);
+                        if (head.is_null()) head = tail = cell;
+                        else { set_cdr(tail, cell); tail = cell; }
+                    }
+                    cur = cdr(cur);
+                }
+                if (!changed && nkey == key) return expr;
+                return vm().cons(op, vm().cons(nkey, changed ? head : clauses));
+            }
+            case BSyn::Do: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM vars = car(args);
+                SCM test_clause = car(cdr(args));
+                SCM body = cdr(cdr(args));
+                // First expand inits in outer scope, collect var names
+                size_t saved = bound.size();
+                std::vector<SCM> names;
+                SCM vcur = vars;
+                while (is_pair(vcur)) {
+                    if (is_pair(car(vcur)) && is_symbol(car(car(vcur)))) names.push_back(car(car(vcur)));
+                    vcur = cdr(vcur);
+                }
+                SCM nv_head = SCM_EOL, nv_tail = SCM_EOL;
+                bool v_changed = false;
+                vcur = vars;
+                while (is_pair(vcur)) {
+                    SCM sp = car(vcur);
+                    SCM nsp = sp;
+                    if (is_pair(sp) && is_symbol(car(sp)) && is_pair(cdr(sp))) {
+                        SCM init_e = car(cdr(sp));
+                        SCM step_rest = cdr(cdr(sp));
+                        SCM ninit = expand_expr(init_e, depth + 1);
+                        if (!ok) return expr;
+                        SCM nstep_rest = step_rest;
+                        if (is_pair(step_rest)) {
+                            size_t s2 = bound.size();
+                            for (SCM nm : names) bound.push_back(nm);
+                            nstep_rest = expand_list(step_rest, depth + 1);
+                            bound.resize(s2);
+                            if (!ok) return expr;
+                        }
+                        if (ninit != init_e || nstep_rest != step_rest) {
+                            nsp = vm().cons(car(sp), vm().cons(ninit, nstep_rest));
+                        }
+                    }
+                    if (!v_changed && nsp != sp) {
+                        v_changed = true;
+                        SCM p = vars;
+                        while (p != vcur) {
+                            SCM cell = vm().cons(car(p), SCM_EOL);
+                            if (nv_head.is_null()) nv_head = nv_tail = cell;
+                            else { set_cdr(nv_tail, cell); nv_tail = cell; }
+                            p = cdr(p);
+                        }
+                    }
+                    if (v_changed) {
+                        SCM cell = vm().cons(nsp, SCM_EOL);
+                        if (nv_head.is_null()) nv_head = nv_tail = cell;
+                        else { set_cdr(nv_tail, cell); nv_tail = cell; }
+                    }
+                    vcur = cdr(vcur);
+                }
+                for (SCM nm : names) bound.push_back(nm);
+                SCM ntest = expand_list(test_clause, depth + 1);
+                SCM nbody = expand_list(body, depth + 1);
+                bound.resize(saved);
+                if (!ok) return expr;
+                if (!v_changed && ntest == test_clause && nbody == body) return expr;
+                return vm().cons(op, vm().cons(v_changed ? nv_head : vars, vm().cons(ntest, nbody)));
+            }
+            case BSyn::SetX: {
+                if (!is_pair(args) || !is_pair(cdr(args))) return expr;
+                SCM target = car(args);
+                SCM nrest = expand_list(cdr(args), depth + 1);
+                if (!ok) return expr;
+                return (nrest == cdr(args)) ? expr : vm().cons(op, vm().cons(target, nrest));
+            }
+            case BSyn::Define: {
+                if (!is_pair(args)) return expr;
+                SCM target = car(args);
+                SCM dbody = cdr(args);
+                if (is_pair(target)) {
+                    size_t saved = bound.size();
+                    SCM t = target;
+                    while (is_pair(t)) {
+                        push_formals(cdr(t));
+                        t = car(t);
+                    }
+                    if (is_symbol(t)) bound.push_back(t);
+                    SCM ndbody = expand_list(dbody, depth + 1);
+                    bound.resize(saved);
+                    if (!ok) return expr;
+                    return (ndbody == dbody) ? expr : vm().cons(op, vm().cons(target, ndbody));
+                }
+                SCM ndbody = expand_list(dbody, depth + 1);
+                if (!ok) return expr;
+                return (ndbody == dbody) ? expr : vm().cons(op, vm().cons(target, ndbody));
+            }
+            default: {
+                // If, Begin, And, Or, Delay: expand all sub-expressions
+                SCM nargs = expand_list(args, depth + 1);
+                return (nargs == args) ? expr : vm().cons(op, nargs);
+            }
+            }
+        }
+
+        // General procedure call: expand operator and arguments
+        return expand_list(expr, depth + 1);
+    }
+};
+
 bool bytecode_compile_closure(ClosureObj* cl) {
     if (is_bytecode(cl->bytecode)) return true;
     if (cl->bytecode == SCM_BOOL_T) return false;
     // Don't compile during very early pre-module boot or when debug backtraces are requested
     if (!vm().module_system_booted || vm().debug_opts.debug) return false;
 
-    // Extract any outer CEK lexical bindings from cl->env
+    SCM eval_clo = top_level_eval_closure(cl->env);
+
+    // Pre-expand any MemoizingMacro calls (with/when/for/and-with/receive/defmacro) BEFORE prescan!
+    // Temporarily guard cl->bytecode against re-entrant compilation if a macro invokes cl.
+    cl->bytecode = SCM_BOOL_T;
+    SCM expanded_body = cl->body;
+    {
+        MemoMacroExpander exp;
+        exp.eval_clo = eval_clo;
+        exp.macro_env = cl->env;
+        // Record formal parameters and outer lexical bindings so shadowed macros aren't expanded
+        exp.push_formals(cl->formals);
+        SCM ee = cl->env;
+        while (is_pair(ee)) {
+            SCM frame = car(ee);
+            if (!is_pair(frame)) break;
+            exp.push_formals(car(frame));
+            ee = cdr(ee);
+        }
+        expanded_body = exp.expand_list(cl->body, 0);
+        if (!exp.ok) {
+            return false; // cl->bytecode stays SCM_BOOL_T -> CEK fallback
+        }
+    }
+
+    // Extract any outer CEK lexical bindings from cl->env (after macro expansion, so GC-safe!)
     std::vector<OuterCekBinding> cek_outer;
     SCM e = cl->env;
     while (is_pair(e)) {
@@ -3466,8 +3975,7 @@ bool bytecode_compile_closure(ClosureObj* cl) {
         e = cdr(e);
     }
 
-    SCM eval_clo = top_level_eval_closure(cl->env);
-    auto* bc = FnCompiler::compile_lambda_proto(cl->formals, cl->body, nullptr, eval_clo, &cek_outer);
+    auto* bc = FnCompiler::compile_lambda_proto(cl->formals, expanded_body, nullptr, eval_clo, &cek_outer);
     if (!bc) {
         cl->bytecode = SCM_BOOL_T; // mark uncompilable -> CEK fallback
         return false;
@@ -3502,7 +4010,7 @@ SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs) {
         if (bc->jit_code && bc->jit_epoch == v.jit_epoch) {
             uint64_t jr = jit_invoke(cl, bc, args, nargs);
             if ((jr & 1ULL) == 0) [[likely]] return SCM(jr);
-        } else if (bc->jit_calls != 0xFFFFFFFFu && (++bc->jit_calls >= 2 || bc->has_loop)) {
+        } else if (bc->jit_calls != 0xFFFFFFFFu && (++bc->jit_calls >= 16 || bc->has_loop)) {
             if (jit_try_compile(cl, bc)) {
                 uint64_t jr = jit_invoke(cl, bc, args, nargs);
                 if ((jr & 1ULL) == 0) [[likely]] return SCM(jr);

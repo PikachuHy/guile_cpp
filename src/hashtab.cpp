@@ -12,6 +12,11 @@ uint64_t scm_hash_string(std::string_view s) {
     return h;
 }
 
+static inline uint64_t mod_bucket_size(uint64_t h, uint64_t n) noexcept {
+    if ((n & (n - 1)) == 0) [[likely]] return h & (n - 1);
+    return h % n;
+}
+
 uint64_t scm_ihashq(SCM obj, uint64_t n) {
     if (n == 0) return 0;
     uint64_t h = obj.bits;
@@ -20,7 +25,7 @@ uint64_t scm_ihashq(SCM obj, uint64_t n) {
     h ^= (h >> 33);
     h *= 0xff51afd7ed558ccdULL;
     h ^= (h >> 33);
-    return h % n;
+    return mod_bucket_size(h, n);
 }
 
 uint64_t scm_ihashv(SCM obj, uint64_t n) {
@@ -56,52 +61,89 @@ uint64_t scm_ihashv(SCM obj, uint64_t n) {
 }
 
 static uint64_t hash_equal_rec(SCM obj, int depth) {
-    if (depth > 20) return 0x55555555ULL;
-    if (is_string(obj)) return scm_hash_string(as_obj<StringObj>(obj)->view());
-    if (is_symbol(obj)) return as_obj<SymbolObj>(obj)->hash;
-    if (is_pair(obj)) {
-        return hash_equal_rec(car(obj), depth + 1) * 31 + hash_equal_rec(cdr(obj), depth + 1) + 7;
+    if (depth > 16) return 0x55555555ULL;
+    if (!obj.is_heap()) {
+        uint64_t h = obj.bits;
+        h ^= (h >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= (h >> 33);
+        return h;
     }
-    if (is_vector(obj)) {
+    ObjTag t = obj.to_obj()->tag;
+    switch (t) {
+    case ObjTag::Symbol:
+        return as_obj<SymbolObj>(obj)->hash;
+    case ObjTag::String:
+        return scm_hash_string(as_obj<StringObj>(obj)->view());
+    case ObjTag::Pair: {
+        // Iterative cdr walk (bounded to 16 elements) for O(1) stack & fast list hashing
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        SCM cur = obj;
+        for (int i = 0; i < 16 && is_pair(cur); ++i) {
+            h = h * 31ULL + hash_equal_rec(car(cur), depth + 1) + 7ULL;
+            cur = cdr(cur);
+        }
+        if (!cur.is_null() && !is_pair(cur)) {
+            h = h * 31ULL + hash_equal_rec(cur, depth + 1);
+        }
+        return h;
+    }
+    case ObjTag::Vector: {
         auto* v = as_obj<VectorObj>(obj);
         uint64_t h = v->elts.size();
         size_t lim = std::min<size_t>(v->elts.size(), 16);
         for (size_t i = 0; i < lim; ++i) {
-            h = h * 31 + hash_equal_rec(v->elts[i], depth + 1);
+            h = h * 31ULL + hash_equal_rec(v->elts[i], depth + 1);
         }
         return h;
     }
-    if (is_weak_vector(obj)) {
+    case ObjTag::WeakVector: {
         auto* v = as_obj<WeakVectorObj>(obj);
         uint64_t h = v->elts.size();
         size_t lim = std::min<size_t>(v->elts.size(), 16);
         for (size_t i = 0; i < lim; ++i) {
-            h = h * 31 + hash_equal_rec(v->elts[i], depth + 1);
+            h = h * 31ULL + hash_equal_rec(v->elts[i], depth + 1);
         }
         return h;
     }
-    if (is_charset(obj)) {
+    case ObjTag::CharSet: {
         auto* cs = as_obj<CharSetObj>(obj);
         return scm_hash_string(std::string_view(reinterpret_cast<const char*>(cs->bits), sizeof(cs->bits)));
     }
-    if (is_values(obj)) {
+    case ObjTag::Values:
         return hash_equal_rec(as_obj<ValuesObj>(obj)->values, depth + 1) ^ 0x12345678ULL;
-    }
-    if (obj.is_heap()) {
-        // Numbers and keywords have value-based scm_ihashv; other heap objects
-        // (SMOBs, structs, GOOPS instances, arrays, ports, etc.) may have custom
-        // or structural equal?, so never hash by pointer address (matches Guile 1.8.8).
-        if (is_number(obj) || is_keyword(obj)) {
-            return scm_ihashv(obj, UINT64_MAX);
-        }
+    case ObjTag::Real:
+    case ObjTag::Bignum:
+    case ObjTag::Fraction:
+    case ObjTag::Complex:
+    case ObjTag::Keyword:
+        return scm_ihashv(obj, UINT64_MAX);
+    case ObjTag::Smob: {
+        auto* sm = as_obj<SmobObj>(obj);
+        auto& info = vm().smob_info(sm->smob_type);
+        if (info.hash_fn) return info.hash_fn(obj);
         return 263ULL;
     }
-    return scm_ihashv(obj, UINT64_MAX);
+    case ObjTag::Struct:
+    case ObjTag::Array:
+    case ObjTag::BitVector:
+    case ObjTag::UniformVector:
+        // Structural or GOOPS-extensible equal? -> constant hash preserves (equal? a b) => same bucket
+        return 263ULL;
+    default:
+        // Closure, Subr, Macro, Variable, Port, Fluid, DynamicState, HashTable, Promise, etc.:
+        // equal? is strictly pointer identity (a == b), so hash by pointer!
+        return scm_ihashq(obj, UINT64_MAX);
+    }
 }
 
 uint64_t scm_ihash(SCM obj, uint64_t n) {
     if (n == 0) return 0;
-    return hash_equal_rec(obj, 0) % n;
+    uint64_t h = hash_equal_rec(obj, 0);
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return mod_bucket_size(h, n);
 }
 
 static size_t next_prime_bucket_size(size_t n) {
@@ -139,13 +181,18 @@ static void rehash_table(HashTableObj* ht, int mode) {
     ht->buckets.swap(nb);
 }
 
-static bool key_match(SCM a, SCM b, int mode) {
+static inline bool key_match(SCM a, SCM b, int mode) {
+    if (a == b) return true;
     if (mode == 1) {
-        if (a == b) return true;
         if (is_keyword(a) && is_keyword(b)) return as_obj<KeywordObj>(a)->symbol == as_obj<KeywordObj>(b)->symbol;
         return false;
     }
     if (mode == 2) return scm_eqv(a, b);
+    // Fast-path for mode == 3 (equal?): symbols & immediates only equal themselves (already failed a == b)!
+    if (!b.is_heap() || is_symbol(b)) return false;
+    if (is_string(b)) {
+        return is_string(a) && as_obj<StringObj>(a)->view() == as_obj<StringObj>(b)->view();
+    }
     return scm_equal(a, b);
 }
 
@@ -193,8 +240,11 @@ SCM hash_create_handle(SCM table, SCM key, SCM init, int mode) {
         if (ht->count > ht->buckets.size() * 9 / 10) {
             rehash_table(ht, mode);
         }
+        if (mode == 1 && ht->is_module_obarray) {
+            if (is_symbol(key)) ++as_obj<SymbolObj>(key)->def_epoch;
+            else ++vm().module_epoch;
+        }
     }
-    if (mode == 1) ++vm().module_epoch;
     return entry;
 }
 
@@ -205,8 +255,13 @@ SCM hash_ref(SCM table, SCM key, SCM dflt, int mode) {
 
 SCM hash_set(SCM table, SCM key, SCM val, int mode) {
     SCM h = hash_create_handle(table, key, val, mode);
-    set_cdr(h, val);
-    if (mode == 1) ++vm().module_epoch;
+    if (cdr(h) != val) {
+        set_cdr(h, val);
+        if (mode == 1 && is_hashtable(table) && as_obj<HashTableObj>(table)->is_module_obarray) {
+            if (is_symbol(key)) ++as_obj<SymbolObj>(key)->def_epoch;
+            else ++vm().module_epoch;
+        }
+    }
     return val;
 }
 
@@ -221,8 +276,14 @@ SCM hash_remove(SCM table, SCM key, int mode) {
         if (is_pair(entry) && key_match(car(entry), key, mode)) {
             if (prev.is_null()) (*buckets)[idx] = cdr(cur);
             else set_cdr(prev, cdr(cur));
-            if (is_hashtable(table) && as_obj<HashTableObj>(table)->count > 0) --as_obj<HashTableObj>(table)->count;
-            if (mode == 1) ++vm().module_epoch;
+            if (is_hashtable(table)) {
+                auto* ht = as_obj<HashTableObj>(table);
+                if (ht->count > 0) --ht->count;
+                if (mode == 1 && ht->is_module_obarray) {
+                    if (is_symbol(key)) ++as_obj<SymbolObj>(key)->def_epoch;
+                    else ++vm().module_epoch;
+                }
+            }
             return entry;
         }
         prev = cur;

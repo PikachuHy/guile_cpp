@@ -192,6 +192,7 @@ struct PairObj : Obj {
 struct SymbolObj : Obj {
     std::string name;
     uint64_t hash = 0;
+    uint32_t def_epoch = 0;
     bool interned = true;
     SCM props = SCM_EOL;
     SCM fref = SCM_BOOL_F;
@@ -421,6 +422,7 @@ struct PortObj : Obj {
     FILE* pipe_fp = nullptr;
     pid_t pipe_pid = -1;
     std::string filename;
+    SCM filename_scm = SCM_BOOL_F;
     std::string mode_str;
     long line = 0;
     long column = 0;
@@ -459,6 +461,7 @@ struct HashTableObj : Obj {
     std::vector<SCM> buckets; // each bucket is an alist ((k . v) ...)
     size_t count = 0;
     WeakKind weak = WeakKind::None;
+    bool is_module_obarray = false;
 
     HashTableObj(size_t nbuckets, WeakKind w = WeakKind::None)
         : Obj(ObjTag::HashTable), buckets(nbuckets ? nbuckets : 31, SCM_EOL), count(0), weak(w) {}
@@ -494,6 +497,7 @@ struct StructObj : Obj {
     SCM entity_proc = SCM_BOOL_F;
     SCM entity_setter = SCM_BOOL_F;
     uint32_t vtable_flags = 0;
+    uint32_t visit_stamp = 0;
     uint64_t data_id = 0;         // identity of the underlying slot block (swapped by %modify-instance)
     // Monomorphic inline cache for GOOPS generic functions (auto-invalidates when entity_proc changes)
     SCM gf_cache_tag  = SCM_BOOL_F;
@@ -806,6 +810,7 @@ struct SmobTypeInfo {
     std::function<void(SCM, SCM)> print;
     std::function<SCM(SCM, SCM)> equalp;
     SubrFn apply;
+    uint64_t (*hash_fn)(SCM) = nullptr;
 };
 
 struct SmobObj : Obj {

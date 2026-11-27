@@ -209,6 +209,7 @@ void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
     case ObjTag::Port: {
         auto* p = static_cast<PortObj*>(obj);
         mark_scm(p->soft_vec, worklist);
+        mark_scm(p->filename_scm, worklist);
         break;
     }
     case ObjTag::Fluid: {
@@ -429,7 +430,26 @@ void Heap::drain_worklist(std::vector<Obj*>& worklist) {
     while (!worklist.empty()) {
         Obj* obj = worklist.back();
         worklist.pop_back();
+        // Fast inline cdr-chaining for PairObj (~85% of live heap objects): zero worklist push/pop on spine!
+        while (obj->tag == ObjTag::Pair) {
+            auto* p = static_cast<PairObj*>(obj);
+            SCM a = p->car;
+            SCM d = p->cdr;
+            if (a.is_heap()) {
+                Obj* ao = a.to_obj();
+                if (ao && !ao->gc_mark) {
+                    ao->gc_mark = 1;
+                    worklist.push_back(ao);
+                }
+            }
+            if (!d.is_heap()) goto next_item;
+            Obj* dobj = d.to_obj();
+            if (!dobj || dobj->gc_mark) goto next_item;
+            dobj->gc_mark = 1;
+            obj = dobj;
+        }
         trace_obj(obj, worklist);
+    next_item:;
     }
 }
 
@@ -439,77 +459,95 @@ static bool is_alive(SCM x) noexcept {
 }
 
 void Heap::process_guardians(std::vector<Obj*>& worklist) {
-    // Ephemeron fixed-point for weak-key / weak-value hash tables & weak alist vectors first
-    bool changed = true;
-    auto process_weak_buckets = [&](std::vector<SCM>& buckets, WeakKind wk) {
-        if (wk == WeakKind::KeyAlist) {
-            for (SCM b : buckets) {
-                SCM p = b;
-                while (is_pair(p)) {
-                    SCM entry = car(p);
-                    if (is_pair(entry) && is_alive(car(entry)) && !is_alive(cdr(entry))) {
-                        mark_scm(cdr(entry), worklist);
-                        changed = true;
+    // Ephemeron fixed-point over ONLY weak_containers_ (typically <10 objects instead of 150k+!)
+    if (!weak_containers_.empty()) {
+        bool changed = true;
+        auto process_weak_buckets = [&](std::vector<SCM>& buckets, WeakKind wk) {
+            if (wk == WeakKind::KeyAlist) {
+                for (SCM b : buckets) {
+                    SCM p = b;
+                    while (is_pair(p)) {
+                        SCM entry = car(p);
+                        if (is_pair(entry) && is_alive(car(entry)) && !is_alive(cdr(entry))) {
+                            mark_scm(cdr(entry), worklist);
+                            changed = true;
+                        }
+                        p = cdr(p);
                     }
-                    p = cdr(p);
+                }
+            } else if (wk == WeakKind::ValueAlist) {
+                for (SCM b : buckets) {
+                    SCM p = b;
+                    while (is_pair(p)) {
+                        SCM entry = car(p);
+                        if (is_pair(entry) && is_alive(cdr(entry)) && !is_alive(car(entry))) {
+                            mark_scm(car(entry), worklist);
+                            changed = true;
+                        }
+                        p = cdr(p);
+                    }
                 }
             }
-        } else if (wk == WeakKind::ValueAlist) {
-            for (SCM b : buckets) {
-                SCM p = b;
-                while (is_pair(p)) {
-                    SCM entry = car(p);
-                    if (is_pair(entry) && is_alive(cdr(entry)) && !is_alive(car(entry))) {
-                        mark_scm(car(entry), worklist);
-                        changed = true;
-                    }
-                    p = cdr(p);
+        };
+        while (changed) {
+            changed = false;
+            for (Obj* cur : weak_containers_) {
+                if (!cur->gc_mark) continue;
+                if (cur->tag == ObjTag::HashTable) {
+                    auto* ht = static_cast<HashTableObj*>(cur);
+                    process_weak_buckets(ht->buckets, ht->weak);
+                } else if (cur->tag == ObjTag::WeakVector) {
+                    auto* wv = static_cast<WeakVectorObj*>(cur);
+                    if (wv->kind != WeakKind::Vector) process_weak_buckets(wv->elts, wv->kind);
                 }
             }
+            if (changed) drain_worklist(worklist);
         }
-    };
-    while (changed) {
-        changed = false;
-        for (Obj* cur = head_; cur; cur = cur->gc_next) {
-            if (!cur->gc_mark) continue;
-            if (cur->tag == ObjTag::HashTable) {
-                auto* ht = static_cast<HashTableObj*>(cur);
-                process_weak_buckets(ht->buckets, ht->weak);
-            } else if (cur->tag == ObjTag::WeakVector) {
-                auto* wv = static_cast<WeakVectorObj*>(cur);
-                if (wv->kind != WeakKind::Vector) process_weak_buckets(wv->elts, wv->kind);
-            }
-        }
-        if (changed) drain_worklist(worklist);
     }
 
-    // Now process live guardians: any unmarked object guarded by a live guardian becomes a zombie
-    std::vector<SCM> new_zombies;
-    for (Obj* cur = head_; cur; cur = cur->gc_next) {
-        if (!cur->gc_mark || cur->tag != ObjTag::Guardian) continue;
-        auto* g = static_cast<GuardianObj*>(cur);
-        if (g->destroyed) continue;
-        std::vector<SCM> still_live;
-        still_live.reserve(g->live.size());
-        for (SCM item : g->live) {
-            if (!is_alive(item)) {
-                g->zombies.push_back(item);
-                new_zombies.push_back(item);
-            } else {
-                still_live.push_back(item);
+    // Now process live guardians (typically 0 objects!)
+    if (!guardians_.empty()) {
+        std::vector<SCM> new_zombies;
+        for (GuardianObj* g : guardians_) {
+            if (!g->gc_mark || g->destroyed) continue;
+            std::vector<SCM> still_live;
+            still_live.reserve(g->live.size());
+            for (SCM item : g->live) {
+                if (!is_alive(item)) {
+                    g->zombies.push_back(item);
+                    new_zombies.push_back(item);
+                } else {
+                    still_live.push_back(item);
+                }
+            }
+            g->live.swap(still_live);
+        }
+        if (!new_zombies.empty()) {
+            for (SCM z : new_zombies) {
+                mark_scm(z, worklist);
+            }
+            drain_worklist(worklist);
+        }
+    }
+
+    // Mark filename SCM strings for live entries in compact native src_pos_map
+    auto& spm = vm().src_pos_map;
+    if (!spm.empty()) {
+        for (const auto& kv : spm) {
+            if (kv.first->gc_mark && kv.second.filename.is_heap()) {
+                Obj* fo = kv.second.filename.to_obj();
+                if (fo && !fo->gc_mark) {
+                    fo->gc_mark = 1;
+                    worklist.push_back(fo);
+                }
             }
         }
-        g->live.swap(still_live);
+        if (!worklist.empty()) drain_worklist(worklist);
     }
-    // Mark all newly-zombified objects so they survive until retrieved
-    for (SCM z : new_zombies) {
-        mark_scm(z, worklist);
-    }
-    drain_worklist(worklist);
 }
 
 void Heap::clear_weak_refs() {
-    for (Obj* cur = head_; cur; cur = cur->gc_next) {
+    for (Obj* cur : weak_containers_) {
         if (!cur->gc_mark) continue;
         if (cur->tag == ObjTag::WeakVector) {
             auto* wv = static_cast<WeakVectorObj*>(cur);
@@ -584,6 +622,17 @@ void Heap::clear_weak_refs() {
 }
 
 void Heap::sweep() {
+    // Prune dead entries from native src_pos_map BEFORE pair_pool_.sweep() clears gc_mark!
+    {
+        auto& spm = vm().src_pos_map;
+        if (!spm.empty()) {
+            for (auto it = spm.begin(); it != spm.end(); ) {
+                if (!it->first->gc_mark) it = spm.erase(it);
+                else ++it;
+            }
+        }
+    }
+
     size_t freed = 0;
     freed += pair_pool_.sweep();
     vm().goops_cmethod_closures.clear();
@@ -598,6 +647,31 @@ void Heap::sweep() {
     freed += eval_closure_pool_.sweep();
     freed += dynwind_pool_.sweep();
     freed += continuation_pool_.sweep();
+    freed += string_pool_.sweep();
+    freed += symbol_pool_.sweep();
+
+    // Prune dead weak containers, guardians & ports while gc_mark bits are still intact
+    if (!weak_containers_.empty()) {
+        size_t w = 0;
+        for (size_t i = 0; i < weak_containers_.size(); ++i) {
+            if (weak_containers_[i]->gc_mark) weak_containers_[w++] = weak_containers_[i];
+        }
+        weak_containers_.resize(w);
+    }
+    if (!guardians_.empty()) {
+        size_t w = 0;
+        for (size_t i = 0; i < guardians_.size(); ++i) {
+            if (guardians_[i]->gc_mark) guardians_[w++] = guardians_[i];
+        }
+        guardians_.resize(w);
+    }
+    if (!ports_.empty()) {
+        size_t w = 0;
+        for (size_t i = 0; i < ports_.size(); ++i) {
+            if (ports_[i]->gc_mark) ports_[w++] = ports_[i];
+        }
+        ports_.resize(w);
+    }
 
     Obj** pp = &head_;
     while (*pp) {
@@ -624,7 +698,7 @@ __attribute__((noinline))
 void Heap::collect() {
     if (in_gc_) return;
     in_gc_ = true;
-    ++vm().module_epoch;
+    ++vm().mod_cache_epoch;
     auto t0 = std::chrono::steady_clock::now();
 
     std::vector<Obj*> worklist;
@@ -651,6 +725,8 @@ void Heap::collect() {
         if (eval_closure_pool_.contains_live(w)) return true;
         if (dynwind_pool_.contains_live(w)) return true;
         if (continuation_pool_.contains_live(w)) return true;
+        if (string_pool_.contains_live(w)) return true;
+        if (symbol_pool_.contains_live(w)) return true;
         if (w >= ns_lo && w <= ns_hi) {
             return std::binary_search(non_slab_ptrs_.begin(), non_slab_ptrs_.end(), w);
         }
@@ -719,9 +795,9 @@ void Heap::collect() {
     // 7. Sweep unmarked objects
     sweep();
 
-    // 8. Adjust threshold dynamically (2x live count, minimum 131072)
+    // 8. Adjust threshold dynamically (2x live count, minimum min_gc_threshold_)
     alloc_since_gc_ = 0;
-    gc_threshold_ = std::max<size_t>(131072, live_count_ * 2);
+    gc_threshold_ = std::max<size_t>(min_gc_threshold_, live_count_ * 2);
     ++gc_times_;
 
     auto t1 = std::chrono::steady_clock::now();

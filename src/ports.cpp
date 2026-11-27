@@ -176,14 +176,14 @@ int port_getc(PortObj* p) {
         }
     } else if (p->kind == PortKind::File) {
         if (p->read_pos >= p->read_buf.size()) {
-            char tmp[4096];
+            p->read_buf.resize(16384);
             ssize_t n;
             do {
-                n = ::read(p->fd, tmp, sizeof(tmp));
+                n = ::read(p->fd, p->read_buf.data(), p->read_buf.size());
             } while (n < 0 && errno == EINTR);
-            if (n < 0) vm().syserror("read-char", errno);
-            if (n == 0) return EOF;
-            p->read_buf.assign(tmp, static_cast<size_t>(n));
+            if (n < 0) { p->read_buf.clear(); vm().syserror("read-char", errno); }
+            if (n == 0) { p->read_buf.clear(); return EOF; }
+            p->read_buf.resize(static_cast<size_t>(n));
             p->read_pos = 0;
         }
         c = static_cast<unsigned char>(p->read_buf[p->read_pos++]);
@@ -269,12 +269,9 @@ SCM make_output_string_port() {
 }
 
 void flush_all_ports() {
-    for (Obj* cur = vm().heap().all_objects(); cur; cur = cur->gc_next) {
-        if (cur->tag == ObjTag::Port) {
-            auto* p = static_cast<PortObj*>(cur);
-            if (!p->closed && p->is_output) {
-                try { port_flush(p); } catch (...) {}
-            }
+    for (PortObj* p : vm().heap().open_ports()) {
+        if (!p->closed && p->is_output) {
+            try { port_flush(p); } catch (...) {}
         }
     }
 }
@@ -619,6 +616,7 @@ void VM::init_ports() {
         if (!is_port(a[0])) wrong_type_arg("set-port-filename!", 1, a[0], "port");
         auto* p = as_obj<PortObj>(a[0]);
         p->filename = is_string(a[1]) ? as_obj<StringObj>(a[1])->to_std_string() : "";
+        p->filename_scm = is_string(a[1]) ? a[1] : SCM_BOOL_F;
         return SCM_UNSPECIFIED;
     });
     define_proc("port-line", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
