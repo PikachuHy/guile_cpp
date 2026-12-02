@@ -147,3 +147,9 @@ Measured on Apple Silicon ARM64 (`./build/guile -q benchmarks/bignum_bench.scm`)
 | 10. `bitwise 4096b` signed/unsigned (×20000) | 38.34 | **9.64** | **3.98×** |
 | 11. `rational harmonic H(2000)` (`BigRat`) | 15.07 | **1.14** | **13.2×** |
 | **Total (all 21 benchmarks)** | **464.5 ms** | **~148 ms** | **3.14× faster** |
+
+## License
+
+GNU Lesser General Public License, version 2.1 or later — the same license
+as GNU Guile 1.8.8, whose implementation this project reimplements. See
+`COPYING.LESSER` for the full text.

@@ -1,0 +1,6 @@
+guile_cpp is covered under the terms of the GNU Lesser General Public
+License, version 2.1 or later.  See COPYING.LESSER.
+
+This is the same license as GNU Guile 1.8.8, whose sources this project
+reimplements; the full license text is reproduced in COPYING.LESSER
+(and COPYING, a copy of the same text, for tools that look for that name).
