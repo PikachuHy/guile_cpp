@@ -1,0 +1,11 @@
+(define events '())
+(define (flush)
+  (set! events (cons 'flush events)))
+(define (finish)
+  (set! events (cons 'close events))
+  #f)
+
+(define output (make-soft-port (vector #f #f flush #f finish) "w"))
+(write (close-port output)) (newline)
+(write (port-closed? output)) (newline)
+(write (reverse events)) (newline)

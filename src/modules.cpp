@@ -332,7 +332,7 @@ SCM VM::sym2var(SCM sym, SCM proc, bool definep) {
 
 SCM VM::define_sym(SCM sym, SCM val) {
     SCM var = sym2var(sym, current_module_lookup_closure(), true);
-    as_obj<VariableObj>(var)->value = val;
+    set_variable_value(as_obj<VariableObj>(var), val);
     return var;
 }
 
@@ -396,8 +396,7 @@ void VM::init_modules() {
     define_proc("variable-set!", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_variable(a[0])) wrong_type_arg("variable-set!", 1, a[0], "variable");
         auto* var = as_obj<VariableObj>(a[0]);
-        var->value = a[1];
-        notify_var_mutated(var);
+        set_variable_value(var, a[1]);
         return SCM_UNSPECIFIED;
     });
 
@@ -436,20 +435,25 @@ void VM::init_modules() {
 
     define_proc("module-import-interface", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_module(a[0])) wrong_type_arg("module-import-interface", 1, a[0], "module");
+        ModVisitedSet visited;
         std::function<SCM(SCM, SCM)> find_iface = [&](SCM mod, SCM sym) -> SCM {
+            if (!is_struct(mod)) return SCM_BOOL_F;
+            if (!visited.insert(mod.bits)) return SCM_BOOL_F;
             SCM uses = mod_field(mod, MODULE_INDEX_USES);
             while (is_pair(uses)) {
                 SCM iface = car(uses);
-                SCM obarray = mod_field(iface, MODULE_INDEX_OBARRAY);
-                if (is_hashtable(obarray) && hash_ref(obarray, sym, SCM_BOOL_F, 1).is_true()) {
-                    return iface;
+                if (is_struct(iface)) {
+                    SCM obarray = mod_field(iface, MODULE_INDEX_OBARRAY);
+                    if (is_hashtable(obarray) && hash_ref(obarray, sym, SCM_BOOL_F, 1).is_true()) {
+                        return iface;
+                    }
+                    SCM binder = mod_field(iface, MODULE_INDEX_BINDER);
+                    if (binder.is_true() && call3(binder, iface, sym, SCM_BOOL_F).is_true()) {
+                        return iface;
+                    }
+                    SCM sub = find_iface(iface, sym);
+                    if (sub.is_true()) return sub;
                 }
-                SCM binder = mod_field(iface, MODULE_INDEX_BINDER);
-                if (binder.is_true() && call3(binder, iface, sym, SCM_BOOL_F).is_true()) {
-                    return iface;
-                }
-                SCM sub = find_iface(iface, sym);
-                if (sub.is_true()) return sub;
                 uses = cdr(uses);
             }
             return SCM_BOOL_F;

@@ -1,6 +1,8 @@
 #include "guile_cpp/vm.hpp"
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/select.h>
 #include <sys/wait.h>
@@ -16,11 +18,46 @@ PortObj::~PortObj() {
         if (kind == PortKind::Pipe && pipe_fp) {
             pclose(pipe_fp);
             pipe_fp = nullptr;
-        } else if (kind == PortKind::File && owns_fd && fd >= 3) {
+        } else if (kind == PortKind::File && owns_fd && revealed == 0 && fd >= 0) {
+            // Best-effort flush of buffered output on GC finalization (matching GNU Guile 1.8 fport_free):
+            // - Regular files flush completely to disk.
+            // - Non-regular descriptors (pipes/sockets) check poll(POLLOUT, 0) so GC never blocks,
+            //   and temporarily ignore SIGPIPE so a broken pipe never terminates the process.
             if (is_output && !write_buf.empty()) {
-                (void)::write(fd, write_buf.data(), write_buf.size());
-                write_buf.clear();
+                struct stat st{};
+                bool is_reg = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+                bool can_write = is_reg;
+                if (!is_reg) {
+                    struct pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = POLLOUT;
+                    can_write = (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLOUT) && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)));
+                }
+                if (can_write) {
+                    struct sigaction old_sa{}, ign_sa{};
+                    bool saved_sig = false;
+                    if (!is_reg) {
+                        ign_sa.sa_handler = SIG_IGN;
+                        sigemptyset(&ign_sa.sa_mask);
+                        ign_sa.sa_flags = 0;
+                        saved_sig = (::sigaction(SIGPIPE, &ign_sa, &old_sa) == 0);
+                    }
+                    size_t off = 0;
+                    while (off < write_buf.size()) {
+                        ssize_t n = ::write(fd, write_buf.data() + off, write_buf.size() - off);
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        if (n == 0) break;
+                        off += static_cast<size_t>(n);
+                    }
+                    if (saved_sig) {
+                        ::sigaction(SIGPIPE, &old_sa, nullptr);
+                    }
+                }
             }
+            write_buf.clear();
             ::close(fd);
             fd = -1;
         }
@@ -36,8 +73,14 @@ void port_flush(PortObj* p) {
             while (off < p->write_buf.size()) {
                 ssize_t n = ::write(p->fd, p->write_buf.data() + off, p->write_buf.size() - off);
                 if (n < 0) {
-                    if (errno == EINTR) continue;
-                    vm().syserror("force-output", errno);
+                    if (errno == EINTR) {
+                        if (off > 0) { p->write_buf.erase(0, off); off = 0; }
+                        vm().check_pending_signals();
+                        continue;
+                    }
+                    int err = errno;
+                    if (off > 0) p->write_buf.erase(0, off);
+                    vm().syserror("force-output", err);
                 }
                 off += static_cast<size_t>(n);
             }
@@ -49,7 +92,9 @@ void port_flush(PortObj* p) {
                 std::fwrite(p->write_buf.data(), 1, p->write_buf.size(), p->pipe_fp);
                 p->write_buf.clear();
             }
-            std::fflush(p->pipe_fp);
+            if (std::fflush(p->pipe_fp) != 0) {
+                vm().syserror("force-output", errno);
+            }
         }
     } else if (p->kind == PortKind::Soft) {
         if (is_vector(p->soft_vec)) {
@@ -61,30 +106,52 @@ void port_flush(PortObj* p) {
     }
 }
 
-void port_close(PortObj* p) {
-    if (!p || p->closed) return;
-    if (p->is_output) {
-        try { port_flush(p); } catch (...) {}
-    }
+bool port_close(PortObj* p) {
+    if (!p || p->closed) return false;
+    bool result = true;
     if (p->kind == PortKind::File) {
+        // Flush buffered output BEFORE closing fd / marking closed:
+        // on flush failure (e.g. EPIPE), propagate error and leave port open (GNU Guile 1.8 semantics).
+        if (p->is_output) {
+            port_flush(p);
+        }
+        int close_err = 0;
         if (p->owns_fd && p->fd >= 0) {
-            ::close(p->fd);
+            if (::close(p->fd) != 0) close_err = errno;
         }
         p->fd = -1;
+        p->write_buf.clear();
+        p->read_buf.clear();
+        p->unread_buf.clear();
+        p->read_pos = 0;
+        p->closed = true;
+        if (close_err != 0) vm().syserror("close-port", close_err);
+        return true;
     } else if (p->kind == PortKind::Pipe) {
+        if (p->is_output) {
+            port_flush(p);
+        }
         if (p->pipe_fp) {
             pclose(p->pipe_fp);
             p->pipe_fp = nullptr;
         }
     } else if (p->kind == PortKind::Soft) {
+        // Soft ports write directly without PortObj::write_buf buffering, so close-port
+        // invokes only the close hook (not flush). If the close hook throws, leave port open!
         if (is_vector(p->soft_vec)) {
             auto* v = as_obj<VectorObj>(p->soft_vec);
             if (v->elts.size() >= 5 && v->elts[4].is_true()) {
-                vm().call0(v->elts[4]);
+                SCM res = vm().call0(v->elts[4]);
+                result = !res.is_false();
             }
         }
     }
+    p->write_buf.clear();
+    p->read_buf.clear();
+    p->unread_buf.clear();
+    p->read_pos = 0;
     p->closed = true;
+    return result;
 }
 
 static void advance_port_pos(PortObj* p, int c) {
@@ -103,6 +170,11 @@ void port_putc(PortObj* p, char c) {
     advance_port_pos(p, static_cast<unsigned char>(c));
 
     if (p->kind == PortKind::String) {
+        if (!p->unread_buf.empty()) {
+            size_t u = p->unread_buf.size();
+            p->str_pos = (p->str_pos >= u) ? (p->str_pos - u) : 0;
+            p->unread_buf.clear();
+        }
         if (p->str_pos > p->str_buf.size()) {
             p->str_buf.resize(p->str_pos, '\0');
         }
@@ -113,13 +185,50 @@ void port_putc(PortObj* p, char c) {
         }
         ++p->str_pos;
     } else if (p->kind == PortKind::File) {
+        if (p->read_pos < p->read_buf.size() || !p->unread_buf.empty()) {
+            // Only rewind & discard buffered input on seekable files (shared read/write offset).
+            // Non-seekable bidirectional streams (sockets, pipes, ttys) have independent read buffers!
+            off_t back = static_cast<off_t>((p->read_buf.size() - p->read_pos) + p->unread_buf.size());
+            if (back > 0 && p->fd >= 0 && ::lseek(p->fd, -back, SEEK_CUR) >= 0) {
+                p->read_buf.clear();
+                p->read_pos = 0;
+                p->unread_buf.clear();
+            }
+        }
+        if (p->buf_mode == _IONBF) {
+            // Unbuffered mode: write directly so a failing write (e.g. EPIPE) leaves no stale byte in write_buf!
+            if (!p->write_buf.empty()) port_flush(p);
+            if (p->fd >= 0) {
+                while (true) {
+                    ssize_t n = ::write(p->fd, &c, 1);
+                    if (n < 0) {
+                        if (errno == EINTR) { vm().check_pending_signals(); continue; }
+                        vm().syserror("write-char", errno);
+                    }
+                    if (n == 1) break;
+                }
+            }
+            return;
+        }
         p->write_buf.push_back(c);
-        if (p->buf_mode == _IONBF || (p->buf_mode == _IOLBF && c == '\n') || p->write_buf.size() >= 4096) {
+        size_t wcap = (p->write_buf_size > 0) ? p->write_buf_size : 4096;
+        if ((p->buf_mode == _IOLBF && c == '\n') || p->write_buf.size() >= wcap) {
             port_flush(p);
         }
     } else if (p->kind == PortKind::Pipe) {
+        if (p->buf_mode == _IONBF) {
+            if (!p->write_buf.empty()) port_flush(p);
+            if (p->pipe_fp) {
+                if (std::fputc(static_cast<unsigned char>(c), p->pipe_fp) == EOF || std::fflush(p->pipe_fp) != 0) {
+                    std::clearerr(p->pipe_fp);
+                    vm().syserror("write-char", errno);
+                }
+            }
+            return;
+        }
         p->write_buf.push_back(c);
-        if (p->buf_mode == _IONBF || (p->buf_mode == _IOLBF && c == '\n') || p->write_buf.size() >= 4096) {
+        size_t wcap = (p->write_buf_size > 0) ? p->write_buf_size : 4096;
+        if ((p->buf_mode == _IOLBF && c == '\n') || p->write_buf.size() >= wcap) {
             port_flush(p);
         }
     } else if (p->kind == PortKind::Soft) {
@@ -176,13 +285,23 @@ int port_getc(PortObj* p) {
         }
     } else if (p->kind == PortKind::File) {
         if (p->read_pos >= p->read_buf.size()) {
-            p->read_buf.resize(16384);
+            if (p->is_output && !p->write_buf.empty()) port_flush(p);
+            size_t chunk = (p->buf_mode == _IONBF) ? 1 : (p->read_buf_size > 0 ? p->read_buf_size : 16384);
+            p->read_buf.resize(chunk);
             ssize_t n;
-            do {
-                n = ::read(p->fd, p->read_buf.data(), p->read_buf.size());
-            } while (n < 0 && errno == EINTR);
-            if (n < 0) { p->read_buf.clear(); vm().syserror("read-char", errno); }
-            if (n == 0) { p->read_buf.clear(); return EOF; }
+            while (true) {
+                n = ::read(p->fd, p->read_buf.data(), chunk);
+                if (n < 0 && errno == EINTR) {
+                    p->read_buf.clear();
+                    p->read_pos = 0;
+                    vm().check_pending_signals();
+                    p->read_buf.resize(chunk);
+                    continue;
+                }
+                break;
+            }
+            if (n < 0) { p->read_buf.clear(); p->read_pos = 0; vm().syserror("read-char", errno); }
+            if (n == 0) { p->read_buf.clear(); p->read_pos = 0; return EOF; }
             p->read_buf.resize(static_cast<size_t>(n));
             p->read_pos = 0;
         }
@@ -198,6 +317,7 @@ int port_getc(PortObj* p) {
                 SCM res = vm().call0(v->elts[3]);
                 if (res.is_char()) c = static_cast<int>(res.to_char());
                 else if (res.is_eof() || res.is_false()) c = EOF;
+                else vm().wrong_type_arg("read-char", 1, res, "char, #f, or eof-object");
             }
         }
     }
@@ -225,8 +345,14 @@ void port_ungets(PortObj* p, std::string_view s) {
 }
 
 int port_peekc(PortObj* p) {
+    long saved_line = p ? p->line : 0;
+    long saved_col = p ? p->column : 0;
     int c = port_getc(p);
-    if (c != EOF) port_ungetc(p, c);
+    if (c != EOF) {
+        port_ungetc(p, c);
+        p->line = saved_line;
+        p->column = saved_col;
+    }
     return c;
 }
 
@@ -309,19 +435,19 @@ SCM VM::current_output_port() { return fluid_ref(cur_outport_fluid); }
 SCM VM::current_error_port() { return fluid_ref(cur_errport_fluid); }
 SCM VM::current_load_port() { return fluid_ref(cur_loadport_fluid); }
 SCM VM::set_current_input_port(SCM p) {
-    if (!is_port(p) || !as_obj<PortObj>(p)->is_input) wrong_type_arg("set-current-input-port", 1, p, "input port");
+    if (!is_port(p) || as_obj<PortObj>(p)->closed || !as_obj<PortObj>(p)->is_input) wrong_type_arg("set-current-input-port", 1, p, "open input port");
     SCM old = current_input_port();
     fluid_set(cur_inport_fluid, p);
     return old;
 }
 SCM VM::set_current_output_port(SCM p) {
-    if (!is_port(p) || !as_obj<PortObj>(p)->is_output) wrong_type_arg("set-current-output-port", 1, p, "output port");
+    if (!is_port(p) || as_obj<PortObj>(p)->closed || !as_obj<PortObj>(p)->is_output) wrong_type_arg("set-current-output-port", 1, p, "open output port");
     SCM old = current_output_port();
     fluid_set(cur_outport_fluid, p);
     return old;
 }
 SCM VM::set_current_error_port(SCM p) {
-    if (!is_port(p) || !as_obj<PortObj>(p)->is_output) wrong_type_arg("set-current-error-port", 1, p, "output port");
+    if (!is_port(p) || as_obj<PortObj>(p)->closed || !as_obj<PortObj>(p)->is_output) wrong_type_arg("set-current-error-port", 1, p, "open output port");
     SCM old = current_error_port();
     fluid_set(cur_errport_fluid, p);
     return old;
@@ -420,7 +546,6 @@ void VM::init_ports() {
         int fd = (p->kind == PortKind::Pipe && p->pipe_fp) ? fileno(p->pipe_fp) : p->fd;
         if (fd < 0) wrong_type_arg("port->fdes", 1, a[0], "file port");
         ++p->revealed;
-        p->owns_fd = false;
         return make_integer(fd);
     });
     define_proc("fileno", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
@@ -440,21 +565,87 @@ void VM::init_ports() {
         as_obj<PortObj>(a[0])->revealed = static_cast<int>(scm_to_int64(a[1], "set-port-revealed!", 2));
         return SCM_UNSPECIFIED;
     });
+    define_proc("fdes->ports", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        int fd = static_cast<int>(scm_to_int64(a[0], "fdes->ports", 1));
+        SCM res = SCM_EOL;
+        for (PortObj* p : heap_.open_ports()) {
+            if (!p->closed && p->kind == PortKind::File && p->fd == fd) {
+                res = cons(SCM::from_obj(p), res);
+            }
+        }
+        return res;
+    });
+    define_proc("primitive-move->fdes", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_port(a[0])) wrong_type_arg("primitive-move->fdes", 1, a[0], "port");
+        auto* p = as_obj<PortObj>(a[0]);
+        if (p->closed || p->kind != PortKind::File || p->fd < 0) wrong_type_arg("primitive-move->fdes", 1, a[0], "open file port");
+        int target_fd = static_cast<int>(scm_to_int64(a[1], "primitive-move->fdes", 2));
+        if (p->fd == target_fd) {
+            return SCM_BOOL_F;
+        }
+        // Move aside any OTHER open file port currently using target_fd (matching GNU Guile 1.8)
+        std::vector<PortObj*> occupying;
+        for (PortObj* q : heap_.open_ports()) {
+            if (q != p && !q->closed && q->kind == PortKind::File && q->fd == target_fd) {
+                occupying.push_back(q);
+            }
+        }
+        if (!occupying.empty()) {
+            int saved_fd = ::dup(target_fd);
+            if (saved_fd < 0) syserror("primitive-move->fdes", errno);
+            for (PortObj* q : occupying) {
+                if (q->is_output) port_flush(q);
+                q->fd = saved_fd;
+            }
+        }
+        if (p->is_output) port_flush(p);
+        int old_fd = p->fd;
+        if (::dup2(old_fd, target_fd) < 0) syserror("primitive-move->fdes", errno);
+        bool other_uses_old = false;
+        for (PortObj* q : heap_.open_ports()) {
+            if (q != p && !q->closed && q->kind == PortKind::File && q->fd == old_fd) {
+                other_uses_old = true;
+                break;
+            }
+        }
+        if (p->owns_fd && p->revealed == 0 && !other_uses_old) {
+            ::close(old_fd);
+        }
+        p->fd = target_fd;
+        return a[0];
+    });
+    define_proc("redirect-port", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_port(a[0])) wrong_type_arg("redirect-port", 1, a[0], "port");
+        if (!is_port(a[1])) wrong_type_arg("redirect-port", 2, a[1], "port");
+        auto* p_old = as_obj<PortObj>(a[0]);
+        auto* p_new = as_obj<PortObj>(a[1]);
+        if (p_old->closed || p_old->fd < 0) wrong_type_arg("redirect-port", 1, a[0], "open file port");
+        if (p_new->closed || p_new->fd < 0) wrong_type_arg("redirect-port", 2, a[1], "open file port");
+        if (p_old->is_output) port_flush(p_old);
+        if (p_new->is_output) port_flush(p_new);
+        if (::dup2(p_old->fd, p_new->fd) < 0) syserror("redirect-port", errno);
+        return SCM_UNSPECIFIED;
+    });
 
-    auto close_fn = [this](const SCM* a, size_t) -> SCM {
+    define_proc("close-port", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_port(a[0])) wrong_type_arg("close-port", 1, a[0], "port");
-        bool was_open = !as_obj<PortObj>(a[0])->closed;
-        port_close(as_obj<PortObj>(a[0]));
-        return SCM::from_bool(was_open);
-    };
-    define_proc("close-port", 1, 0, false, close_fn);
-    define_proc("close-input-port", 1, 0, false, close_fn);
-    define_proc("close-output-port", 1, 0, false, close_fn);
+        return SCM::from_bool(port_close(as_obj<PortObj>(a[0])));
+    });
+    define_proc("close-input-port", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_port(a[0]) || !as_obj<PortObj>(a[0])->is_input) {
+            wrong_type_arg("close-input-port", 1, a[0], "input port");
+        }
+        return SCM::from_bool(port_close(as_obj<PortObj>(a[0])));
+    });
+    define_proc("close-output-port", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_port(a[0]) || !as_obj<PortObj>(a[0])->is_output) {
+            wrong_type_arg("close-output-port", 1, a[0], "output port");
+        }
+        return SCM::from_bool(port_close(as_obj<PortObj>(a[0])));
+    });
     define_proc("close", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (is_port(a[0])) {
-            bool was_open = !as_obj<PortObj>(a[0])->closed;
-            port_close(as_obj<PortObj>(a[0]));
-            return SCM::from_bool(was_open);
+            return SCM::from_bool(port_close(as_obj<PortObj>(a[0])));
         }
         int fd = static_cast<int>(scm_to_int64(a[0], "close", 1));
         if (::close(fd) < 0) syserror("close", errno);
@@ -476,18 +667,9 @@ void VM::init_ports() {
         }
         return make_string(as_obj<PortObj>(a[0])->str_buf);
     });
-    define_proc("call-with-input-string", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_string(a[0])) wrong_type_arg("call-with-input-string", 1, a[0], "string");
-        SCM p = make_input_string_port(as_obj<StringObj>(a[0])->to_std_string());
-        return call1(a[1], p);
-    });
-    define_proc("call-with-output-string", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        SCM p = make_output_string_port();
-        call1(a[0], p);
-        auto* po = as_obj<PortObj>(p);
-        if (po->closed) wrong_type_arg("get-output-string", 1, p, "open output string port");
-        return make_string(po->str_buf);
-    });
+    auto noop_str_port = [](const SCM*, size_t) -> SCM { return SCM_UNSPECIFIED; };
+    define_proc("call-with-input-string", 2, 0, false, noop_str_port, SpecialSubr::CallWithInputString);
+    define_proc("call-with-output-string", 1, 0, false, noop_str_port, SpecialSubr::CallWithOutputString);
 
     // Soft ports
     define_proc("make-soft-port", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
@@ -549,13 +731,17 @@ void VM::init_ports() {
     define_proc("unread-char", 1, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         if (!a[0].is_char()) wrong_type_arg("unread-char", 1, a[0], "char");
         SCM port = (nargs >= 2 && !a[1].is_undefined()) ? a[1] : current_input_port();
-        if (!is_port(port)) wrong_type_arg("unread-char", 2, port, "input port");
+        if (!is_port(port) || as_obj<PortObj>(port)->closed || !as_obj<PortObj>(port)->is_input) {
+            wrong_type_arg("unread-char", 2, port, "open input port");
+        }
         port_ungetc(as_obj<PortObj>(port), static_cast<int>(a[0].to_char()));
         return a[0];
     });
     define_proc("unread-string", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("unread-string", 1, a[0], "string");
-        if (!is_port(a[1])) wrong_type_arg("unread-string", 2, a[1], "input port");
+        if (!is_port(a[1]) || as_obj<PortObj>(a[1])->closed || !as_obj<PortObj>(a[1])->is_input) {
+            wrong_type_arg("unread-string", 2, a[1], "open input port");
+        }
         port_ungets(as_obj<PortObj>(a[1]), as_obj<StringObj>(a[0])->view());
         return a[0];
     });
@@ -568,7 +754,9 @@ void VM::init_ports() {
     });
     define_proc("force-output", 0, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         SCM port = (nargs >= 1 && !a[0].is_undefined()) ? a[0] : current_output_port();
-        if (!is_port(port)) wrong_type_arg("force-output", 1, port, "output port");
+        if (!is_port(port) || as_obj<PortObj>(port)->closed || !as_obj<PortObj>(port)->is_output) {
+            wrong_type_arg("force-output", 1, port, "open output port");
+        }
         port_flush(as_obj<PortObj>(port));
         return SCM_UNSPECIFIED;
     });
@@ -577,14 +765,20 @@ void VM::init_ports() {
         return SCM_UNSPECIFIED;
     });
     define_proc("drain-input", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_port(a[0])) wrong_type_arg("drain-input", 1, a[0], "input port");
+        if (!is_port(a[0])) wrong_type_arg("drain-input", 1, a[0], "open input port");
         auto* p = as_obj<PortObj>(a[0]);
+        if (p->closed || !p->is_input) wrong_type_arg("drain-input", 1, a[0], "open input port");
         std::string out;
         while (!p->unread_buf.empty()) {
             out.push_back(p->unread_buf.back());
             p->unread_buf.pop_back();
         }
-        if (p->read_pos < p->read_buf.size()) {
+        if (p->kind == PortKind::String) {
+            if (p->str_pos < p->str_buf.size()) {
+                out.append(p->str_buf.substr(p->str_pos));
+                p->str_pos = p->str_buf.size();
+            }
+        } else if (p->read_pos < p->read_buf.size()) {
             out.append(p->read_buf.substr(p->read_pos));
             p->read_pos = p->read_buf.size();
         }
@@ -592,16 +786,27 @@ void VM::init_ports() {
     });
     define_proc("char-ready?", 0, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         SCM port = (nargs >= 1 && !a[0].is_undefined()) ? a[0] : current_input_port();
-        if (!is_port(port)) wrong_type_arg("char-ready?", 1, port, "input port");
+        if (!is_port(port)) wrong_type_arg("char-ready?", 1, port, "open input port");
         auto* p = as_obj<PortObj>(port);
+        if (p->closed || !p->is_input) wrong_type_arg("char-ready?", 1, port, "open input port");
         if (!p->unread_buf.empty() || p->read_pos < p->read_buf.size()) return SCM_BOOL_T;
+        if (p->kind == PortKind::Soft) {
+            if (is_vector(p->soft_vec)) {
+                auto* v = as_obj<VectorObj>(p->soft_vec);
+                if (v->elts.size() >= 6 && v->elts[5].is_true()) {
+                    SCM r = call0(v->elts[5]);
+                    return SCM::from_bool(scm_to_int64(r, "char-ready?", 1) > 0);
+                }
+            }
+            return SCM_BOOL_T;
+        }
         if (p->kind == PortKind::String) return SCM_BOOL_T;
         if (p->kind == PortKind::File && p->fd >= 0) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(p->fd, &rfds);
-            struct timeval tv{0, 0};
-            return SCM::from_bool(select(p->fd + 1, &rfds, nullptr, nullptr, &tv) > 0);
+            struct pollfd pfd{};
+            pfd.fd = p->fd;
+            pfd.events = POLLIN;
+            int rc = ::poll(&pfd, 1, 0);
+            return SCM::from_bool(rc > 0);
         }
         return SCM_BOOL_T;
     });
@@ -663,21 +868,31 @@ void VM::init_ports() {
             }
             if (p->kind == PortKind::String) {
                 int64_t cur_pos = static_cast<int64_t>(p->str_pos) - static_cast<int64_t>(p->unread_buf.size());
-                p->unread_buf.clear();
-                int64_t base = (whence == SEEK_SET) ? 0 : (whence == SEEK_CUR ? cur_pos : static_cast<int64_t>(p->str_buf.size()));
+                int64_t base = 0;
+                if (whence == SEEK_SET) base = 0;
+                else if (whence == SEEK_CUR) base = cur_pos;
+                else if (whence == SEEK_END) base = static_cast<int64_t>(p->str_buf.size());
+                else misc_error("seek", "invalid whence");
                 int64_t np = base + offset;
-                if (np < 0) out_of_range("seek", a[1]);
+                if (np < 0 || (!p->is_output && static_cast<size_t>(np) > p->str_buf.size())) {
+                    misc_error("seek", "invalid seek offset");
+                }
+                p->unread_buf.clear();
                 p->str_pos = static_cast<size_t>(np);
+                if (p->is_output && p->str_pos > p->str_buf.size()) {
+                    p->str_buf.resize(p->str_pos, '\0');
+                }
                 return make_integer(np);
             }
             if (p->is_output) port_flush(p);
             if (whence == SEEK_CUR) {
                 offset -= static_cast<int64_t>((p->read_buf.size() - p->read_pos) + p->unread_buf.size());
             }
-            p->unread_buf.clear();
-            p->read_buf.clear(); p->read_pos = 0;
             off_t r = ::lseek(p->fd, static_cast<off_t>(offset), whence);
             if (r < 0) syserror("seek", errno);
+            p->unread_buf.clear();
+            p->read_buf.clear();
+            p->read_pos = 0;
             return make_integer(static_cast<int64_t>(r));
         }
         int fd = static_cast<int>(scm_to_int64(a[0], "seek", 1));
@@ -688,6 +903,7 @@ void VM::init_ports() {
     define_proc("ftell", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (is_port(a[0])) {
             auto* p = as_obj<PortObj>(a[0]);
+            if (p->closed) wrong_type_arg("ftell", 1, a[0], "open port");
             if (p->kind == PortKind::String) {
                 int64_t pos = static_cast<int64_t>(p->str_pos) - static_cast<int64_t>(p->unread_buf.size());
                 return make_integer(pos);
@@ -715,11 +931,12 @@ void VM::init_ports() {
         off_t len = 0;
         if (is_port(a[0])) {
             auto* p = as_obj<PortObj>(a[0]);
-            if (p->closed) wrong_type_arg("truncate-file", 1, a[0], "open file port");
+            if (p->closed || p->kind != PortKind::File || p->fd < 0) wrong_type_arg("truncate-file", 1, a[0], "open file port");
             if (p->is_output) port_flush(p);
             fd = p->fd;
             if (has_len) {
                 len = static_cast<off_t>(scm_to_int64(a[1], "truncate-file", 2));
+                p->read_buf.clear(); p->read_pos = 0; p->unread_buf.clear();
             } else {
                 off_t cur = ::lseek(fd, 0, SEEK_CUR);
                 if (cur < 0) syserror("truncate-file", errno);
@@ -735,10 +952,48 @@ void VM::init_ports() {
         if (::ftruncate(fd, len) < 0) syserror("truncate-file", errno);
         return SCM_UNSPECIFIED;
     });
-    define_proc("setvbuf", 2, 1, false, [this](const SCM* a, size_t) -> SCM {
+    define_proc("setvbuf", 2, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         if (!is_port(a[0])) wrong_type_arg("setvbuf", 1, a[0], "port");
         auto* p = as_obj<PortObj>(a[0]);
-        p->buf_mode = static_cast<int>(scm_to_int64(a[1], "setvbuf", 2));
+        if (p->closed || (p->kind != PortKind::File && p->kind != PortKind::Pipe)) {
+            wrong_type_arg("setvbuf", 1, a[0], "open file port");
+        }
+        int mode = static_cast<int>(scm_to_int64(a[1], "setvbuf", 2));
+        if (mode != _IONBF && mode != _IOLBF && mode != _IOFBF) {
+            out_of_range("setvbuf", a[1]);
+        }
+        bool has_size = (nargs >= 3 && !a[2].is_undefined());
+        int64_t sz = 0;
+        if (has_size) {
+            sz = scm_to_int64(a[2], "setvbuf", 3);
+            if (sz < 0) out_of_range("setvbuf", a[2]);
+            if (mode == _IONBF && sz > 0) out_of_range("setvbuf", a[2]);
+        }
+        // Validate everything BEFORE flushing or mutating port state so a rejected
+        // setvbuf leaves any pending output intact in its original buffer!
+        if (p->is_output && !p->write_buf.empty()) {
+            port_flush(p);
+        }
+        // GNU Guile discards previous read buffer contents when replacing the buffer.
+        p->read_buf.clear();
+        p->read_pos = 0;
+        p->unread_buf.clear();
+        if (mode == _IONBF || (has_size && sz == 0)) {
+            p->buf_mode = _IONBF;
+            p->read_buf_size = 1;
+            p->write_buf_size = 0;
+        } else if (has_size && sz > 0) {
+            p->buf_mode = mode;
+            p->read_buf_size = static_cast<size_t>(sz);
+            p->write_buf_size = static_cast<size_t>(sz);
+        } else {
+            p->buf_mode = mode;
+            p->read_buf_size = 16384;
+            p->write_buf_size = 4096;
+        }
+        if (p->kind == PortKind::Pipe && p->pipe_fp) {
+            std::setvbuf(p->pipe_fp, nullptr, p->buf_mode, (has_size && sz > 0) ? static_cast<size_t>(sz) : 0);
+        }
         return SCM_UNSPECIFIED;
     });
     define_proc("isatty?", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
@@ -766,13 +1021,17 @@ void VM::init_ports() {
     });
     define_proc("close-all-ports-except", 0, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
         SCM keep = nargs > 0 ? a[0] : SCM_EOL;
+        ScmRootVec to_close(heap_);
         for (Obj* cur = heap_.all_objects(); cur; cur = cur->gc_next) {
-            if (cur->tag == ObjTag::Port) {
+            if (cur->tag == ObjTag::Port && !static_cast<PortObj*>(cur)->closed) {
                 SCM ps = SCM::from_obj(cur);
                 if (scm_memq(ps, keep).is_false()) {
-                    port_close(static_cast<PortObj*>(cur));
+                    to_close.push_back(ps);
                 }
             }
+        }
+        for (size_t i = 0; i < to_close.size(); ++i) {
+            port_close(as_obj<PortObj>(to_close[i]));
         }
         return SCM_UNSPECIFIED;
     });
@@ -857,20 +1116,57 @@ void VM::init_ports() {
         define_proc("read-string!/partial", 1, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
             if (!is_string(a[0])) wrong_type_arg("read-string!/partial", 1, a[0], "string");
             auto* buf = as_obj<StringObj>(a[0]);
+            if (buf->read_only || buf->buf->read_only) {
+                misc_error("read-string!/partial", "string is read-only: ~S", list1(a[0]));
+            }
             SCM port = (nargs >= 2 && !a[1].is_undefined()) ? a[1] : current_input_port();
             int64_t start = (nargs >= 3 && !a[2].is_undefined()) ? scm_to_int64(a[2], "read-string!/partial", 3) : 0;
             int64_t end = (nargs >= 4 && !a[3].is_undefined()) ? scm_to_int64(a[3], "read-string!/partial", 4) : static_cast<int64_t>(buf->len);
-            if (!is_port(port)) wrong_type_arg("read-string!/partial", 2, port, "input port");
             if (start < 0 || end < start || static_cast<size_t>(end) > buf->len) out_of_range("read-string!/partial", a[2]);
-            auto* p = as_obj<PortObj>(port);
-            int64_t count = 0;
-            while (start + count < end) {
-                int c = port_getc(p);
-                if (c == EOF) break;
-                buf->mutable_data()[start + count] = static_cast<char>(c);
-                ++count;
+            int fd = -1;
+            PortObj* p = nullptr;
+            if (is_port(port)) {
+                p = as_obj<PortObj>(port);
+                if (p->closed || !p->is_input || p->kind != PortKind::File || p->fd < 0) {
+                    wrong_type_arg("read-string!/partial", 2, port, "open input file port");
+                }
+                fd = p->fd;
+            } else if (is_exact_integer(port)) {
+                fd = static_cast<int>(scm_to_int64(port, "read-string!/partial", 2));
+            } else {
+                wrong_type_arg("read-string!/partial", 2, port, "open input file port or integer");
             }
-            return (count == 0 && start < end) ? SCM_EOF : make_integer(count);
+            if (start == end) return make_integer(0);
+
+            char* dst = buf->mutable_data();
+            int64_t count = 0;
+            // Drain any already-buffered bytes on a file port without advancing port line/column (matching Guile 1.8)
+            if (p) {
+                while (start + count < end && !p->unread_buf.empty()) {
+                    dst[start + count++] = p->unread_buf.back();
+                    p->unread_buf.pop_back();
+                }
+                while (start + count < end && p->read_pos < p->read_buf.size()) {
+                    dst[start + count++] = p->read_buf[p->read_pos++];
+                }
+                if (count > 0) return make_integer(count);
+                if (p->is_output && !p->write_buf.empty()) port_flush(p);
+            }
+            ssize_t n;
+            while (true) {
+                n = ::read(fd, dst + start, static_cast<size_t>(end - start));
+                if (n < 0 && errno == EINTR) {
+                    check_pending_signals();
+                    continue;
+                }
+                break;
+            }
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return make_integer(0);
+                syserror("read-string!/partial", errno);
+            }
+            if (n == 0) return SCM_BOOL_F;
+            return make_integer(n);
         });
         define_proc("write-string/partial", 1, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
             if (!is_string(a[0])) wrong_type_arg("write-string/partial", 1, a[0], "string");
@@ -878,10 +1174,36 @@ void VM::init_ports() {
             SCM port = (nargs >= 2 && !a[1].is_undefined()) ? a[1] : current_output_port();
             int64_t start = (nargs >= 3 && !a[2].is_undefined()) ? scm_to_int64(a[2], "write-string/partial", 3) : 0;
             int64_t end = (nargs >= 4 && !a[3].is_undefined()) ? scm_to_int64(a[3], "write-string/partial", 4) : static_cast<int64_t>(sv.size());
-            if (!is_port(port)) wrong_type_arg("write-string/partial", 2, port, "output port");
             if (start < 0 || end < start || static_cast<size_t>(end) > sv.size()) out_of_range("write-string/partial", a[2]);
-            port_puts(as_obj<PortObj>(port), sv.substr(static_cast<size_t>(start), static_cast<size_t>(end - start)));
-            return make_integer(end - start);
+            int fd = -1;
+            PortObj* p = nullptr;
+            if (is_port(port)) {
+                p = as_obj<PortObj>(port);
+                if (p->closed || !p->is_output || p->kind != PortKind::File || p->fd < 0) {
+                    wrong_type_arg("write-string/partial", 2, port, "open output file port");
+                }
+                if (!p->write_buf.empty()) port_flush(p);
+                fd = p->fd;
+            } else if (is_exact_integer(port)) {
+                fd = static_cast<int>(scm_to_int64(port, "write-string/partial", 2));
+            } else {
+                wrong_type_arg("write-string/partial", 2, port, "open output file port or integer");
+            }
+            if (start == end) return make_integer(0);
+            ssize_t n;
+            while (true) {
+                n = ::write(fd, sv.data() + start, static_cast<size_t>(end - start));
+                if (n < 0 && errno == EINTR) {
+                    check_pending_signals();
+                    continue;
+                }
+                break;
+            }
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return make_integer(0);
+                syserror("write-string/partial", errno);
+            }
+            return make_integer(n);
         });
     };
     define_proc("%init-rw-builtins", 0, 0, false, [define_rw](const SCM*, size_t) -> SCM {

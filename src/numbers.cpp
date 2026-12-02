@@ -2,6 +2,8 @@
 #include <cmath>
 #include <complex>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
@@ -490,12 +492,13 @@ int scm_num_cmp(SCM a, SCM b) {
 
 bool scm_num_eq(SCM a, SCM b) {
     if (a == b) {
+        if (!is_number(a)) vm().wrong_type_arg("=", 1, a, "number");
         if (is_real_obj(a) && std::isnan(as_obj<RealObj>(a)->val)) return false;
         if (is_complex_obj(a)) {
             auto* c = as_obj<ComplexObj>(a);
             if (std::isnan(c->real) || std::isnan(c->imag)) return false;
         }
-        return is_number(a);
+        return true;
     }
     if (!is_number(a)) vm().wrong_type_arg("=", 1, a, "number");
     if (!is_number(b)) vm().wrong_type_arg("=", 2, b, "number");
@@ -676,8 +679,9 @@ SCM scm_ash(SCM n, SCM count) {
         int64_t vn = n.to_fixnum();
         if (cnt == 0 || vn == 0) return n;
         if (cnt < 0) {
-            if (-cnt >= 63) return SCM::from_fixnum(vn < 0 ? -1 : 0);
-            return SCM::from_fixnum(vn >> (-cnt));
+            uint64_t rsh = static_cast<uint64_t>(-(cnt + 1)) + 1ULL;
+            if (rsh >= 63) return SCM::from_fixnum(vn < 0 ? -1 : 0);
+            return SCM::from_fixnum(vn >> rsh);
         }
         if (cnt < 61) {
             int64_t r = vn * (int64_t(1) << cnt);
@@ -689,9 +693,15 @@ SCM scm_ash(SCM n, SCM count) {
     BigIntView zn = scm_to_bigint_view(n, sn, "ash", 1);
     if (cnt >= 0) {
         if (cnt > 100000000LL) vm().num_overflow("ash");
-        return scm_from_bigint(BigInt::mul_2exp(zn, static_cast<size_t>(cnt)));
+        try {
+            return scm_from_bigint(BigInt::mul_2exp(zn, static_cast<size_t>(cnt)));
+        } catch (const std::overflow_error&) {
+            vm().num_overflow("ash");
+        } catch (const std::bad_alloc&) {
+            vm().num_overflow("ash");
+        }
     } else {
-        uint64_t rsh = static_cast<uint64_t>(-cnt);
+        uint64_t rsh = static_cast<uint64_t>(-(cnt + 1)) + 1ULL;
         return scm_from_bigint(BigInt::fdiv_q_2exp(zn, static_cast<size_t>(rsh)));
     }
 }
@@ -1037,6 +1047,13 @@ std::string scm_number_to_string(SCM n, int radix) {
 // Primitive Registration
 // ============================================================================
 
+bool scm_num_even_p(SCM x, const char* subr) {
+    bool inx = false;
+    SCM ex = extract_integer_as_exact(x, subr, 1, inx);
+    if (ex.is_fixnum()) return (ex.to_fixnum() & 1) == 0;
+    return as_obj<BignumObj>(ex)->val.is_even();
+}
+
 void VM::init_numbers() {
     define("most-positive-fixnum", SCM::from_fixnum(SCM::FIXNUM_MAX));
     define("most-negative-fixnum", SCM::from_fixnum(SCM::FIXNUM_MIN));
@@ -1080,15 +1097,38 @@ void VM::init_numbers() {
         return SCM_BOOL_T;
     });
 
-    define_proc("zero?", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_number(a[0])) wrong_type_arg("zero?", 1, a[0], "number");
-        return SCM::from_bool(scm_num_eq(a[0], SCM::from_fixnum(0)));
+    struct UnaryGenericHolder { SubrObj* subr = nullptr; };
+    auto define_generic_unary = [this](const char* name, auto body) {
+        auto holder = std::make_shared<UnaryGenericHolder>();
+        SCM s = define_proc(name, 1, 0, false, [holder, body](const SCM* a, size_t) -> SCM {
+            return body(a[0], holder->subr);
+        });
+        auto* so = as_obj<SubrObj>(s);
+        so->generic_capable = true;
+        holder->subr = so;
+        return s;
+    };
+
+    define_generic_unary("zero?", [this](SCM x, SubrObj* so) -> SCM {
+        if (!is_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("zero?", 1, x, "number");
+        }
+        return SCM::from_bool(scm_num_eq(x, SCM::from_fixnum(0)));
     });
-    define_proc("positive?", 1, 0, false, [](const SCM* a, size_t) -> SCM {
-        return SCM::from_bool(scm_num_cmp(a[0], SCM::from_fixnum(0)) == 1);
+    define_generic_unary("positive?", [this](SCM x, SubrObj* so) -> SCM {
+        if (!is_real_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("positive?", 1, x, "real");
+        }
+        return SCM::from_bool(scm_num_cmp(x, SCM::from_fixnum(0)) == 1);
     });
-    define_proc("negative?", 1, 0, false, [](const SCM* a, size_t) -> SCM {
-        return SCM::from_bool(scm_num_cmp(a[0], SCM::from_fixnum(0)) == -1);
+    define_generic_unary("negative?", [this](SCM x, SubrObj* so) -> SCM {
+        if (!is_real_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("negative?", 1, x, "real");
+        }
+        return SCM::from_bool(scm_num_cmp(x, SCM::from_fixnum(0)) == -1);
     });
     define_proc("odd?", 1, 0, false, [](const SCM* a, size_t) -> SCM {
         bool inx = false;
@@ -1114,22 +1154,18 @@ void VM::init_numbers() {
         }
         if (nargs == 0) return SCM::from_fixnum(0);
         SCM acc = a[0];
-        if (!is_number(acc)) {
-            if (as_obj<SubrObj>(subr_add)->generic.is_true()) {
-                if (nargs == 1) return goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, &acc, 1);
-                SCM args[2] = {acc, a[1]};
-                acc = goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, args, 2);
-                for (size_t i = 2; i < nargs; ++i) {
-                    SCM a2[2] = {acc, a[i]};
-                    acc = goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, a2, 2);
+        if (nargs == 1) {
+            if (!is_number(acc)) {
+                if (as_obj<SubrObj>(subr_add)->generic.is_true()) {
+                    return goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, &acc, 1);
                 }
-                return acc;
+                wrong_type_arg("+", 1, acc, "number");
             }
-            wrong_type_arg("+", 1, acc, "number");
+            return acc;
         }
         for (size_t i = 1; i < nargs; ++i) {
             SCM cur = a[i];
-            if (!is_number(cur) && as_obj<SubrObj>(subr_add)->generic.is_true()) {
+            if ((!is_number(acc) || !is_number(cur)) && as_obj<SubrObj>(subr_add)->generic.is_true()) {
                 SCM args[2] = {acc, cur};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, args, 2);
             } else {
@@ -1180,22 +1216,18 @@ void VM::init_numbers() {
         }
         if (nargs == 0) return SCM::from_fixnum(1);
         SCM acc = a[0];
-        if (!is_number(acc)) {
-            if (as_obj<SubrObj>(subr_mul)->generic.is_true()) {
-                if (nargs == 1) return goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, &acc, 1);
-                SCM args[2] = {acc, a[1]};
-                acc = goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, args, 2);
-                for (size_t i = 2; i < nargs; ++i) {
-                    SCM a2[2] = {acc, a[i]};
-                    acc = goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, a2, 2);
+        if (nargs == 1) {
+            if (!is_number(acc)) {
+                if (as_obj<SubrObj>(subr_mul)->generic.is_true()) {
+                    return goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, &acc, 1);
                 }
-                return acc;
+                wrong_type_arg("*", 1, acc, "number");
             }
-            wrong_type_arg("*", 1, acc, "number");
+            return acc;
         }
         for (size_t i = 1; i < nargs; ++i) {
             SCM cur = a[i];
-            if (!is_number(cur) && as_obj<SubrObj>(subr_mul)->generic.is_true()) {
+            if ((!is_number(acc) || !is_number(cur)) && as_obj<SubrObj>(subr_mul)->generic.is_true()) {
                 SCM args[2] = {acc, cur};
                 acc = goops_apply_generic(as_obj<SubrObj>(subr_mul)->generic, args, 2);
             } else {
@@ -1229,21 +1261,30 @@ void VM::init_numbers() {
     as_obj<SubrObj>(subr_div)->generic_capable = true;
     as_obj<SubrObj>(subr_div)->raw_varargs = true;
 
-    define_proc("1+", 1, 0, false, [](const SCM* a, size_t) -> SCM { return scm_num_add(a[0], SCM::from_fixnum(1)); });
-    define_proc("1-", 1, 0, false, [](const SCM* a, size_t) -> SCM { return scm_num_sub(a[0], SCM::from_fixnum(1)); });
+    define_proc("1+", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_number(a[0]) && as_obj<SubrObj>(subr_add)->generic.is_true()) {
+            SCM args[2] = {a[0], SCM::from_fixnum(1)};
+            return goops_apply_generic(as_obj<SubrObj>(subr_add)->generic, args, 2);
+        }
+        return scm_num_add(a[0], SCM::from_fixnum(1));
+    });
+    define_proc("1-", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_number(a[0]) && as_obj<SubrObj>(subr_sub)->generic.is_true()) {
+            SCM args[2] = {a[0], SCM::from_fixnum(1)};
+            return goops_apply_generic(as_obj<SubrObj>(subr_sub)->generic, args, 2);
+        }
+        return scm_num_sub(a[0], SCM::from_fixnum(1));
+    });
 
     // Comparisons (primitive-generic capable, raw_varargs)
     subr_num_eq = define_proc("=", 0, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
         if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
             return SCM::from_bool(a[0] == a[1]);
         }
-        if (nargs == 0) return SCM_BOOL_T;
+        if (nargs <= 1) return SCM_BOOL_T;
         SCM prev = a[0];
-        if (nargs == 1) {
-            if (!is_number(prev) && !as_obj<SubrObj>(subr_num_eq)->generic.is_true()) {
-                wrong_type_arg("=", 1, prev, "number");
-            }
-            return SCM_BOOL_T;
+        if (nargs == 2 && (!is_number(a[0]) || !is_number(a[1])) && as_obj<SubrObj>(subr_num_eq)->generic.is_true()) {
+            return goops_apply_generic(as_obj<SubrObj>(subr_num_eq)->generic, a, 2);
         }
         for (size_t i = 1; i < nargs; ++i) {
             SCM cur = a[i];
@@ -1261,18 +1302,15 @@ void VM::init_numbers() {
     as_obj<SubrObj>(subr_num_eq)->raw_varargs = true;
 
     auto reg_ord = [this](const char* name, SCM& slot, auto pred) {
-        slot = define_proc(name, 0, 0, true, [this, name, &slot, pred](const SCM* a, size_t nargs) -> SCM {
+        slot = define_proc(name, 0, 0, true, [&slot, pred](const SCM* a, size_t nargs) -> SCM {
             if (nargs == 2 && a[0].is_fixnum() && a[1].is_fixnum()) {
                 int64_t x = a[0].to_fixnum(), y = a[1].to_fixnum();
                 return SCM::from_bool(pred(x < y ? -1 : (x > y ? 1 : 0)));
             }
-            if (nargs == 0) return SCM_BOOL_T;
+            if (nargs <= 1) return SCM_BOOL_T;
             SCM prev = a[0];
-            if (nargs == 1) {
-                if (!is_real_number(prev) && !as_obj<SubrObj>(slot)->generic.is_true()) {
-                    wrong_type_arg(name, 1, prev, "real");
-                }
-                return SCM_BOOL_T;
+            if (nargs == 2 && (!is_real_number(a[0]) || !is_real_number(a[1])) && as_obj<SubrObj>(slot)->generic.is_true()) {
+                return goops_apply_generic(as_obj<SubrObj>(slot)->generic, a, 2);
             }
             for (size_t i = 1; i < nargs; ++i) {
                 SCM cur = a[i];
@@ -1295,10 +1333,16 @@ void VM::init_numbers() {
     reg_ord(">",  subr_num_gt, [](int c) { return c > 0; });
     reg_ord(">=", subr_num_ge, [](int c) { return c >= 0; });
 
-    define_proc("abs", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_real_number(a[0])) wrong_type_arg("abs", 1, a[0], "real");
-        if (is_real_obj(a[0])) return make_real(std::fabs(as_obj<RealObj>(a[0])->val));
-        return (scm_num_cmp(a[0], SCM::from_fixnum(0)) < 0) ? scm_num_neg(a[0]) : a[0];
+    define_generic_unary("abs", [this](SCM x, SubrObj* so) -> SCM {
+        if (!is_real_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("abs", 1, x, "real");
+        }
+        if (is_real_obj(x)) {
+            double d = as_obj<RealObj>(x)->val;
+            return (d < 0.0) ? make_real(-d) : x;
+        }
+        return (scm_num_cmp(x, SCM::from_fixnum(0)) < 0) ? scm_num_neg(x) : x;
     });
 
     auto reg_minmax = [this](const char* name, bool is_max) {
@@ -1306,16 +1350,21 @@ void VM::init_numbers() {
             SCM best = a[0];
             if (!is_real_number(best)) wrong_type_arg(name, 1, best, "real");
             bool inexact_seen = is_inexact(best);
+            bool nan_seen = is_real_obj(best) && std::isnan(as_obj<RealObj>(best)->val);
             SCM rest = nargs > 1 ? a[1] : SCM_EOL;
             while (is_pair(rest)) {
                 SCM cur = car(rest);
                 if (!is_real_number(cur)) wrong_type_arg(name, 2, cur, "real");
-                if (is_inexact(cur)) inexact_seen = true;
-                int c = scm_num_cmp(cur, best);
-                if (c == 2) return make_real(std::numeric_limits<double>::quiet_NaN());
-                if ((is_max && c > 0) || (!is_max && c < 0)) best = cur;
+                bool cur_inexact = is_inexact(cur);
+                if (cur_inexact) inexact_seen = true;
+                if (!nan_seen) {
+                    int c = scm_num_cmp(cur, best);
+                    if (c == 2) nan_seen = true;
+                    else if ((is_max && c > 0) || (!is_max && c < 0) || (c == 0 && cur_inexact)) best = cur;
+                }
                 rest = cdr(rest);
             }
+            if (nan_seen) return make_real(std::numeric_limits<double>::quiet_NaN());
             return (inexact_seen && is_exact(best)) ? scm_exact_to_inexact(best) : best;
         });
     };
@@ -1528,32 +1577,97 @@ void VM::init_numbers() {
     });
 
     auto int_expt_impl = [this](SCM base, SCM exp_scm) -> SCM {
-        int64_t k = scm_to_int64(exp_scm, "integer-expt", 2);
-        if (k == 0) return is_exact(base) ? SCM::from_fixnum(1) : make_real(1.0);
-        if (base.is_fixnum() && base.to_fixnum() == 0) {
-            if (k < 0) num_overflow("expt");
-            return SCM::from_fixnum(0);
-        }
-        if (base.is_fixnum() && base.to_fixnum() == 1) return SCM::from_fixnum(1);
-        if (base.is_fixnum() && base.to_fixnum() == -1) return SCM::from_fixnum((k & 1) ? -1 : 1);
+        if (!is_number(base)) wrong_type_arg("integer-expt", 1, base, "number");
+        if (!is_exact_integer(exp_scm)) wrong_type_arg("integer-expt", 2, exp_scm, "integer");
 
+        int exp_sgn = 0;
+        bool exp_odd = false;
+        if (exp_scm.is_fixnum()) {
+            int64_t k = exp_scm.to_fixnum();
+            exp_sgn = (k > 0) - (k < 0);
+            exp_odd = (k & 1) != 0;
+        } else {
+            const auto& bv = as_obj<BignumObj>(exp_scm)->val;
+            exp_sgn = bv.sgn();
+            exp_odd = (bv.low_u64() & 1ULL) != 0;
+        }
+
+        if (exp_sgn == 0) return SCM::from_fixnum(1);
+        if (base.is_fixnum()) {
+            int64_t b = base.to_fixnum();
+            if (b == 0) {
+                if (exp_sgn < 0) num_overflow("expt");
+                return SCM::from_fixnum(0);
+            }
+            if (b == 1) return SCM::from_fixnum(1);
+            if (b == -1) return SCM::from_fixnum(exp_odd ? -1 : 1);
+        }
+        if (is_real_obj(base)) {
+            double db = as_obj<RealObj>(base)->val;
+            if (db == 1.0) return make_real(1.0);
+            if (db == -1.0) return make_real(exp_odd ? -1.0 : 1.0);
+            if (db == 0.0) {
+                bool neg_res = std::signbit(db) && exp_odd;
+                double mag = (exp_sgn > 0) ? 0.0 : std::numeric_limits<double>::infinity();
+                return make_real(neg_res ? -mag : mag);
+            }
+            if (is_bignum(exp_scm)) {
+                double r = std::pow(std::fabs(db), scm_to_double(exp_scm, "expt"));
+                return make_real((db < 0.0 && exp_odd) ? -r : r);
+            }
+        }
+        if (is_complex_obj(base) && is_bignum(exp_scm)) {
+            auto* c = as_obj<ComplexObj>(base);
+            if (c->real == 0.0) {
+                const auto& bv = as_obj<BignumObj>(exp_scm)->val;
+                uint64_t m = bv.low_u64() & 3ULL;
+                if (exp_sgn < 0) m = (4ULL - m) & 3ULL;
+                if (c->imag < 0.0 && (m & 1ULL)) m ^= 2ULL;
+                double aimag = std::fabs(c->imag);
+                double mag = (aimag == 1.0) ? 1.0 : std::pow(aimag, scm_to_double(exp_scm, "expt"));
+                if (m == 0) return make_real(mag);
+                if (m == 1) return make_complex(0.0, mag);
+                if (m == 2) return make_real(-mag);
+                return make_complex(0.0, -mag);
+            }
+            if (c->imag == 0.0) {
+                double r = std::pow(std::fabs(c->real), scm_to_double(exp_scm, "expt"));
+                return make_real((c->real < 0.0 && exp_odd) ? -r : r);
+            }
+            auto r = std::pow(scm_to_complex(base, "expt"), scm_to_double(exp_scm, "expt"));
+            return make_complex(r.real(), r.imag());
+        }
+
+        int64_t k = scm_to_int64(exp_scm, "integer-expt", 2);
         bool neg = k < 0;
-        uint64_t e = neg ? static_cast<uint64_t>(-k) : static_cast<uint64_t>(k);
+        uint64_t e = neg ? (static_cast<uint64_t>(-(k + 1)) + 1ULL) : static_cast<uint64_t>(k);
 
         if (is_exact_integer(base)) {
             uint64_t sb = 0;
             BigIntView zb = scm_to_bigint_view(base, sb, "expt", 1);
-            SCM res = scm_from_bigint(BigInt::pow_ui(zb, e));
-            return neg ? scm_num_div(SCM::from_fixnum(1), res) : res;
+            try {
+                SCM res = scm_from_bigint(BigInt::pow_ui(zb, e));
+                return neg ? scm_num_div(SCM::from_fixnum(1), res) : res;
+            } catch (const std::overflow_error&) {
+                num_overflow("expt");
+            } catch (const std::bad_alloc&) {
+                num_overflow("expt");
+            }
         }
         if (is_fraction(base)) {
             auto* f = as_obj<FractionObj>(base);
             uint64_t sn = 0, sd = 0;
             BigIntView zn = scm_to_bigint_view(f->num, sn, "expt", 1);
             BigIntView zd = scm_to_bigint_view(f->den, sd, "expt", 1);
-            SCM s_num = scm_from_bigint(BigInt::pow_ui(zn, e));
-            SCM s_den = scm_from_bigint(BigInt::pow_ui(zd, e));
-            return neg ? make_fraction(s_den, s_num) : make_fraction(s_num, s_den);
+            try {
+                SCM s_num = scm_from_bigint(BigInt::pow_ui(zn, e));
+                SCM s_den = scm_from_bigint(BigInt::pow_ui(zd, e));
+                return neg ? make_fraction(s_den, s_num) : make_fraction(s_num, s_den);
+            } catch (const std::overflow_error&) {
+                num_overflow("expt");
+            } catch (const std::bad_alloc&) {
+                num_overflow("expt");
+            }
         }
         // Binary exponentiation for inexact/complex
         SCM acc = make_real(1.0);
@@ -1594,26 +1708,40 @@ void VM::init_numbers() {
         double th = scm_to_double(a[1], "make-polar");
         return make_complex(r * std::cos(th), r * std::sin(th));
     });
-    define_proc("real-part", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (is_complex_obj(a[0])) return make_real(as_obj<ComplexObj>(a[0])->real);
-        if (!is_number(a[0])) wrong_type_arg("real-part", 1, a[0], "number");
-        return a[0];
+    define_generic_unary("real-part", [this](SCM x, SubrObj* so) -> SCM {
+        if (is_complex_obj(x)) return make_real(as_obj<ComplexObj>(x)->real);
+        if (!is_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("real-part", 1, x, "number");
+        }
+        return x;
     });
-    define_proc("imag-part", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (is_complex_obj(a[0])) return make_real(as_obj<ComplexObj>(a[0])->imag);
-        if (!is_number(a[0])) wrong_type_arg("imag-part", 1, a[0], "number");
+    define_generic_unary("imag-part", [this](SCM x, SubrObj* so) -> SCM {
+        if (is_complex_obj(x)) return make_real(as_obj<ComplexObj>(x)->imag);
+        if (is_real_obj(x)) return make_real(0.0);
+        if (!is_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("imag-part", 1, x, "number");
+        }
         return SCM::from_fixnum(0);
     });
-    define_proc("magnitude", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (is_complex_obj(a[0])) {
-            auto* c = as_obj<ComplexObj>(a[0]);
+    define_generic_unary("magnitude", [this](SCM x, SubrObj* so) -> SCM {
+        if (is_complex_obj(x)) {
+            auto* c = as_obj<ComplexObj>(x);
             return make_real(std::hypot(c->real, c->imag));
         }
-        if (!is_real_number(a[0])) wrong_type_arg("magnitude", 1, a[0], "number");
-        return (scm_num_cmp(a[0], SCM::from_fixnum(0)) < 0) ? scm_num_neg(a[0]) : a[0];
+        if (is_real_obj(x)) {
+            return make_real(std::fabs(as_obj<RealObj>(x)->val));
+        }
+        if (!is_real_number(x)) {
+            if (so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+            wrong_type_arg("magnitude", 1, x, "number");
+        }
+        return (scm_num_cmp(x, SCM::from_fixnum(0)) < 0) ? scm_num_neg(x) : x;
     });
-    define_proc("angle", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        auto c = scm_to_complex(a[0], "angle");
+    define_generic_unary("angle", [this](SCM x, SubrObj* so) -> SCM {
+        if (!is_number(x) && so && so->generic.is_true()) return goops_apply_generic(so->generic, &x, 1);
+        auto c = scm_to_complex(x, "angle");
         return make_real(std::atan2(c.imag(), c.real()));
     });
 
@@ -1718,7 +1846,13 @@ void VM::init_numbers() {
         uint64_t scratch = 0;
         BigIntView z = scm_to_bigint_view(a[0], scratch, "bit-extract", 1);
         BigInt shifted = BigInt::fdiv_q_2exp(z, static_cast<size_t>(start));
-        BigInt mask = BigInt::sub_ui(BigInt::mul_2exp(BigInt(int64_t(1)), static_cast<size_t>(end - start)), 1);
+        uint64_t width = static_cast<uint64_t>(end - start);
+        if (width == 0) return SCM::from_fixnum(0);
+        if (!shifted.is_neg() && width >= shifted.bit_length_abs()) {
+            return scm_from_bigint(std::move(shifted));
+        }
+        if (width > 100000000ULL) num_overflow("bit-extract");
+        BigInt mask = BigInt::sub_ui(BigInt::mul_2exp(BigInt(int64_t(1)), static_cast<size_t>(width)), 1);
         return scm_from_bigint(BigInt::bit_and(shifted, mask));
     });
     define_proc("integer-expt", 2, 0, false, [int_expt_impl](const SCM* a, size_t) -> SCM {

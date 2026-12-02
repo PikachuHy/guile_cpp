@@ -1,0 +1,11 @@
+(define ends (pipe))
+(define input (car ends))
+(setvbuf input _IOFBF 2)
+(display "abcd" (cdr ends))
+(close-port (cdr ends))
+(write (read-char input)) (newline)
+;; Only the second byte was prefetched. The third is still in the pipe.
+(write (drain-input input)) (newline)
+(let ((c (read-char input)))
+  (write (if (eof-object? c) 'eof c)) (newline))
+(close-port input)

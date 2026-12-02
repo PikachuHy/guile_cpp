@@ -9,12 +9,50 @@ VM& vm() {
     return *g_vm;
 }
 
+VM* VM::find_live_sig_owner(size_t sig, const VM* excluding) noexcept {
+    // Walk live VM stack from active g_vm downward to find another live VM holding a Scheme handler for `sig`.
+    for (VM* cur = g_vm; cur; cur = cur->prev_vm_) {
+        if (cur == excluding || !cur->initialized_) continue;
+        if (sig < cur->sig_handlers.size() && cur->is_procedure(cur->sig_handlers[sig])) {
+            return cur;
+        }
+    }
+    return nullptr;
+}
+
 VM::VM() = default;
-VM::~VM() = default;
+VM::~VM() {
+    restore_all_signals();
+    if (g_vm == this) {
+        bytecode_reset_engine();
+        jit_reset_state();
+        heap_.shutdown(this);
+        g_vm = prev_vm_;
+        if (g_vm) {
+            g_vm->next_vm_ = nullptr;
+            ++g_vm->jit_epoch;
+            g_vm->heap_.invalidate_jit_closures();
+        }
+    } else {
+        // Unlink safely if destroyed out-of-order while another VM is active!
+        if (prev_vm_) prev_vm_->next_vm_ = next_vm_;
+        if (next_vm_) next_vm_->prev_vm_ = prev_vm_;
+        heap_.shutdown(this);
+    }
+    prev_vm_ = nullptr;
+    next_vm_ = nullptr;
+}
 
 void VM::init(void* stack_base, bool load_boot) {
     if (initialized_) return;
-    g_vm = this;
+    if (g_vm != this) {
+        prev_vm_ = g_vm;
+        if (g_vm) g_vm->next_vm_ = this;
+        next_vm_ = nullptr;
+        bytecode_reset_engine();
+        jit_reset_state();
+        g_vm = this;
+    }
     heap_.set_stack_base(stack_base);
 
     // Disable GC during initial bootstrap before root marker is wired up
@@ -38,11 +76,34 @@ void VM::init(void* stack_base, bool load_boot) {
         mark(cur_loadport_fluid);
         mark(cur_reader_fluid);
         mark(the_last_stack_fluid);
+        mark(current_stack_id);
+        mark(subr_with_stack_id);
         mark(builtin_begin_macro);
+        mark(builtin_quote_macro);
+        mark(builtin_lambda_macro);
+        mark(builtin_letrec_macro);
+        mark(prim_cons_subr);
+        mark(prim_append2_subr);
+        mark(prim_list_to_vector_subr);
         mark(default_dynamic_state);
         mark(current_dyn_state);
         mark(current_dynwind);
         mark(current_cont);
+        mark(debug_throw_cont);
+        mark(nullstr);
+        for (SCM sh : sig_handlers) mark(sh);
+        for (const auto& pa : pending_asyncs) {
+            mark(pa.proc);
+            mark(pa.arg);
+        }
+        for (const auto& batch : active_async_batches) {
+            for (const auto& pa : batch) {
+                mark(pa.proc);
+                mark(pa.arg);
+            }
+        }
+        mark(after_gc_async);
+        mark(subr_setter);
         mark(obj_props_table);
         mark(src_props_table);
         mark(struct_table);
@@ -220,14 +281,22 @@ void VM::init(void* stack_base, bool load_boot) {
 
     init_load_path();
 
-    // Enable GC now that all core roots are initialized
-    heap_.after_gc_callback = [this]() {
+    // Enable GC now that all core roots are initialized.
+    // after-gc-hook runs via a deferred system async (matching GNU Guile 1.8) so GC
+    // invoked from noexcept bump-refill paths never runs Scheme code or throws across noexcept!
+    after_gc_async = make_subr("%run-after-gc-hook", 0, 0, false, [this](const SCM*, size_t) -> SCM {
         if (initialized_ && is_hook(after_gc_hook) && !as_obj<HookObj>(after_gc_hook)->procs.is_null()) {
             SCM procs = scm_list_copy(as_obj<HookObj>(after_gc_hook)->procs);
             while (is_pair(procs)) {
                 call0(car(procs));
                 procs = cdr(procs);
             }
+        }
+        return SCM_UNSPECIFIED;
+    });
+    heap_.after_gc_callback = [this]() {
+        if (initialized_ && is_hook(after_gc_hook) && !as_obj<HookObj>(after_gc_hook)->procs.is_null()) {
+            enqueue_system_async_deferred(after_gc_async);
         }
     };
     heap_.set_enabled(true);

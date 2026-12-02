@@ -1,0 +1,13 @@
+;; Same as callcc-reenter-sort, through hash-for-each.
+(define (run)
+  (let ((h (make-hash-table 7)) (k #f) (n 0) (seen '()))
+    (hashq-set! h 'a 1)
+    (hash-for-each (lambda (key v)
+                     (call/cc (lambda (c) (if (not k) (set! k c))))
+                     (set! seen (cons key seen)))
+                   h)
+    (set! n (+ n 1))
+    (if (< n 3) (k #f))
+    (list n seen)))
+(write (run)) (newline)
+(write 'end) (newline)

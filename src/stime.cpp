@@ -13,8 +13,9 @@ struct ScopedTZ {
     bool changed = false;
     bool had_old = false;
     std::string old_tz;
-    ScopedTZ(SCM zone_arg) {
-        if (!zone_arg.is_undefined() && is_string(zone_arg)) {
+    ScopedTZ(SCM zone_arg, const char* subr = "localtime") {
+        if (!zone_arg.is_undefined() && !zone_arg.is_false()) {
+            if (!is_string(zone_arg)) vm().wrong_type_arg(subr, 2, zone_arg, "string");
             const char* cur = std::getenv("TZ");
             if (cur) { had_old = true; old_tz = cur; }
             ::setenv("TZ", as_obj<StringObj>(zone_arg)->to_std_string().c_str(), 1);
@@ -49,8 +50,8 @@ static SCM tm_to_vector(const struct tm& t, long gmtoff, const char* zone) {
     return SCM::from_obj(v);
 }
 
-static struct tm vector_to_tm(SCM vec, const char* subr) {
-    if (!is_vector(vec) || as_obj<VectorObj>(vec)->elts.size() < 9) {
+static struct tm vector_to_tm(SCM vec, const char* subr, std::string& zone_buf) {
+    if (!is_vector(vec) || as_obj<VectorObj>(vec)->elts.size() != 11) {
         vm().wrong_type_arg(subr, 1, vec, "tm vector");
     }
     auto* v = as_obj<VectorObj>(vec);
@@ -64,6 +65,13 @@ static struct tm vector_to_tm(SCM vec, const char* subr) {
     t.tm_wday  = static_cast<int>(scm_to_int64(v->elts[6], subr, 1));
     t.tm_yday  = static_cast<int>(scm_to_int64(v->elts[7], subr, 1));
     t.tm_isdst = static_cast<int>(scm_to_int64(v->elts[8], subr, 1));
+    if (is_exact_integer(v->elts[9])) {
+        t.tm_gmtoff = -static_cast<long>(scm_to_int64(v->elts[9], subr, 1));
+    }
+    if (is_string(v->elts[10])) {
+        zone_buf = as_obj<StringObj>(v->elts[10])->to_std_string();
+        t.tm_zone = const_cast<char*>(zone_buf.c_str());
+    }
     return t;
 }
 
@@ -121,18 +129,28 @@ void VM::init_stime() {
         return tm_to_vector(res, 0, "GMT");
     });
     define_proc("mktime", 1, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
-        struct tm t = vector_to_tm(a[0], "mktime");
-        ScopedTZ stz(nargs >= 2 ? a[1] : SCM_UNDEFINED);
+        std::string zbuf;
+        struct tm t = vector_to_tm(a[0], "mktime", zbuf);
+        ScopedTZ stz(nargs >= 2 ? a[1] : SCM_UNDEFINED, "mktime");
         time_t res = ::mktime(&t);
         return cons(make_integer(res), tm_to_vector(t, t.tm_gmtoff, t.tm_zone));
     });
     define_proc("strftime", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("strftime", 1, a[0], "string");
-        struct tm t = vector_to_tm(a[1], "strftime");
+        std::string zbuf;
+        struct tm t = vector_to_tm(a[1], "strftime", zbuf);
         std::string fmt = as_obj<StringObj>(a[0])->to_std_string();
-        char buf[1024];
-        size_t n = std::strftime(buf, sizeof(buf), fmt.c_str(), &t);
-        return make_string(std::string(buf, n));
+        if (fmt.empty()) return make_string("");
+        // Prefix with a sentinel byte so 0-length expansions (e.g. %p in 24h locale) return 1, not 0!
+        std::string pfmt = "x" + fmt;
+        size_t cap = std::max<size_t>(1024, pfmt.size() * 2 + 64);
+        while (cap <= (16ULL << 20)) {
+            std::vector<char> buf(cap);
+            size_t n = std::strftime(buf.data(), buf.size(), pfmt.c_str(), &t);
+            if (n > 0) return make_string(std::string(buf.data() + 1, n - 1));
+            cap *= 2;
+        }
+        misc_error("strftime", "formatted string too long");
     });
     define_proc("strptime", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("strptime", 1, a[0], "string");
@@ -146,7 +164,14 @@ void VM::init_stime() {
         if (!end) misc_error("strptime", "failed to parse time string");
         long gmtoff = t.tm_gmtoff;
         const char* zone = t.tm_zone;
-        if (fmt.find("%s") != std::string::npos) {
+        bool has_unescaped_pct_s = false;
+        for (size_t i = 0; i + 1 < fmt.size(); ++i) {
+            if (fmt[i] == '%') {
+                if (fmt[i + 1] == '%') { ++i; continue; }
+                if (fmt[i + 1] == 's') { has_unescaped_pct_s = true; break; }
+            }
+        }
+        if (has_unescaped_pct_s) {
             // Ensure localtime fields & gmtoff reflect current TZ for GNU %s
             time_t tt = ::mktime(&t);
             struct tm lt{};

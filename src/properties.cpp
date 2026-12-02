@@ -54,10 +54,12 @@ SCM VM::source_property(SCM obj, SCM key) {
 
 void VM::set_source_property(SCM obj, SCM key, SCM val) {
     if (!is_pair(obj)) return;
-    SCM props = source_properties(obj);
+    SCM h = hash_get_handle(src_props_table, obj, 1);
+    SCM props = is_pair(h) ? cdr(h) : source_properties(obj);
     SCM pair = scm_assq(key, props);
     if (is_pair(pair)) {
         set_cdr(pair, val);
+        if (!is_pair(h)) set_source_properties(obj, props);
     } else {
         set_source_properties(obj, cons(cons(key, val), props));
     }
@@ -93,12 +95,12 @@ SCM VM::procedure_properties(SCM proc) {
     }
     if (is_closure(proc)) {
         auto* c = as_obj<ClosureObj>(proc);
-        SCM p = c->props;
+        SCM p = c->is_compact() ? object_properties(proc) : c->props;
         SCM sym_arity = make_symbol("arity");
         if (scm_assq(sym_arity, p).is_false()) {
             int req = 0;
             bool rst = false;
-            SCM f = c->formals;
+            SCM f = c->get_formals();
             while (is_pair(f)) { ++req; f = cdr(f); }
             if (!f.is_null()) rst = true;
             p = cons(cons(sym_arity, list3(make_integer(req), make_integer(0), SCM::from_bool(rst))), p);
@@ -110,8 +112,11 @@ SCM VM::procedure_properties(SCM proc) {
 
 void VM::set_procedure_properties(SCM proc, SCM props) {
     if (is_subr(proc)) as_obj<SubrObj>(proc)->props = props;
-    else if (is_closure(proc)) as_obj<ClosureObj>(proc)->props = props;
-    else set_object_properties(proc, props);
+    else if (is_closure(proc)) {
+        auto* c = as_obj<ClosureObj>(proc);
+        if (c->is_compact()) set_object_properties(proc, props);
+        else c->props = props;
+    } else set_object_properties(proc, props);
 }
 
 SCM VM::procedure_property(SCM proc, SCM key) {
@@ -122,7 +127,7 @@ SCM VM::procedure_property(SCM proc, SCM key) {
 
 void VM::set_procedure_property(SCM proc, SCM key, SCM val) {
     SCM props = is_subr(proc) ? as_obj<SubrObj>(proc)->props
-              : is_closure(proc) ? as_obj<ClosureObj>(proc)->props
+              : (is_closure(proc) && !as_obj<ClosureObj>(proc)->is_compact()) ? as_obj<ClosureObj>(proc)->props
               : object_properties(proc);
     SCM pair = scm_assq(key, props);
     if (is_pair(pair)) {
@@ -182,6 +187,7 @@ void VM::init_properties() {
     });
     define_proc("set-procedure-properties!", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_procedure(a[0])) wrong_type_arg("set-procedure-properties!", 1, a[0], "procedure");
+        if (scm_ilength(a[1]) < 0) wrong_type_arg("set-procedure-properties!", 2, a[1], "list");
         set_procedure_properties(a[0], a[1]);
         return SCM_UNSPECIFIED;
     });
@@ -203,7 +209,7 @@ void VM::init_properties() {
         SCM d = procedure_property(a[0], sym_documentation);
         if (d.is_true()) return d;
         if (is_closure(a[0])) {
-            SCM body = as_obj<ClosureObj>(a[0])->body;
+            SCM body = as_obj<ClosureObj>(a[0])->get_body();
             if (is_pair(body) && is_string(car(body)) && is_pair(cdr(body))) {
                 return car(body);
             }
@@ -214,7 +220,21 @@ void VM::init_properties() {
         if (!is_procedure(a[0])) wrong_type_arg("procedure-source", 1, a[0], "procedure");
         if (is_closure(a[0])) {
             auto* c = as_obj<ClosureObj>(a[0]);
-            return cons(sym_lambda, cons(c->formals, c->body));
+            auto unmemoize = [this](auto& self, SCM x, int depth) -> SCM {
+                if (depth > 256) return x;
+                if (is_macro(x) && as_obj<MacroObj>(x)->kind == MacroKind::BuiltinMacro && is_symbol(as_obj<MacroObj>(x)->name)) {
+                    return as_obj<MacroObj>(x)->name;
+                }
+                if (is_pair(x)) {
+                    SCM a0 = car(x), d0 = cdr(x);
+                    SCM a1 = self(self, a0, depth + 1);
+                    SCM d1 = self(self, d0, depth + 1);
+                    return (a1 == a0 && d1 == d0) ? x : cons(a1, d1);
+                }
+                return x;
+            };
+            SCM body = unmemoize(unmemoize, c->get_body(), 0);
+            return cons(sym_lambda, cons(c->get_formals(), body));
         }
         return SCM_BOOL_F;
     });
@@ -266,7 +286,7 @@ void VM::init_properties() {
         // Check procedure arity compatibility with hook arity
         if (is_closure(a[1])) {
             int req = 0; bool rst = false;
-            SCM f = as_obj<ClosureObj>(a[1])->formals;
+            SCM f = as_obj<ClosureObj>(a[1])->get_formals();
             while (is_pair(f)) { ++req; f = cdr(f); }
             if (!f.is_null()) rst = true;
             if (hk->arity < req || (!rst && hk->arity > req)) {

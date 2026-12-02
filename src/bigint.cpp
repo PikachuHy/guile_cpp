@@ -3,6 +3,7 @@
 #include <vector>
 #include <array>
 #include <memory>
+#include <stdexcept>
 #include <cassert>
 
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -235,6 +236,9 @@ struct LimbPool {
     }
 
     uint64_t* alloc(size_t n, uint32_t& cap_out) {
+        if (n > BigInt::MAX_LIMBS) {
+            throw std::overflow_error("bignum limb allocation overflow");
+        }
         size_t b = bucket_for(n, cap_out);
         if (b < NUM_BUCKETS && buckets[b].count > 0) {
             return buckets[b].ptrs[--buckets[b].count];
@@ -1477,7 +1481,7 @@ static void limbs_to_fft_soa(const uint64_t* a, size_t na, int bits,
         else oi_[pos >> 1] = static_cast<double>(v);
         ++pos;
     };
-    while (limb_i < na || avail > 0 || carry != 0) {
+    while ((limb_i < na || (avail > 0 && bitbuf != 0) || carry != 0) && pos < max_pos) {
         uint64_t chunk;
         if (avail < bits && limb_i < na) {
             uint64_t w = a[limb_i++];
@@ -1625,12 +1629,12 @@ static void real_fft_mul_blk(double* __restrict__ arp, double* __restrict__ aip,
     }
 }
 
-// 3-prime 64-bit NTT fallback for ultra-massive integers (> 7M bits)
-static void mpn_mul_ntt3(uint64_t* r, const uint64_t* a, size_t na, const uint64_t* b, size_t nb);
+// Fast 2-prime 64-bit Montgomery NTT fallback for ultra-massive integers (> 100M bits)
+static void mpn_mul_ntt3(uint64_t* r, const uint64_t* a, size_t na, const uint64_t* b, size_t nb, bool is_sqr = false);
 
 static bool mpn_mul_fft(uint64_t* r, const uint64_t* a, size_t na, const uint64_t* b, size_t nb, bool is_sqr) {
     if constexpr (std::numeric_limits<double>::digits != 53) {
-        mpn_mul_ntt3(r, a, na, b, nb);
+        mpn_mul_ntt3(r, a, na, b, nb, is_sqr);
         return true;
     }
     size_t na_eff = mpn_norm(a, na);
@@ -1648,7 +1652,8 @@ static bool mpn_mul_fft(uint64_t* r, const uint64_t* a, size_t na, const uint64_
         size_t ca = (bits_a + static_cast<size_t>(b_width) - 1) / static_cast<size_t>(b_width);
         size_t cb = (bits_b + static_cast<size_t>(b_width) - 1) / static_cast<size_t>(b_width);
         size_t out_chunks = (64 * (na + nb) + static_cast<size_t>(b_width) - 1) / static_cast<size_t>(b_width);
-        size_t need = std::max(ca + cb, out_chunks);
+        // Balanced signed digits can emit one carry digit at index ca/cb -> degree ca+cb requires ca+cb+1 points
+        size_t need = std::max(ca + cb + 1, out_chunks);
         size_t n_fft = 1;
         while (n_fft < need) n_fft <<= 1;
         if (n_fft <= max_N) {
@@ -1661,8 +1666,12 @@ static bool mpn_mul_fft(uint64_t* r, const uint64_t* a, size_t na, const uint64_
     if (!try_bits(16, 1ULL << 17)) {
         if (!try_bits(15, 1ULL << 18)) {
             if (!try_bits(14, 1ULL << 20)) {
-                mpn_mul_ntt3(r, a, na, b, nb);
-                return true;
+                if (!try_bits(13, 1ULL << 22)) {
+                    if (!try_bits(12, 1ULL << 24)) {
+                        mpn_mul_ntt3(r, a, na, b, nb, is_sqr);
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -1775,120 +1784,163 @@ static uint64_t powmod(uint64_t a, uint64_t e, uint64_t p) noexcept {
     return r;
 }
 
-static void ntt(std::vector<uint64_t>& a, uint64_t p, uint64_t g, bool inv) {
-    size_t n = a.size();
+struct MontCtx {
+    uint64_t p;
+    uint64_t neg_inv; // -p^{-1} mod 2^64
+    uint64_t r2;      // 2^128 mod p
+    uint64_t one;     // 2^64 mod p
+
+    explicit MontCtx(uint64_t prime) noexcept : p(prime) {
+        neg_inv = 0ULL - modinv_u64(p);
+#if defined(__SIZEOF_INT128__)
+        one = static_cast<uint64_t>((static_cast<u128>(1) << 64) % p);
+        r2 = static_cast<uint64_t>((static_cast<u128>(one) * one) % p);
+#else
+        one = 1;
+        for (int i = 0; i < 64; ++i) { one <<= 1; if (one >= p) one -= p; }
+        r2 = mulmod(one, one, p);
+#endif
+    }
+
+    inline uint64_t mul(uint64_t a, uint64_t b) const noexcept {
+#if defined(__SIZEOF_INT128__)
+        u128 t = static_cast<u128>(a) * b;
+        uint64_t m = static_cast<uint64_t>(t) * neg_inv;
+        uint64_t hi = static_cast<uint64_t>((t + static_cast<u128>(m) * p) >> 64);
+        return (hi >= p) ? (hi - p) : hi;
+#else
+        return mulmod(a, b, p);
+#endif
+    }
+    inline uint64_t to_mont(uint64_t x) const noexcept {
+#if defined(__SIZEOF_INT128__)
+        return mul(x, r2);
+#else
+        return x % p;
+#endif
+    }
+    inline uint64_t from_mont(uint64_t x) const noexcept {
+#if defined(__SIZEOF_INT128__)
+        return mul(x, 1);
+#else
+        return x;
+#endif
+    }
+};
+
+static void ntt(std::vector<uint64_t>& a, const MontCtx& mc, uint64_t g, bool inv) {
+    const uint64_t p = mc.p;
+    const size_t n = a.size();
     for (size_t i = 1, j = 0; i < n; ++i) {
         size_t bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
         j ^= bit;
         if (i < j) std::swap(a[i], a[j]);
     }
+    std::vector<uint64_t> tw;
+    tw.reserve(n >> 1);
     for (size_t len = 2; len <= n; len <<= 1) {
-        uint64_t wlen = powmod(g, (p - 1) / len, p);
-        if (inv) wlen = powmod(wlen, p - 2, p);
+        uint64_t wlen_std = powmod(g, (p - 1) / len, p);
+        if (inv) wlen_std = powmod(wlen_std, p - 2, p);
+        uint64_t wlen = mc.to_mont(wlen_std);
+        size_t half = len >> 1;
+        tw.resize(half);
+        uint64_t w = mc.one;
+        for (size_t j = 0; j < half; ++j) {
+            tw[j] = w;
+            w = mc.mul(w, wlen);
+        }
+        uint64_t* ap = a.data();
+        const uint64_t* twp = tw.data();
         for (size_t i = 0; i < n; i += len) {
-            uint64_t w = 1;
-            for (size_t j = 0; j < len / 2; ++j) {
-                uint64_t u = a[i + j];
-                uint64_t v = mulmod(a[i + j + len / 2], w, p);
-                a[i + j] = (u + v >= p) ? (u + v - p) : (u + v);
-                a[i + j + len / 2] = (u >= v) ? (u - v) : (u + p - v);
-                w = mulmod(w, wlen, p);
+            uint64_t* u_ptr = ap + i;
+            uint64_t* v_ptr = ap + i + half;
+            for (size_t j = 0; j < half; ++j) {
+                uint64_t u = u_ptr[j];
+                uint64_t v = mc.mul(v_ptr[j], twp[j]);
+                uint64_t s = u + v;
+                u_ptr[j] = (s >= p) ? (s - p) : s;
+                v_ptr[j] = (u >= v) ? (u - v) : (u + p - v);
             }
         }
     }
     if (inv) {
-        uint64_t inv_n = powmod(n, p - 2, p);
-        for (auto& x : a) x = mulmod(x, inv_n, p);
+        uint64_t inv_n = mc.to_mont(powmod(n, p - 2, p));
+        for (auto& x : a) x = mc.mul(x, inv_n);
     }
 }
 
 } // namespace ntt3
 
-static void mpn_mul_ntt3(uint64_t* r, const uint64_t* a, size_t na, const uint64_t* b, size_t nb) {
-    // 3 verified NTT-friendly primes (~59-62 bits each, 2^55 | (p-1)), product > 2^177
-    // P1 = 4179340454199820289 = 29 * 2^57 + 1 (primitive root 3)
-    // P2 = 1945555039024054273 = 27 * 2^56 + 1 (primitive root 5)
-    // P3 = 180143985094819841  =  5 * 2^55 + 1 (primitive root 6)
+static void mpn_mul_ntt3(uint64_t* r, const uint64_t* a, size_t na, const uint64_t* b, size_t nb, bool is_sqr) {
+    // 2 verified 61-62 bit NTT primes: P1 * P2 > 2^122.6 > (2^32)^2 * 2^58 (exact for all sizes < 2^63 bits!)
     constexpr uint64_t P1 = 4179340454199820289ULL, G1 = 3;
     constexpr uint64_t P2 = 1945555039024054273ULL, G2 = 5;
-    constexpr uint64_t P3 = 180143985094819841ULL,  G3 = 6;
 
     size_t la = na * 2, lb = nb * 2; // 32-bit chunks
     size_t n = 1;
     while (n < la + lb) n <<= 1;
 
     auto conv = [&](uint64_t p, uint64_t g) {
-        std::vector<uint64_t> fa(n, 0), fb(n, 0);
+        ntt3::MontCtx mc(p);
+        std::vector<uint64_t> fa(n, 0);
         for (size_t i = 0; i < na; ++i) {
-            fa[2 * i] = a[i] & 0xFFFFFFFFULL;
-            fa[2 * i + 1] = a[i] >> 32;
+            fa[2 * i] = mc.to_mont(a[i] & 0xFFFFFFFFULL);
+            fa[2 * i + 1] = mc.to_mont(a[i] >> 32);
         }
-        for (size_t i = 0; i < nb; ++i) {
-            fb[2 * i] = b[i] & 0xFFFFFFFFULL;
-            fb[2 * i + 1] = b[i] >> 32;
+        ntt3::ntt(fa, mc, g, false);
+        if (is_sqr) {
+            for (size_t i = 0; i < n; ++i) fa[i] = mc.mul(fa[i], fa[i]);
+        } else {
+            std::vector<uint64_t> fb(n, 0);
+            for (size_t i = 0; i < nb; ++i) {
+                fb[2 * i] = mc.to_mont(b[i] & 0xFFFFFFFFULL);
+                fb[2 * i + 1] = mc.to_mont(b[i] >> 32);
+            }
+            ntt3::ntt(fb, mc, g, false);
+            for (size_t i = 0; i < n; ++i) fa[i] = mc.mul(fa[i], fb[i]);
         }
-        ntt3::ntt(fa, p, g, false);
-        ntt3::ntt(fb, p, g, false);
-        for (size_t i = 0; i < n; ++i) fa[i] = ntt3::mulmod(fa[i], fb[i], p);
-        ntt3::ntt(fa, p, g, true);
+        ntt3::ntt(fa, mc, g, true);
+        for (size_t i = 0; i < (na + nb) * 2; ++i) fa[i] = mc.from_mont(fa[i]);
         return fa;
     };
 
     auto c1 = conv(P1, G1);
     auto c2 = conv(P2, G2);
-    auto c3 = conv(P3, G3);
 
-    uint64_t inv_p1_p2 = ntt3::powmod(P1 % P2, P2 - 2, P2);
-    uint64_t p1p2_mod_p3 = ntt3::mulmod(P1 % P3, P2 % P3, P3);
-    uint64_t inv_p1p2_p3 = ntt3::powmod(p1p2_mod_p3, P3 - 2, P3);
+    ntt3::MontCtx mc2(P2);
+    uint64_t inv_p1_p2 = mc2.to_mont(ntt3::powmod(P1 % P2, P2 - 2, P2));
 
-    // Garner CRT for 3 primes: x = x1 + P1 * x2 + (P1*P2) * x3, where each coeff < 2^120
-    uint64_t p1p2_hi, p1p2_lo = mul64(P1, P2, p1p2_hi);
-    uint64_t carry0 = 0, carry1 = 0, carry2 = 0; // 192-bit running carry (shifted right by 32 each step)
+    // Garner CRT for 2 primes: x = r1 + k2 * P1 (< P1 * P2 < 2^123)
+    uint64_t carry0 = 0, carry1 = 0;
     size_t out_chunks = (na + nb) * 2;
     std::memset(r, 0, (na + nb) * sizeof(uint64_t));
 
     for (size_t i = 0; i < out_chunks; ++i) {
         uint64_t r1 = c1[i];
         uint64_t r2 = c2[i];
-        uint64_t r3 = c3[i];
-        uint64_t t1 = (r2 >= r1 % P2) ? (r2 - r1 % P2) : (r2 + P2 - r1 % P2);
-        uint64_t k2 = ntt3::mulmod(t1, inv_p1_p2, P2);
-        uint64_t cur_mod_p3 = (r1 % P3 + ntt3::mulmod(k2 % P3, P1 % P3, P3)) % P3;
-        uint64_t t2 = (r3 >= cur_mod_p3) ? (r3 - cur_mod_p3) : (r3 + P3 - cur_mod_p3);
-        uint64_t k3 = ntt3::mulmod(t2, inv_p1p2_p3, P3);
+        uint64_t r1_mod_p2 = r1;
+        while (r1_mod_p2 >= P2) r1_mod_p2 -= P2; // P1 / P2 < 2.15, so at most 2 subtractions!
+        uint64_t t1 = (r2 >= r1_mod_p2) ? (r2 - r1_mod_p2) : (r2 + P2 - r1_mod_p2);
+        uint64_t k2 = mc2.mul(t1, inv_p1_p2);
 
-        // Compute val = r1 + k2 * P1 + k3 * (P1 * P2) into 3 limbs (v0, v1, v2)
         uint64_t m1_hi, m1_lo = mul64(k2, P1, m1_hi);
         uint64_t c = 0;
         uint64_t v0 = add_carry(r1, m1_lo, 0, c);
         uint64_t v1 = m1_hi + c;
-        uint64_t v2 = 0;
 
-        uint64_t m2_hi, m2_lo = mul64(k3, p1p2_lo, m2_hi);
-        uint64_t m3_hi, m3_lo = mul64(k3, p1p2_hi, m3_hi);
-        c = 0;
-        v0 = add_carry(v0, m2_lo, 0, c);
-        uint64_t c2a = 0, c2b = 0;
-        v1 = add_carry(v1, m2_hi, c, c2a);
-        v1 = add_carry(v1, m3_lo, 0, c2b);
-        v2 = m3_hi + c2a + c2b;
-
-        // Add running carry
         c = 0;
         v0 = add_carry(v0, carry0, 0, c);
-        v1 = add_carry(v1, carry1, c, c);
-        v2 = v2 + carry2 + c;
+        uint64_t c2 = 0;
+        v1 = add_carry(v1, carry1, c, c2);
+        uint64_t v2 = c2;
 
         uint32_t digit = static_cast<uint32_t>(v0 & 0xFFFFFFFFULL);
         if ((i & 1) == 0) r[i >> 1] = digit;
         else r[i >> 1] |= (static_cast<uint64_t>(digit) << 32);
 
-        // Shift (v2, v1, v0) right by 32 into (carry2, carry1, carry0)
         carry0 = (v0 >> 32) | (v1 << 32);
         carry1 = (v1 >> 32) | (v2 << 32);
-        carry2 = (v2 >> 32);
     }
 }
 
@@ -3252,12 +3304,9 @@ static void to_string_dc(const BigInt& x, std::vector<DecPow10Entry>* dec_pows,
         }
         char buf[64];
         if (pad_zeros) {
-            size_t total_out_digits = total_chunks * dpl;
-            if (total_out_digits < expected_digits) {
-                out.append(expected_digits - total_out_digits, '0');
-            }
             size_t top_idx = total_chunks - 1;
-            size_t rem_digits = expected_digits - (total_chunks - 1) * dpl;
+            size_t lower_digits = top_idx * dpl;
+            size_t rem_digits = (expected_digits > lower_digits) ? (expected_digits - lower_digits) : dpl;
             if (rem_digits > dpl) {
                 out.append(rem_digits - dpl, '0');
                 rem_digits = dpl;
@@ -4018,12 +4067,22 @@ BigInt BigInt::pow_ui(BigIntView base, uint64_t exp) {
     // Power-of-2 fast path: (+/- 2^k)^exp = (+/-1)^exp * 2^(k*exp)
     if (base.len == 1 && (base.limbs[0] & (base.limbs[0] - 1)) == 0) {
         size_t tz = static_cast<size_t>(std::countr_zero(base.limbs[0]));
-        BigInt r = mul_2exp(BigInt(int64_t(1)), tz * static_cast<size_t>(exp));
+        size_t total_bits = 0;
+        if (__builtin_mul_overflow(tz, static_cast<size_t>(exp), &total_bits) ||
+            (total_bits >> 6) >= BigInt::MAX_LIMBS) {
+            throw std::overflow_error("bignum exponent overflow");
+        }
+        BigInt r = mul_2exp(BigInt(int64_t(1)), total_bits);
         if (base.neg && (exp & 1)) r.negate();
         return r;
     }
     // Strip trailing zeros from base (factor out 2^tz)
     size_t tz = scan1(base, 0);
+    size_t total_tz_bits = 0;
+    if (tz > 0 && (__builtin_mul_overflow(tz, static_cast<size_t>(exp), &total_tz_bits) ||
+                   (total_tz_bits >> 6) >= BigInt::MAX_LIMBS)) {
+        throw std::overflow_error("bignum exponent overflow");
+    }
     BigInt b = (tz > 0) ? tdiv_q_2exp(base.abs_view(), tz) : abs(base);
     bool res_neg = base.neg && ((exp & 1) != 0);
 
@@ -4036,7 +4095,7 @@ BigInt BigInt::pow_ui(BigIntView base, uint64_t exp) {
             acc = mul(acc, b);
         }
     }
-    if (tz > 0) acc = mul_2exp(acc, tz * static_cast<size_t>(exp));
+    if (tz > 0) acc = mul_2exp(acc, total_tz_bits);
     if (res_neg) acc.negate();
     return acc;
 }
@@ -4078,6 +4137,9 @@ BigInt BigInt::mul_2exp(BigIntView a, size_t bits) {
     if (a.is_zero() || bits == 0) return BigInt(a);
     size_t word_shift = bits >> 6;
     unsigned bit_shift = static_cast<unsigned>(bits & 63);
+    if (word_shift >= BigInt::MAX_LIMBS || a.len + word_shift + (bit_shift ? 1 : 0) > BigInt::MAX_LIMBS) {
+        throw std::overflow_error("bignum shift overflow");
+    }
     size_t rn = a.len + word_shift + (bit_shift ? 1 : 0);
     BigInt res;
     uint64_t* rp = res.alloc_uninit(rn);
@@ -4204,6 +4266,7 @@ BigInt BigInt::clrbit(BigIntView a, size_t bit) {
 void BigInt::setbit_inplace(size_t bit) {
     if (!neg_) {
         size_t w = bit >> 6;
+        if (w >= BigInt::MAX_LIMBS) throw std::overflow_error("bignum bit index overflow");
         unsigned b = static_cast<unsigned>(bit & 63);
         if (w >= size_) {
             reserve(w + 1);

@@ -185,11 +185,13 @@ void env_set_op(SCM env_scm, SCM sym, SCM val) {
     set_cdr(cell, val);
 }
 
-// Collect all (sym . val) bindings of an environment without duplicates (preserving shadowing)
-void env_collect_bindings(SCM env_scm, std::vector<std::pair<SCM, SCM>>& out, std::vector<SCM>& seen) {
+// Collect all (sym, val) bindings of an environment without duplicates (preserving shadowing).
+// Stored interleaved in GC-rooted ScmRootVec so GC during export signature predicates or
+// fold callbacks cannot collect intermediate bindings.
+void env_collect_bindings(SCM env_scm, ScmRootVec& out, ScmRootVec& seen) {
     auto* en = as_obj<EnvironmentObj>(env_scm);
     auto has_seen = [&](SCM sym) {
-        for (SCM s : seen) if (s == sym) return true;
+        for (size_t i = 0; i < seen.size(); ++i) if (seen[i] == sym) return true;
         return false;
     };
     switch (en->env_kind) {
@@ -203,7 +205,8 @@ void env_collect_bindings(SCM env_scm, std::vector<std::pair<SCM, SCM>>& out, st
                 SCM cell = cdr(entry);
                 if (!has_seen(sym)) {
                     seen.push_back(sym);
-                    out.emplace_back(sym, cdr(cell));
+                    out.push_back(sym);
+                    out.push_back(cdr(cell));
                 }
                 p = cdr(p);
             }
@@ -223,13 +226,16 @@ void env_collect_bindings(SCM env_scm, std::vector<std::pair<SCM, SCM>>& out, st
         break;
     }
     case EnvKind::Export: {
-        std::vector<std::pair<SCM, SCM>> sub_out;
-        std::vector<SCM> sub_seen;
+        ScmRootVec sub_out(vm().heap());
+        ScmRootVec sub_seen(vm().heap());
         env_collect_bindings(en->local, sub_out, sub_seen);
-        for (auto& [sym, val] : sub_out) {
+        for (size_t i = 0; i + 1 < sub_out.size(); i += 2) {
+            SCM sym = sub_out[i];
+            SCM val = sub_out[i + 1];
             if (!has_seen(sym) && export_allows(en->imported, sym)) {
                 seen.push_back(sym);
-                out.emplace_back(sym, val);
+                out.push_back(sym);
+                out.push_back(val);
             }
         }
         break;
@@ -238,12 +244,12 @@ void env_collect_bindings(SCM env_scm, std::vector<std::pair<SCM, SCM>>& out, st
 }
 
 SCM env_fold_op(SCM env_scm, SCM proc, SCM init) {
-    std::vector<std::pair<SCM, SCM>> bindings;
-    std::vector<SCM> seen;
+    ScmRootVec bindings(vm().heap());
+    ScmRootVec seen(vm().heap());
     env_collect_bindings(env_scm, bindings, seen);
     SCM acc = init;
-    for (auto& [sym, val] : bindings) {
-        acc = vm().call3(proc, sym, val, acc);
+    for (size_t i = 0; i + 1 < bindings.size(); i += 2) {
+        acc = vm().call3(proc, bindings[i], bindings[i + 1], acc);
     }
     return acc;
 }
@@ -432,6 +438,16 @@ void VM::init_environments() {
     def_doc("import-environment-set-imports!", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_environment(a[0]) || as_obj<EnvironmentObj>(a[0])->env_kind != EnvKind::Import) {
             wrong_type_arg("import-environment-set-imports!", 1, a[0], "import-environment");
+        }
+        SCM check = a[1];
+        while (is_pair(check)) {
+            if (!is_environment(car(check))) {
+                wrong_type_arg("import-environment-set-imports!", 2, a[1], "list of environments");
+            }
+            check = cdr(check);
+        }
+        if (!check.is_null()) {
+            wrong_type_arg("import-environment-set-imports!", 2, a[1], "list of environments");
         }
         auto* en = as_obj<EnvironmentObj>(a[0]);
         SCM old = en->child_obs_2;

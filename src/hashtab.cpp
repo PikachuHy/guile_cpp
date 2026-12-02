@@ -402,18 +402,25 @@ void VM::init_hashtab() {
         ++ht->count;
         if (ht->count > ht->buckets.size() * 9 / 10) {
             size_t new_n = next_prime_bucket_size(ht->buckets.size() + 1);
-            std::vector<SCM> old_buckets;
-            old_buckets.swap(ht->buckets);
-            ht->buckets.assign(new_n, SCM_EOL);
-            for (SCM b : old_buckets) {
+            // Snapshot entries into GC-rooted ScmRootVec and build new buckets off to the side
+            // so GC or exceptions inside the user hash procedure cannot corrupt or drop entries.
+            ScmRootVec entries(heap_);
+            for (SCM b : ht->buckets) {
                 for (SCM p = b; is_pair(p); p = cdr(p)) {
                     SCM e = car(p);
-                    if (!is_pair(e)) continue;
-                    SCM ni = call2(a[0], car(e), make_uinteger(new_n));
-                    size_t nidx = static_cast<size_t>(scm_to_uint64(ni, "hashx-set!", 1) % new_n);
-                    ht->buckets[nidx] = cons(e, ht->buckets[nidx]);
+                    if (is_pair(e)) entries.push_back(e);
                 }
             }
+            ScmRootVec new_buckets(heap_);
+            for (size_t bi = 0; bi < new_n; ++bi) new_buckets.push_back(SCM_EOL);
+            for (size_t i = 0; i < entries.size(); ++i) {
+                SCM e = entries[i];
+                SCM ni = call2(a[0], car(e), make_uinteger(new_n));
+                size_t nidx = static_cast<size_t>(scm_to_uint64(ni, "hashx-set!", 1) % new_n);
+                new_buckets[nidx] = cons(e, new_buckets[nidx]);
+            }
+            ht->buckets.resize(new_n);
+            for (size_t bi = 0; bi < new_n; ++bi) ht->buckets[bi] = new_buckets[bi];
         }
         return a[4];
     });
@@ -439,71 +446,11 @@ void VM::init_hashtab() {
         return SCM_BOOL_F;
     });
 
-    define_proc("hash-fold", 3, 0, false, [this](const SCM* a, size_t) -> SCM {
-        // (hash-fold proc init table)
-        if (!is_hashtable(a[2])) wrong_type_arg("hash-fold", 3, a[2], "hash table");
-        auto* ht = as_obj<HashTableObj>(a[2]);
-        SCM acc = a[1];
-        // Snapshot entries so mutation during fold doesn't crash
-        ScmRootVec entries(heap_);
-        for (SCM b : ht->buckets) {
-            SCM cur = b;
-            while (is_pair(cur)) {
-                entries.push_back(car(cur));
-                cur = cdr(cur);
-            }
-        }
-        for (size_t i = 0; i < entries.size(); ++i) {
-            SCM e = entries[i];
-            if (is_pair(e)) acc = call3(a[0], car(e), cdr(e), acc);
-        }
-        return acc;
-    });
-
-    define_proc("hash-for-each", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_hashtable(a[1])) wrong_type_arg("hash-for-each", 2, a[1], "hash table");
-        auto* ht = as_obj<HashTableObj>(a[1]);
-        ScmRootVec entries(heap_);
-        for (SCM b : ht->buckets) {
-            SCM cur = b;
-            while (is_pair(cur)) { entries.push_back(car(cur)); cur = cdr(cur); }
-        }
-        for (size_t i = 0; i < entries.size(); ++i) {
-            SCM e = entries[i];
-            if (is_pair(e)) call2(a[0], car(e), cdr(e));
-        }
-        return SCM_UNSPECIFIED;
-    });
-
-    define_proc("hash-for-each-handle", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_hashtable(a[1])) wrong_type_arg("hash-for-each-handle", 2, a[1], "hash table");
-        auto* ht = as_obj<HashTableObj>(a[1]);
-        ScmRootVec entries(heap_);
-        for (SCM b : ht->buckets) {
-            SCM cur = b;
-            while (is_pair(cur)) { entries.push_back(car(cur)); cur = cdr(cur); }
-        }
-        for (size_t i = 0; i < entries.size(); ++i) {
-            call1(a[0], entries[i]);
-        }
-        return SCM_UNSPECIFIED;
-    });
-
-    define_proc("hash-map->list", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_hashtable(a[1])) wrong_type_arg("hash-map->list", 2, a[1], "hash table");
-        auto* ht = as_obj<HashTableObj>(a[1]);
-        ScmRootVec entries(heap_);
-        for (SCM b : ht->buckets) {
-            SCM cur = b;
-            while (is_pair(cur)) { entries.push_back(car(cur)); cur = cdr(cur); }
-        }
-        SCM res = SCM_EOL;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            SCM e = entries[i];
-            if (is_pair(e)) res = cons(call2(a[0], car(e), cdr(e)), res);
-        }
-        return res;
-    });
+    auto noop_ht = [](const SCM*, size_t) -> SCM { return SCM_UNSPECIFIED; };
+    define_proc("hash-fold", 3, 0, false, noop_ht, SpecialSubr::HashFold);
+    define_proc("hash-for-each", 2, 0, false, noop_ht, SpecialSubr::HashForEach);
+    define_proc("hash-for-each-handle", 2, 0, false, noop_ht, SpecialSubr::HashForEachHandle);
+    define_proc("hash-map->list", 2, 0, false, noop_ht, SpecialSubr::HashMapToList);
 
     define_proc("hash-clear!", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_hashtable(a[0])) wrong_type_arg("hash-clear!", 1, a[0], "hash table");

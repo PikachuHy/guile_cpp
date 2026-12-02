@@ -58,6 +58,7 @@ int name_to_char(std::string_view name) {
         for (char c : name) {
             if (c < '0' || c > '7') { all_oct = false; break; }
             val = val * 8 + (c - '0');
+            if (val > 255) return -1;
         }
         if (all_oct && val <= 255) return val;
     }

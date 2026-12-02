@@ -265,9 +265,10 @@ SCM read_sharp(PortObj* p, SCM port_scm) {
     case '(': {
         long sl = p->line, sc = p->column;
         SCM lst = read_list(p, port_scm, ')', sl, sc);
-        std::vector<SCM> elts;
+        ScmRootVec elts(vm().heap());
         while (is_pair(lst)) { elts.push_back(car(lst)); lst = cdr(lst); }
-        return vm().heap().alloc_scm<VectorObj>(std::move(elts));
+        if (!lst.is_null()) read_error(p, "illegal dot in vector");
+        return vm().heap().alloc_scm<VectorObj>(std::move(elts.vec));
     }
     case ':': {
         // Keyword #:name
@@ -311,16 +312,26 @@ SCM read_sharp(PortObj* p, SCM port_scm) {
         }
         return vm().make_symbol(sym);
     }
-    case '\'':
-        return vm().list2(vm().sym_syntax, read_expr(p, port_scm));
-    case '`':
-        return vm().list2(vm().sym_quasisyntax, read_expr(p, port_scm));
+    case '\'': {
+        SCM d = read_expr(p, port_scm);
+        if (d.is_eof()) read_error(p, "end of file");
+        return vm().list2(vm().sym_syntax, d);
+    }
+    case '`': {
+        SCM d = read_expr(p, port_scm);
+        if (d.is_eof()) read_error(p, "end of file");
+        return vm().list2(vm().sym_quasisyntax, d);
+    }
     case ',': {
         if (port_peekc(p) == '@') {
             port_getc(p);
-            return vm().list2(vm().sym_unsyntax_splicing, read_expr(p, port_scm));
+            SCM d = read_expr(p, port_scm);
+            if (d.is_eof()) read_error(p, "end of file");
+            return vm().list2(vm().sym_unsyntax_splicing, d);
         }
-        return vm().list2(vm().sym_unsyntax, read_expr(p, port_scm));
+        SCM d = read_expr(p, port_scm);
+        if (d.is_eof()) read_error(p, "end of file");
+        return vm().list2(vm().sym_unsyntax, d);
     }
     case 'b': case 'B':
     case 'o': case 'O':
@@ -360,28 +371,55 @@ SCM read_sharp(PortObj* p, SCM port_scm) {
     case '0': case '1': case '2': case '3': case '4':
     case '5': case '6': case '7': case '8': case '9': {
         // Array syntax #2((1 2) (3 4)) or #2u8(...) or #2u32@2@7((1 2) (3 4)) or #0(x)
+        auto parse_i64 = [&](std::string_view sv, const char* err_msg) -> int64_t {
+            if (sv.empty()) read_error(p, err_msg);
+            size_t k = 0;
+            bool neg = false;
+            if (sv[0] == '+' || sv[0] == '-') {
+                neg = (sv[0] == '-');
+                k = 1;
+            }
+            if (k >= sv.size()) read_error(p, err_msg);
+            uint64_t acc = 0;
+            uint64_t limit = neg ? (static_cast<uint64_t>(INT64_MAX) + 1ULL) : static_cast<uint64_t>(INT64_MAX);
+            for (; k < sv.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(sv[k]))) read_error(p, err_msg);
+                uint64_t d = static_cast<uint64_t>(sv[k] - '0');
+                if (acc > (limit - d) / 10ULL) read_error(p, err_msg);
+                acc = acc * 10ULL + d;
+            }
+            if (neg) {
+                if (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL) return INT64_MIN;
+                return -static_cast<int64_t>(acc);
+            }
+            return static_cast<int64_t>(acc);
+        };
         std::string tok;
         tok.push_back(static_cast<char>(c));
         tok += read_token(p);
         size_t pos = 0;
         while (pos < tok.size() && std::isdigit(static_cast<unsigned char>(tok[pos]))) ++pos;
-        int rank = std::stoi(tok.substr(0, pos));
+        int64_t rank = parse_i64(std::string_view(tok).substr(0, pos), "invalid array rank");
+        if (rank < 0 || rank > 1000) read_error(p, "invalid array rank");
         std::string rest = tok.substr(pos);
         // Split optional @lbnd and :len suffixes
         std::vector<int64_t> lbnds;
+        std::vector<int64_t> lens;
+        bool has_explicit_len = false;
         size_t spec_pos = rest.find_first_of("@:");
         std::string tag = (spec_pos == std::string::npos) ? rest : rest.substr(0, spec_pos);
         if (spec_pos != std::string::npos) {
             size_t i = spec_pos;
-            while (i < rest.size() && (rest[i] == '@' || rest[i] == ':')) {
+            while (i < rest.size()) {
+                if (rest[i] != '@' && rest[i] != ':') read_error(p, "invalid array dimension syntax");
                 int64_t lb = 0;
+                int64_t len = -1;
                 if (rest[i] == '@') {
                     ++i;
                     size_t j = i;
                     if (j < rest.size() && (rest[j] == '+' || rest[j] == '-')) ++j;
                     while (j < rest.size() && std::isdigit(static_cast<unsigned char>(rest[j]))) ++j;
-                    if (j == i) read_error(p, "invalid array lower bound");
-                    lb = std::stoll(rest.substr(i, j - i));
+                    lb = parse_i64(std::string_view(rest).substr(i, j - i), "invalid array lower bound");
                     i = j;
                 }
                 if (i < rest.size() && rest[i] == ':') {
@@ -389,41 +427,55 @@ SCM read_sharp(PortObj* p, SCM port_scm) {
                     size_t j = i;
                     if (j < rest.size() && (rest[j] == '+' || rest[j] == '-')) ++j;
                     while (j < rest.size() && std::isdigit(static_cast<unsigned char>(rest[j]))) ++j;
-                    if (j == i) read_error(p, "invalid array length");
-                    int64_t len = std::stoll(rest.substr(i, j - i));
+                    len = parse_i64(std::string_view(rest).substr(i, j - i), "invalid array length");
                     if (len < 0) read_error(p, "array length must be non-negative");
+                    has_explicit_len = true;
                     i = j;
                 }
                 lbnds.push_back(lb);
+                lens.push_back(len);
             }
         }
         SCM body = read_expr(p, port_scm);
+        if (body.is_eof()) read_error(p, "end of file");
         SCM type_sym = tag.empty() ? SCM_BOOL_T : vm().make_symbol(tag);
         // Delegate to list->typed-array
         SCM var = vm().lookup("list->typed-array");
         if (is_variable(var) && !as_obj<VariableObj>(var)->value.is_undefined()) {
-            SCM arr = vm().call3(as_obj<VariableObj>(var)->value, type_sym, vm().make_integer(rank), body);
-            if (!lbnds.empty()) {
-                if (is_array(arr)) {
-                    auto* ar = as_obj<ArrayObj>(arr);
-                    for (size_t d = 0; d < lbnds.size() && d < ar->dims.size(); ++d) {
-                        int64_t len = ar->dims[d].ubnd - ar->dims[d].lbnd + 1;
-                        ar->dims[d].lbnd = lbnds[d];
-                        ar->dims[d].ubnd = lbnds[d] + len - 1;
-                    }
-                } else if (rank == 1 && (is_vector(arr) || is_uniform_vector(arr) || is_bitvector(arr) || is_string(arr))) {
-                    auto* ar = vm().heap().alloc<ArrayObj>();
-                    ar->base_vec = arr;
-                    ar->base_offset = 0;
-                    size_t len = is_vector(arr) ? as_obj<VectorObj>(arr)->elts.size()
-                               : is_uniform_vector(arr) ? as_obj<UniformVectorObj>(arr)->length
-                               : is_bitvector(arr) ? as_obj<BitVectorObj>(arr)->length
-                               : as_obj<StringObj>(arr)->len;
-                    ar->dims.push_back({lbnds[0], lbnds[0] + static_cast<int64_t>(len) - 1, 1});
-                    arr = SCM::from_obj(ar);
+            if (rank == 0) {
+                if (!is_pair(body) || !cdr(body).is_null()) {
+                    read_error(p, "rank-0 array expects single element in parentheses");
                 }
+                return vm().call3(as_obj<VariableObj>(var)->value, type_sym, vm().make_integer(0), car(body));
             }
-            return arr;
+            if (!lbnds.empty() || has_explicit_len) {
+                // Build explicit shape list from @lbnd / :len and body-inferred lengths
+                SCM cur = body;
+                bool cur_empty = false;
+                SCM rev_shape = SCM_EOL;
+                for (int64_t d = 0; d < rank; ++d) {
+                    int64_t lb = (static_cast<size_t>(d) < lbnds.size()) ? lbnds[static_cast<size_t>(d)] : 0;
+                    int64_t len = (static_cast<size_t>(d) < lens.size()) ? lens[static_cast<size_t>(d)] : -1;
+                    if (len < 0) {
+                        if (cur_empty) {
+                            len = 0;
+                        } else {
+                            int64_t bl = scm_ilength(cur);
+                            if (bl < 0) read_error(p, "malformed array body");
+                            len = bl;
+                        }
+                    }
+                    if (len == 0) cur_empty = true;
+                    else if (!cur_empty) cur = is_pair(cur) ? car(cur) : SCM_EOL;
+                    SCM dim_spec = (lb == 0)
+                        ? vm().make_integer(len)
+                        : vm().list2(vm().make_integer(lb), vm().make_integer(lb + len - 1));
+                    rev_shape = vm().cons(dim_spec, rev_shape);
+                }
+                SCM shape = scm_reverse_x(rev_shape);
+                return vm().call3(as_obj<VariableObj>(var)->value, type_sym, shape, body);
+            }
+            return vm().call3(as_obj<VariableObj>(var)->value, type_sym, vm().make_integer(rank), body);
         }
         read_error(p, "array reader not initialized");
     }
@@ -432,7 +484,16 @@ SCM read_sharp(PortObj* p, SCM port_scm) {
     }
 }
 
+static thread_local int g_read_depth = 0;
+
 SCM read_expr(PortObj* p, SCM port_scm) {
+    struct ReadDepthGuard {
+        ReadDepthGuard() noexcept { ++g_read_depth; }
+        ~ReadDepthGuard() noexcept { --g_read_depth; }
+    } depth_guard;
+    if (g_read_depth > 2048) {
+        read_error(p, "nesting too deep");
+    }
     skip_whitespace_and_comments(p);
     long start_line = p->line;
     long start_col = p->column;

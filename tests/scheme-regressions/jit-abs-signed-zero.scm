@@ -1,0 +1,11 @@
+(define (absolute x) (abs x))
+(define (store-and-absolute cell x)
+  (vector-set! cell 0 x)
+  (abs x))
+(define cell (vector 0))
+(do ((i 0 (+ i 1))) ((= i 40))
+  (absolute i)
+  (store-and-absolute cell i))
+;; A reciprocal makes the sign of zero observable.
+(write (negative? (/ 1.0 (absolute -0.0)))) (newline)
+(write (negative? (/ 1.0 (store-and-absolute cell -0.0)))) (newline)

@@ -1,0 +1,15 @@
+(use-modules (oop goops))
+(define-class <sample> ())
+(define sample (make <sample>))
+(define-method (+ (x <sample>) (n <integer>)) (+ 100 n))
+(define-method (+ (n <integer>) (x <sample>)) x)
+(define-method (* (x <sample>) (n <integer>)) (* 10 n))
+(define-method (* (n <integer>) (x <sample>)) x)
+
+;; Each step dispatches on the accumulator produced by the previous step.
+(define (check thunk)
+  (write (catch #t thunk (lambda (key . args) key))) (newline))
+(check (lambda () (+ sample 1 2)))
+(check (lambda () (+ 0 sample 3)))
+(check (lambda () (* sample 2 3)))
+(check (lambda () (* 1 sample 3)))

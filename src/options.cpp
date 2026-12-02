@@ -193,7 +193,7 @@ void VM::init_options() {
     define_proc("add-feature!", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         SCM cur = as_obj<VariableObj>(features_var)->value;
         if (scm_memq(a[0], cur).is_false()) {
-            as_obj<VariableObj>(features_var)->value = cons(a[0], cur);
+            set_variable_value(as_obj<VariableObj>(features_var), cons(a[0], cur));
         }
         return SCM_UNSPECIFIED;
     });
@@ -235,6 +235,7 @@ void VM::init_options() {
     // GC primitives
     define_proc("gc", 0, 0, false, [this](const SCM*, size_t) -> SCM {
         heap_.collect();
+        check_pending_signals();
         return SCM_UNSPECIFIED;
     });
     define_proc("gc-stats", 0, 0, false, [this](const SCM*, size_t) -> SCM {
@@ -266,8 +267,11 @@ void VM::init_options() {
             }
             counts[nm]++;
         }
-        if (heap_.pair_live() > 0) counts["pair"] += heap_.pair_live();
-        if (heap_.closure_live() > 0) counts["closure"] += heap_.closure_live();
+        size_t bp = 0, bc = 0, br = 0;
+        heap_.count_bump_live(bp, bc, br);
+        if (bp > 0) counts["pair"] += bp;
+        if (bc + heap_.closure_live() > 0) counts["closure"] += bc + heap_.closure_live();
+        if (br > 0) counts["real"] += br;
         if (heap_.var_live() > 0) counts["variable"] += heap_.var_live();
         if (heap_.eval_closure_live() > 0) counts["eval-closure"] += heap_.eval_closure_live();
         SCM r = SCM_EOL;

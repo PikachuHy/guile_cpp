@@ -101,7 +101,13 @@ SCM scm_list_copy(SCM lst) {
     SCM head = vm().cons(car(lst), SCM_EOL);
     SCM tail = head;
     SCM cur = cdr(lst);
+    SCM slow = lst;
+    size_t step = 0;
     while (is_pair(cur)) {
+        if (++step > 0 && cur == slow) {
+            vm().wrong_type_arg("list-copy", 1, lst, "finite list");
+        }
+        if ((step & 1) == 0) slow = cdr(slow);
         SCM n = vm().cons(car(cur), SCM_EOL);
         set_cdr(tail, n);
         tail = n;
@@ -112,48 +118,57 @@ SCM scm_list_copy(SCM lst) {
 }
 
 SCM scm_assq(SCM key, SCM alist) {
-    SCM cur = alist;
+    SCM cur = alist, slow = alist;
+    size_t step = 0;
     while (is_pair(cur)) {
         SCM entry = car(cur);
         if (!is_pair(entry)) vm().wrong_type_arg("assq", 2, alist, "association list");
         if (car(entry) == key) return entry;
         cur = cdr(cur);
+        if (++step > 0 && cur == slow) vm().wrong_type_arg("assq", 2, alist, "association list");
+        if ((step & 1) == 0) slow = cdr(slow);
     }
     if (!cur.is_null()) vm().wrong_type_arg("assq", 2, alist, "association list");
     return SCM_BOOL_F;
 }
 
 SCM scm_assv(SCM key, SCM alist) {
-    SCM cur = alist;
+    SCM cur = alist, slow = alist;
+    size_t step = 0;
     while (is_pair(cur)) {
         SCM entry = car(cur);
         if (!is_pair(entry)) vm().wrong_type_arg("assv", 2, alist, "association list");
         if (scm_eqv(car(entry), key)) return entry;
         cur = cdr(cur);
+        if (++step > 0 && cur == slow) vm().wrong_type_arg("assv", 2, alist, "association list");
+        if ((step & 1) == 0) slow = cdr(slow);
     }
     if (!cur.is_null()) vm().wrong_type_arg("assv", 2, alist, "association list");
     return SCM_BOOL_F;
 }
 
 SCM scm_assoc(SCM key, SCM alist) {
-    SCM cur = alist;
+    SCM cur = alist, slow = alist;
+    size_t step = 0;
     while (is_pair(cur)) {
         SCM entry = car(cur);
         if (!is_pair(entry)) vm().wrong_type_arg("assoc", 2, alist, "association list");
         if (scm_equal(car(entry), key)) return entry;
         cur = cdr(cur);
+        if (++step > 0 && cur == slow) vm().wrong_type_arg("assoc", 2, alist, "association list");
+        if ((step & 1) == 0) slow = cdr(slow);
     }
     if (!cur.is_null()) vm().wrong_type_arg("assoc", 2, alist, "association list");
     return SCM_BOOL_F;
 }
 
 SCM scm_memq(SCM key, SCM lst) {
+    if (scm_ilength(lst) < 0) vm().wrong_type_arg("memq", 2, lst, "proper list");
     SCM cur = lst;
     while (is_pair(cur)) {
         if (car(cur) == key) return cur;
         cur = cdr(cur);
     }
-    if (!cur.is_null()) vm().wrong_type_arg("memq", 2, lst, "proper list");
     return SCM_BOOL_F;
 }
 
@@ -498,12 +513,17 @@ void VM::init_list() {
     // Membership
     auto make_mem = [this](const char* name, bool sloppy, auto pred) {
         define_proc(name, 2, 0, false, [this, name, sloppy, pred](const SCM* args, size_t) -> SCM {
-            SCM cur = args[1];
+            if (!sloppy && scm_ilength(args[1]) < 0) wrong_type_arg(name, 2, args[1], "proper list");
+            SCM cur = args[1], slow = args[1];
+            size_t step = 0;
             while (is_pair(cur)) {
                 if (pred(car(cur), args[0])) return cur;
                 cur = cdr(cur);
+                if (sloppy) {
+                    if (++step > 0 && cur == slow) return SCM_BOOL_F;
+                    if ((step & 1) == 0) slow = cdr(slow);
+                }
             }
-            if (!sloppy && !cur.is_null()) wrong_type_arg(name, 2, args[1], "proper list");
             return SCM_BOOL_F;
         });
     };
@@ -519,6 +539,7 @@ void VM::init_list() {
         define_proc(name, 2, 0, false, [this, name, destructive, only_one, pred](const SCM* args, size_t) -> SCM {
             SCM item = args[0];
             SCM lst = args[1];
+            if (scm_ilength(lst) < 0) wrong_type_arg(name, 2, lst, "proper list");
             if (!destructive) {
                 SCM head = SCM_EOL, tail = SCM_EOL;
                 SCM cur = lst;
@@ -533,7 +554,6 @@ void VM::init_list() {
                     }
                     cur = cdr(cur);
                 }
-                if (!cur.is_null()) wrong_type_arg(name, 2, lst, "proper list");
                 return head;
             } else {
                 SCM cur = lst;
@@ -553,7 +573,6 @@ void VM::init_list() {
                     }
                     cur = nxt;
                 }
-                if (!cur.is_null()) wrong_type_arg(name, 2, lst, "proper list");
                 return head;
             }
         });
@@ -575,7 +594,8 @@ void VM::init_list() {
 
     auto make_ass = [this](const char* name, bool sloppy, auto pred) {
         define_proc(name, 2, 0, false, [this, name, sloppy, pred](const SCM* args, size_t) -> SCM {
-            SCM cur = args[1];
+            SCM cur = args[1], slow = args[1];
+            size_t step = 0;
             while (is_pair(cur)) {
                 SCM entry = car(cur);
                 if (is_pair(entry)) {
@@ -584,6 +604,11 @@ void VM::init_list() {
                     wrong_type_arg(name, 2, args[1], "association list");
                 }
                 cur = cdr(cur);
+                if (++step > 0 && cur == slow) {
+                    if (!sloppy) wrong_type_arg(name, 2, args[1], "association list");
+                    return SCM_BOOL_F;
+                }
+                if ((step & 1) == 0) slow = cdr(slow);
             }
             if (!sloppy && !cur.is_null()) wrong_type_arg(name, 2, args[1], "association list");
             return SCM_BOOL_F;
@@ -639,6 +664,7 @@ void VM::init_list() {
 
     // Core filter / filter! (re-exported by srfi-1)
     define_proc("filter", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (scm_ilength(a[1]) < 0) wrong_type_arg("filter", 2, a[1], "proper list");
         SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
         while (is_pair(cur)) {
             if (call1(a[0], car(cur)).is_true()) {
@@ -648,10 +674,10 @@ void VM::init_list() {
             }
             cur = cdr(cur);
         }
-        if (!cur.is_null()) wrong_type_arg("filter", 2, a[1], "proper list");
         return head;
     });
     define_proc("filter!", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (scm_ilength(a[1]) < 0) wrong_type_arg("filter!", 2, a[1], "proper list");
         SCM head = SCM_EOL, prev = SCM_EOL, cur = a[1];
         while (is_pair(cur)) {
             SCM nxt = cdr(cur);
@@ -663,7 +689,6 @@ void VM::init_list() {
             }
             cur = nxt;
         }
-        if (!cur.is_null()) wrong_type_arg("filter!", 2, a[1], "proper list");
         return head;
     });
 }

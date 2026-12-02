@@ -124,6 +124,7 @@ struct SmallIntView {
 class BigInt {
 public:
     static constexpr uint32_t INLINE_CAP = 4; // 4 x 64-bit = 256 bits inline
+    static constexpr size_t MAX_LIMBS = (1ULL << 27); // 128M limbs (~1 GiB), safely < UINT32_MAX
 
 private:
     uint64_t* ptr_ = inline_;
@@ -201,7 +202,13 @@ public:
     BigInt& operator=(const BigInt& o) {
         if (this == &o) return *this;
         if (o.size_ > cap_) {
-            if (is_heap()) pool_free(ptr_, cap_);
+            if (is_heap()) {
+                pool_free(ptr_, cap_);
+                ptr_ = inline_;
+                cap_ = INLINE_CAP;
+                size_ = 0;
+                neg_ = false;
+            }
             ptr_ = pool_alloc(o.size_, cap_);
         }
         size_ = o.size_;
@@ -259,7 +266,13 @@ public:
     // Allocate exact uninitialized space (discarding old contents)
     uint64_t* alloc_uninit(size_t n) {
         if (n > cap_) {
-            if (is_heap()) pool_free(ptr_, cap_);
+            if (is_heap()) {
+                pool_free(ptr_, cap_);
+                ptr_ = inline_;
+                cap_ = INLINE_CAP;
+                size_ = 0;
+                neg_ = false;
+            }
             ptr_ = pool_alloc(n, cap_);
         }
         size_ = static_cast<uint32_t>(n);

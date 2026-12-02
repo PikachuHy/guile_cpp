@@ -1,0 +1,16 @@
+(use-modules (oop goops))
+
+(define-class <sample> ())
+(define-method (+ (x <sample>))
+  (set! - (lambda (a b) 77))
+  0)
+(define (caller cell x n)
+  (vector-set! cell 0 0)
+  (+ x)
+  (- n 1))
+
+(define cell (vector 0))
+(do ((i 0 (+ i 1))) ((= i 40))
+  (caller cell 0 5))
+(write (caller cell (make <sample>) 5)) (newline)
+(write (- 5 1)) (newline)

@@ -2,8 +2,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <climits>
 #include <fcntl.h>
 #include <cerrno>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 namespace guile {
 
@@ -12,6 +16,59 @@ static bool file_is_regular_readable(const std::string& path) {
     if (::stat(path.c_str(), &st) != 0) return false;
     if (!S_ISREG(st.st_mode)) return false;
     return ::access(path.c_str(), R_OK) == 0;
+}
+
+static std::string current_executable_dir() {
+    std::string exe_path;
+#ifdef __APPLE__
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            char resolved[PATH_MAX];
+            if (::realpath(buf.c_str(), resolved)) exe_path = resolved;
+            else exe_path = buf.c_str();
+        }
+    }
+#elif defined(__linux__)
+    char buf[PATH_MAX];
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        exe_path = buf;
+    }
+#endif
+    auto slash = exe_path.rfind('/');
+    if (slash == std::string::npos) return {};
+    return exe_path.substr(0, slash);
+}
+
+struct ResolvedGuileDirs {
+    std::string library_dir;
+    std::string pkgdata_dir;
+    std::string site_dir;
+};
+
+static ResolvedGuileDirs resolve_guile_dirs() {
+    std::string exe_dir = current_executable_dir();
+    if (!exe_dir.empty()) {
+        // Relocated install layout (<prefix>/bin/guile -> <prefix>/share/guile/1.8)
+        // or in-tree build layout (<repo>/build/guile -> <repo>/share/guile/1.8)
+        std::string parent_share = exe_dir + "/../share/guile";
+        if (file_is_regular_readable(parent_share + "/1.8/ice-9/boot-9.scm")) {
+            char resolved[PATH_MAX];
+            std::string base = ::realpath(parent_share.c_str(), resolved) ? std::string(resolved) : parent_share;
+            return {base + "/1.8", base, base + "/site"};
+        }
+        std::string local_share = exe_dir + "/share/guile";
+        if (file_is_regular_readable(local_share + "/1.8/ice-9/boot-9.scm")) {
+            char resolved[PATH_MAX];
+            std::string base = ::realpath(local_share.c_str(), resolved) ? std::string(resolved) : local_share;
+            return {base + "/1.8", base, base + "/site"};
+        }
+    }
+    return {GUILE_CPP_LIBRARY_DIR, GUILE_CPP_PKGDATA_DIR, GUILE_CPP_SITE_DIR};
 }
 
 SCM VM::search_load_path(const std::string& filename) {
@@ -94,11 +151,12 @@ SCM VM::primitive_load_path(const std::string& filename) {
 }
 
 void VM::init_load_path() {
+    auto dirs = resolve_guile_dirs();
     SCM path = SCM_EOL;
     // Standard directories: site-dir, pkgdata-dir, library-dir
-    path = cons(make_string(GUILE_CPP_SITE_DIR), path);
-    path = cons(make_string(GUILE_CPP_PKGDATA_DIR), path);
-    path = cons(make_string(GUILE_CPP_LIBRARY_DIR), path);
+    path = cons(make_string(dirs.site_dir), path);
+    path = cons(make_string(dirs.pkgdata_dir), path);
+    path = cons(make_string(dirs.library_dir), path);
 
     const char* env_lp = std::getenv("GUILE_LOAD_PATH");
     if (env_lp && *env_lp) {
@@ -118,7 +176,7 @@ void VM::init_load_path() {
             path = cons(make_string(parts[i - 1]), path);
         }
     }
-    as_obj<VariableObj>(load_path_var)->value = path;
+    set_variable_value(as_obj<VariableObj>(load_path_var), path);
 }
 
 void VM::load_startup_files() {
@@ -135,13 +193,13 @@ void VM::init_load() {
     load_verbosely_var = define("%load-verbosely", SCM_BOOL_F);
 
     define_proc("%package-data-dir", 0, 0, false, [this](const SCM*, size_t) -> SCM {
-        return make_string(GUILE_CPP_PKGDATA_DIR);
+        return make_string(resolve_guile_dirs().pkgdata_dir);
     });
     define_proc("%library-dir", 0, 0, false, [this](const SCM*, size_t) -> SCM {
-        return make_string(GUILE_CPP_LIBRARY_DIR);
+        return make_string(resolve_guile_dirs().library_dir);
     });
     define_proc("%site-dir", 0, 0, false, [this](const SCM*, size_t) -> SCM {
-        return make_string(GUILE_CPP_SITE_DIR);
+        return make_string(resolve_guile_dirs().site_dir);
     });
 
     define_proc("parse-path", 1, 1, false, [this](const SCM* a, size_t nargs) -> SCM {

@@ -13,7 +13,11 @@ namespace guile {
 namespace {
 
 int port_or_fd(SCM x, const char* subr, int pos) {
-    if (is_port(x)) return as_obj<PortObj>(x)->fd;
+    if (is_port(x)) {
+        auto* p = as_obj<PortObj>(x);
+        if (p->closed || p->fd < 0) vm().wrong_type_arg(subr, pos, x, "open file port");
+        return p->fd;
+    }
     return static_cast<int>(scm_to_int64(x, subr, pos));
 }
 
@@ -289,7 +293,13 @@ void VM::init_socket() {
         int fd = port_or_fd(a[0], "accept", 1);
         struct sockaddr_storage ss{};
         socklen_t len = sizeof(ss);
-        int nfd = ::accept(fd, reinterpret_cast<struct sockaddr*>(&ss), &len);
+        int nfd;
+        while (true) {
+            len = sizeof(ss);
+            nfd = ::accept(fd, reinterpret_cast<struct sockaddr*>(&ss), &len);
+            if (nfd < 0 && errno == EINTR) { check_pending_signals(); continue; }
+            break;
+        }
         if (nfd < 0) syserror("accept", errno);
         return cons(make_file_port(nfd, "socket", "r+0", true),
                     sockaddr_to_scm(reinterpret_cast<const struct sockaddr*>(&ss), len));
@@ -302,7 +312,11 @@ void VM::init_socket() {
         while (is_pair(rest)) { addr_args.push_back(car(rest)); rest = cdr(rest); }
         struct sockaddr_storage ss{};
         socklen_t len = fill_sockaddr(addr_args.data(), addr_args.size(), &ss, "connect");
-        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&ss), len) != 0) syserror("connect", errno);
+        while (true) {
+            if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&ss), len) == 0) break;
+            if (errno == EINTR) { check_pending_signals(); continue; }
+            syserror("connect", errno);
+        }
         return SCM_UNSPECIFIED;
     });
     define_proc("sendto", 3, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
@@ -321,9 +335,70 @@ void VM::init_socket() {
         }
         struct sockaddr_storage ss{};
         socklen_t len = fill_sockaddr(addr_args.data(), addr_args.size(), &ss, "sendto");
-        ssize_t n = ::sendto(fd, sv.data(), sv.size(), flags, reinterpret_cast<const struct sockaddr*>(&ss), len);
+        ssize_t n;
+        while (true) {
+            n = ::sendto(fd, sv.data(), sv.size(), flags, reinterpret_cast<const struct sockaddr*>(&ss), len);
+            if (n < 0 && errno == EINTR) { check_pending_signals(); continue; }
+            break;
+        }
         if (n < 0) syserror("sendto", errno);
         return make_integer(n);
+    });
+    define_proc("recvfrom!", 2, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
+        int fd = port_or_fd(a[0], "recvfrom!", 1);
+        if (!is_string(a[1])) wrong_type_arg("recvfrom!", 2, a[1], "string");
+        auto* so = as_obj<StringObj>(a[1]);
+        if (so->read_only || so->buf->read_only) misc_error("recvfrom!", "string is read-only: ~S", list1(a[1]));
+        int flags = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<int>(scm_to_int64(a[2], "recvfrom!", 3)) : 0;
+        int64_t start = (nargs >= 4 && !a[3].is_undefined()) ? scm_to_int64(a[3], "recvfrom!", 4) : 0;
+        int64_t end = (nargs >= 5 && !a[4].is_undefined()) ? scm_to_int64(a[4], "recvfrom!", 5) : static_cast<int64_t>(so->len);
+        if (start < 0 || end < start || static_cast<size_t>(end) > so->len) out_of_range("recvfrom!", a[3]);
+        struct sockaddr_storage ss{};
+        socklen_t slen = sizeof(ss);
+        ssize_t n;
+        while (true) {
+            slen = sizeof(ss);
+            n = ::recvfrom(fd, so->mutable_data() + start, static_cast<size_t>(end - start), flags,
+                           reinterpret_cast<struct sockaddr*>(&ss), &slen);
+            if (n < 0 && errno == EINTR) { check_pending_signals(); continue; }
+            break;
+        }
+        if (n < 0) syserror("recvfrom!", errno);
+        return cons(make_integer(n), sockaddr_to_scm(reinterpret_cast<const struct sockaddr*>(&ss), slen));
+    });
+    define_proc("setsockopt", 4, 0, false, [this](const SCM* a, size_t) -> SCM {
+        int fd = port_or_fd(a[0], "setsockopt", 1);
+        int level = static_cast<int>(scm_to_int64(a[1], "setsockopt", 2));
+        int optname = static_cast<int>(scm_to_int64(a[2], "setsockopt", 3));
+        if (level == SOL_SOCKET && optname == SO_LINGER) {
+            if (!is_pair(a[3])) wrong_type_arg("setsockopt", 4, a[3], "pair");
+            struct linger l{};
+            SCM on = car(a[3]);
+            if (on.is_false()) l.l_onoff = 0;
+            else if (is_exact_integer(on)) l.l_onoff = scm_num_eq(on, SCM::from_fixnum(0)) ? 0 : 1;
+            else l.l_onoff = 1;
+            l.l_linger = static_cast<int>(scm_to_int64(cdr(a[3]), "setsockopt", 4));
+            if (::setsockopt(fd, level, optname, &l, sizeof(l)) != 0) syserror("setsockopt", errno);
+            return SCM_UNSPECIFIED;
+        }
+        int val = static_cast<int>(scm_to_int64(a[3], "setsockopt", 4));
+        if (::setsockopt(fd, level, optname, &val, sizeof(val)) != 0) syserror("setsockopt", errno);
+        return SCM_UNSPECIFIED;
+    });
+    define_proc("getsockopt", 3, 0, false, [this](const SCM* a, size_t) -> SCM {
+        int fd = port_or_fd(a[0], "getsockopt", 1);
+        int level = static_cast<int>(scm_to_int64(a[1], "getsockopt", 2));
+        int optname = static_cast<int>(scm_to_int64(a[2], "getsockopt", 3));
+        if (level == SOL_SOCKET && optname == SO_LINGER) {
+            struct linger l{};
+            socklen_t len = sizeof(l);
+            if (::getsockopt(fd, level, optname, &l, &len) != 0) syserror("getsockopt", errno);
+            return cons(make_integer(l.l_onoff), make_integer(l.l_linger));
+        }
+        int val = 0;
+        socklen_t len = sizeof(val);
+        if (::getsockopt(fd, level, optname, &val, &len) != 0) syserror("getsockopt", errno);
+        return make_integer(val);
     });
     define_proc("getsockname", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         int fd = port_or_fd(a[0], "getsockname", 1);
@@ -350,7 +425,13 @@ void VM::init_socket() {
         if (!is_string(a[1])) wrong_type_arg("recv!", 2, a[1], "string");
         int flags = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<int>(scm_to_int64(a[2], "recv!", 3)) : 0;
         auto* so = as_obj<StringObj>(a[1]);
-        ssize_t n = ::recv(fd, so->mutable_data(), so->len, flags);
+        if (so->read_only || so->buf->read_only) misc_error("recv!", "string is read-only: ~S", list1(a[1]));
+        ssize_t n;
+        while (true) {
+            n = ::recv(fd, so->mutable_data(), so->len, flags);
+            if (n < 0 && errno == EINTR) { check_pending_signals(); continue; }
+            break;
+        }
         if (n < 0) syserror("recv!", errno);
         return make_integer(n);
     });
@@ -359,7 +440,12 @@ void VM::init_socket() {
         if (!is_string(a[1])) wrong_type_arg("send", 2, a[1], "string");
         int flags = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<int>(scm_to_int64(a[2], "send", 3)) : 0;
         auto sv = as_obj<StringObj>(a[1])->view();
-        ssize_t n = ::send(fd, sv.data(), sv.size(), flags);
+        ssize_t n;
+        while (true) {
+            n = ::send(fd, sv.data(), sv.size(), flags);
+            if (n < 0 && errno == EINTR) { check_pending_signals(); continue; }
+            break;
+        }
         if (n < 0) syserror("send", errno);
         return make_integer(n);
     });

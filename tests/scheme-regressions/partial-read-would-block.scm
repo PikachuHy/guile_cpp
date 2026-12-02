@@ -1,0 +1,17 @@
+(use-modules (ice-9 rw))
+(define ends (pipe))
+(define input (car ends))
+(define buf (make-string 2 #\_))
+(fcntl input F_SETFL (logior (fcntl input F_GETFL) O_NONBLOCK))
+(define (attempt)
+  (write (catch #t
+           (lambda () (let ((n (read-string!/partial buf input)))
+                        (if (eof-object? n) 'eof-object n)))
+           (lambda (key . args) key)))
+  (newline))
+;; With a writer still open, an empty pipe is temporarily unreadable.
+(attempt)
+(write buf) (newline)
+(close-port (cdr ends))
+(attempt)
+(close-port input)

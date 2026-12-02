@@ -12,47 +12,73 @@ static void init_srfi_60_extension() {
         if (z.is_zero()) return v.make_integer(-1);
         return v.make_uinteger(BigInt::scan1(z, 0));
     });
-    v.define_proc("copy-bit", 3, 0, false, [](const SCM* a, size_t) -> SCM {
+    v.define_proc("copy-bit", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
         uint64_t idx = scm_to_uint64(a[0], "copy-bit", 1);
-        bool bit = a[2].is_true();
         uint64_t scratch = 0;
         BigIntView z = scm_to_bigint_view(a[1], scratch, "copy-bit", 2);
-        return scm_from_bigint(bit ? BigInt::setbit(z, static_cast<size_t>(idx))
-                                   : BigInt::clrbit(z, static_cast<size_t>(idx)));
+        if (!a[2].is_bool()) v.wrong_type_arg("copy-bit", 3, a[2], "boolean");
+        bool bit = a[2].is_true();
+        if (idx > 100000000ULL) v.num_overflow("copy-bit");
+        try {
+            return scm_from_bigint(bit ? BigInt::setbit(z, static_cast<size_t>(idx))
+                                       : BigInt::clrbit(z, static_cast<size_t>(idx)));
+        } catch (const std::overflow_error&) {
+            v.num_overflow("copy-bit");
+        } catch (const std::bad_alloc&) {
+            v.num_overflow("copy-bit");
+        }
     });
     v.define_proc("rotate-bit-field", 4, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        uint64_t scratch = 0;
+        (void)scm_to_bigint_view(a[0], scratch, "rotate-bit-field", 1);
         int64_t count = scm_to_int64(a[1], "rotate-bit-field", 2);
         int64_t start = scm_to_int64(a[2], "rotate-bit-field", 3);
         int64_t end = scm_to_int64(a[3], "rotate-bit-field", 4);
         if (start < 0 || end < start) v.out_of_range("rotate-bit-field", a[2]);
         int64_t width = end - start;
+        if (width > 100000000LL) v.num_overflow("rotate-bit-field");
         if (width <= 1) return a[0];
         int64_t r = ((count % width) + width) % width;
         if (r == 0) return a[0];
-        BigInt z = scm_to_bigint(a[0], "rotate-bit-field", 1);
-        std::vector<bool> bits(static_cast<size_t>(width));
-        for (int64_t i = 0; i < width; ++i) {
-            bits[static_cast<size_t>(i)] = BigInt::tstbit(z, static_cast<size_t>(start + i));
+        try {
+            BigInt z = scm_to_bigint(a[0], "rotate-bit-field", 1);
+            std::vector<bool> bits(static_cast<size_t>(width));
+            for (int64_t i = 0; i < width; ++i) {
+                bits[static_cast<size_t>(i)] = BigInt::tstbit(z, static_cast<size_t>(start + i));
+            }
+            for (int64_t i = 0; i < width; ++i) {
+                int64_t src = (i - r + width) % width;
+                if (bits[static_cast<size_t>(src)]) z.setbit_inplace(static_cast<size_t>(start + i));
+                else z.clrbit_inplace(static_cast<size_t>(start + i));
+            }
+            return scm_from_bigint(std::move(z));
+        } catch (const std::overflow_error&) {
+            v.num_overflow("rotate-bit-field");
+        } catch (const std::bad_alloc&) {
+            v.num_overflow("rotate-bit-field");
         }
-        for (int64_t i = 0; i < width; ++i) {
-            int64_t src = (i - r + width) % width;
-            if (bits[static_cast<size_t>(src)]) z.setbit_inplace(static_cast<size_t>(start + i));
-            else z.clrbit_inplace(static_cast<size_t>(start + i));
-        }
-        return scm_from_bigint(std::move(z));
     });
     v.define_proc("reverse-bit-field", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        uint64_t scratch = 0;
+        (void)scm_to_bigint_view(a[0], scratch, "reverse-bit-field", 1);
         int64_t start = scm_to_int64(a[1], "reverse-bit-field", 2);
         int64_t end = scm_to_int64(a[2], "reverse-bit-field", 3);
         if (start < 0 || end < start) v.out_of_range("reverse-bit-field", a[1]);
-        BigInt z = scm_to_bigint(a[0], "reverse-bit-field", 1);
-        for (int64_t l = start, r = end - 1; l < r; ++l, --r) {
-            bool bl = BigInt::tstbit(z, static_cast<size_t>(l));
-            bool br = BigInt::tstbit(z, static_cast<size_t>(r));
-            if (br) z.setbit_inplace(static_cast<size_t>(l)); else z.clrbit_inplace(static_cast<size_t>(l));
-            if (bl) z.setbit_inplace(static_cast<size_t>(r)); else z.clrbit_inplace(static_cast<size_t>(r));
+        if (end - start > 100000000LL) v.num_overflow("reverse-bit-field");
+        try {
+            BigInt z = scm_to_bigint(a[0], "reverse-bit-field", 1);
+            for (int64_t l = start, r = end - 1; l < r; ++l, --r) {
+                bool bl = BigInt::tstbit(z, static_cast<size_t>(l));
+                bool br = BigInt::tstbit(z, static_cast<size_t>(r));
+                if (br) z.setbit_inplace(static_cast<size_t>(l)); else z.clrbit_inplace(static_cast<size_t>(l));
+                if (bl) z.setbit_inplace(static_cast<size_t>(r)); else z.clrbit_inplace(static_cast<size_t>(r));
+            }
+            return scm_from_bigint(std::move(z));
+        } catch (const std::overflow_error&) {
+            v.num_overflow("reverse-bit-field");
+        } catch (const std::bad_alloc&) {
+            v.num_overflow("reverse-bit-field");
         }
-        return scm_from_bigint(std::move(z));
     });
     v.define_proc("integer->list", 1, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
         uint64_t scratch = 0;
@@ -105,7 +131,7 @@ static void init_srfi_1_extension() {
     auto check_proc_arity = [&v, is_proc](SCM proc, int arity, const char* name, int pos) {
         if (!is_proc(proc)) v.wrong_type_arg(name, pos, proc, "procedure");
         if (is_closure(proc)) {
-            SCM f = as_obj<ClosureObj>(proc)->formals;
+            SCM f = as_obj<ClosureObj>(proc)->get_formals();
             int req = 0;
             while (is_pair(f)) { ++req; f = cdr(f); }
             bool has_rest = !f.is_null();
@@ -229,11 +255,12 @@ static void init_srfi_1_extension() {
     // Fold / Reduce / Map / Filter-map
     v.define_proc("fold", 3, 0, true, [&v, check_proc_arity](const SCM* a, size_t nargs) -> SCM {
         SCM kons = a[0], acc = a[1];
-        std::vector<SCM> ls;
+        ScmRootVec ls(v.heap());
         ls.push_back(a[2]);
         SCM rest = nargs > 3 ? a[3] : SCM_EOL;
         while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
         if (ls.size() == 1) check_proc_arity(kons, 2, "fold", 1);
+        ScmRootVec cargs(v.heap());
         while (true) {
             bool done = false;
             for (size_t i = 0; i < ls.size(); ++i) {
@@ -241,10 +268,10 @@ static void init_srfi_1_extension() {
                 else if (!is_pair(ls[i])) v.wrong_type_arg("fold", static_cast<int>(3 + i), ls[i], "proper list");
             }
             if (done) return acc;
-            std::vector<SCM> cargs;
-            for (auto& l : ls) {
-                cargs.push_back(car(l));
-                l = cdr(l);
+            cargs.clear();
+            for (size_t i = 0; i < ls.size(); ++i) {
+                cargs.push_back(car(ls[i]));
+                ls[i] = cdr(ls[i]);
             }
             cargs.push_back(acc);
             acc = v.apply(kons, cargs.data(), cargs.size());
@@ -253,22 +280,24 @@ static void init_srfi_1_extension() {
 
     v.define_proc("reduce", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
         if (a[2].is_null()) return a[1];
-        if (!is_pair(a[2])) v.wrong_type_arg("reduce", 3, a[2], "list");
+        if (!is_pair(a[2])) v.wrong_type_arg("reduce", 3, a[2], "proper list");
         SCM acc = car(a[2]);
         SCM cur = cdr(a[2]);
         while (is_pair(cur)) {
             acc = v.call2(a[0], car(cur), acc);
             cur = cdr(cur);
         }
+        if (!cur.is_null()) v.wrong_type_arg("reduce", 3, a[2], "proper list");
         return acc;
     });
 
     v.define_proc("reduce-right", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
         if (a[2].is_null()) return a[1];
-        if (!is_pair(a[2])) v.wrong_type_arg("reduce-right", 3, a[2], "list");
+        if (!is_pair(a[2])) v.wrong_type_arg("reduce-right", 3, a[2], "proper list");
         ScmRootVec items(v.heap());
         SCM cur = a[2];
         while (is_pair(cur)) { items.push_back(car(cur)); cur = cdr(cur); }
+        if (!cur.is_null()) v.wrong_type_arg("reduce-right", 3, a[2], "proper list");
         SCM acc = items[items.size() - 1];
         for (size_t i = items.size() - 1; i > 0; --i) {
             acc = v.call2(a[0], items[i - 1], acc);
@@ -278,11 +307,12 @@ static void init_srfi_1_extension() {
 
     v.define_proc("filter-map", 2, 0, true, [&v](const SCM* a, size_t nargs) -> SCM {
         SCM proc = a[0];
-        std::vector<SCM> ls;
+        ScmRootVec ls(v.heap());
         ls.push_back(a[1]);
         SCM rest = nargs > 2 ? a[2] : SCM_EOL;
         while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
         SCM head = SCM_EOL, tail = SCM_EOL;
+        ScmRootVec cargs(v.heap());
         while (true) {
             bool done = false;
             for (size_t i = 0; i < ls.size(); ++i) {
@@ -290,10 +320,10 @@ static void init_srfi_1_extension() {
                 else if (!is_pair(ls[i])) v.wrong_type_arg("filter-map", static_cast<int>(2 + i), ls[i], "proper list");
             }
             if (done) return head;
-            std::vector<SCM> cargs;
-            for (auto& l : ls) {
-                cargs.push_back(car(l));
-                l = cdr(l);
+            cargs.clear();
+            for (size_t i = 0; i < ls.size(); ++i) {
+                cargs.push_back(car(ls[i]));
+                ls[i] = cdr(ls[i]);
             }
             SCM r = v.apply(proc, cargs.data(), cargs.size());
             if (r.is_true()) {
@@ -310,6 +340,7 @@ static void init_srfi_1_extension() {
             if (v.call1(a[0], car(cur)).is_true()) return car(cur);
             cur = cdr(cur);
         }
+        if (!cur.is_null()) v.wrong_type_arg("find", 2, a[1], "proper list");
         return SCM_BOOL_F;
     });
     v.define_proc("find-tail", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
@@ -318,6 +349,7 @@ static void init_srfi_1_extension() {
             if (v.call1(a[0], car(cur)).is_true()) return cur;
             cur = cdr(cur);
         }
+        if (!cur.is_null()) v.wrong_type_arg("find-tail", 2, a[1], "proper list");
         return SCM_BOOL_F;
     });
     v.define_proc("take-while", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
@@ -327,6 +359,7 @@ static void init_srfi_1_extension() {
             if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
             cur = cdr(cur);
         }
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("take-while", 2, a[1], "proper list");
         return head;
     });
     v.define_proc("take-while!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
@@ -334,6 +367,7 @@ static void init_srfi_1_extension() {
         while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) {
             prev = cur; cur = cdr(cur);
         }
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("take-while!", 2, a[1], "proper list");
         if (prev.is_null()) return SCM_EOL;
         set_cdr(prev, SCM_EOL);
         return a[1];
@@ -341,6 +375,7 @@ static void init_srfi_1_extension() {
     v.define_proc("drop-while", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         SCM cur = a[1];
         while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) cur = cdr(cur);
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("drop-while", 2, a[1], "proper list");
         return cur;
     });
     v.define_proc("span", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
@@ -350,11 +385,13 @@ static void init_srfi_1_extension() {
             if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
             cur = cdr(cur);
         }
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("span", 2, a[1], "proper list");
         return v.make_values(v.list2(head, cur));
     });
     v.define_proc("span!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         SCM cur = a[1], prev = SCM_EOL;
         while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) { prev = cur; cur = cdr(cur); }
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("span!", 2, a[1], "proper list");
         if (prev.is_null()) return v.make_values(v.list2(SCM_EOL, a[1]));
         set_cdr(prev, SCM_EOL);
         return v.make_values(v.list2(a[1], cur));
@@ -366,23 +403,26 @@ static void init_srfi_1_extension() {
             if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
             cur = cdr(cur);
         }
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("break", 2, a[1], "proper list");
         return v.make_values(v.list2(head, cur));
     });
     v.define_proc("break!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         SCM cur = a[1], prev = SCM_EOL;
         while (is_pair(cur) && v.call1(a[0], car(cur)).is_false()) { prev = cur; cur = cdr(cur); }
+        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("break!", 2, a[1], "proper list");
         if (prev.is_null()) return v.make_values(v.list2(SCM_EOL, a[1]));
         set_cdr(prev, SCM_EOL);
         return v.make_values(v.list2(a[1], cur));
     });
     v.define_proc("list-index", 2, 0, true, [&v, check_proc_arity](const SCM* a, size_t nargs) -> SCM {
         SCM pred = a[0];
-        std::vector<SCM> ls;
+        ScmRootVec ls(v.heap());
         ls.push_back(a[1]);
         SCM rest = nargs > 2 ? a[2] : SCM_EOL;
         while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
         if (ls.size() <= 2) check_proc_arity(pred, static_cast<int>(ls.size()), "list-index", 1);
         int64_t idx = 0;
+        ScmRootVec cargs(v.heap());
         while (true) {
             bool done = false;
             for (size_t i = 0; i < ls.size(); ++i) {
@@ -390,9 +430,10 @@ static void init_srfi_1_extension() {
                 else if (!is_pair(ls[i])) v.wrong_type_arg("list-index", static_cast<int>(2 + i), ls[i], "proper list");
             }
             if (done) return SCM_BOOL_F;
-            std::vector<SCM> cargs;
-            for (auto& l : ls) {
-                cargs.push_back(car(l)); l = cdr(l);
+            cargs.clear();
+            for (size_t i = 0; i < ls.size(); ++i) {
+                cargs.push_back(car(ls[i]));
+                ls[i] = cdr(ls[i]);
             }
             if (v.apply(pred, cargs.data(), cargs.size()).is_true()) return v.make_integer(idx);
             ++idx;
@@ -433,19 +474,38 @@ static void init_srfi_1_extension() {
         return res;
     });
     v.define_proc("concatenate!", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        ScmRootVec lists(v.heap());
         SCM cur = a[0];
-        while (is_pair(cur)) cur = cdr(cur);
+        while (is_pair(cur)) { lists.push_back(car(cur)); cur = cdr(cur); }
         if (!cur.is_null()) v.wrong_type_arg("concatenate!", 1, a[0], "proper list");
-        return v.apply_list(as_obj<VariableObj>(v.lookup("append!"))->value, a[0]);
+        SCM head = SCM_EOL, tail = SCM_EOL;
+        for (size_t i = 0; i < lists.size(); ++i) {
+            SCM lst = lists[i];
+            if (lst.is_null()) continue;
+            if (head.is_null()) {
+                head = lst;
+            } else {
+                set_cdr(tail, lst);
+            }
+            if (i + 1 < lists.size()) {
+                if (!is_pair(lst)) v.wrong_type_arg("concatenate!", 1, lst, "proper list");
+                SCM p = lst;
+                while (is_pair(cdr(p))) p = cdr(p);
+                if (!cdr(p).is_null()) v.wrong_type_arg("concatenate!", 1, lst, "proper list");
+                tail = p;
+            }
+        }
+        return head;
     });
     v.define_proc("count", 2, 0, true, [&v, check_proc_arity](const SCM* a, size_t nargs) -> SCM {
         SCM pred = a[0];
-        std::vector<SCM> ls;
+        ScmRootVec ls(v.heap());
         ls.push_back(a[1]);
         SCM rest = nargs > 2 ? a[2] : SCM_EOL;
         while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
         if (ls.size() <= 2) check_proc_arity(pred, static_cast<int>(ls.size()), "count", 1);
         int64_t cnt = 0;
+        ScmRootVec cargs(v.heap());
         while (true) {
             bool done = false;
             for (size_t i = 0; i < ls.size(); ++i) {
@@ -453,10 +513,10 @@ static void init_srfi_1_extension() {
                 else if (!is_pair(ls[i])) v.wrong_type_arg("count", static_cast<int>(2 + i), ls[i], "proper list");
             }
             if (done) return v.make_integer(cnt);
-            std::vector<SCM> cargs;
-            for (auto& l : ls) {
-                cargs.push_back(car(l));
-                l = cdr(l);
+            cargs.clear();
+            for (size_t i = 0; i < ls.size(); ++i) {
+                cargs.push_back(car(ls[i]));
+                ls[i] = cdr(ls[i]);
             }
             if (v.apply(pred, cargs.data(), cargs.size()).is_true()) ++cnt;
         }
@@ -473,6 +533,7 @@ static void init_srfi_1_extension() {
             }
             cur = cdr(cur);
         }
+        if (!cur.is_null()) v.wrong_type_arg("delete", 2, a[1], "proper list");
         return head;
     });
     v.define_proc("delete!", 2, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
@@ -489,9 +550,10 @@ static void init_srfi_1_extension() {
             }
             cur = nxt;
         }
+        if (!cur.is_null()) v.wrong_type_arg("delete!", 2, a[1], "proper list");
         return head;
     });
-    v.define_proc("delete-duplicates", 1, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
+    auto del_dups_impl = [&v](const char* name, const SCM* a, size_t nargs) -> SCM {
         SCM eq = (nargs >= 2 && !a[1].is_undefined()) ? a[1] : SCM_UNDEFINED;
         ScmRootVec kept(v.heap());
         SCM cur = a[0];
@@ -506,10 +568,14 @@ static void init_srfi_1_extension() {
             if (!dup) kept.push_back(x);
             cur = cdr(cur);
         }
+        if (!cur.is_null()) v.wrong_type_arg(name, 1, a[0], "proper list");
         return v.list_n(kept.data(), kept.size());
+    };
+    v.define_proc("delete-duplicates", 1, 1, false, [del_dups_impl](const SCM* a, size_t nargs) -> SCM {
+        return del_dups_impl("delete-duplicates", a, nargs);
     });
-    v.define_proc("delete-duplicates!", 1, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        return v.apply(as_obj<VariableObj>(v.lookup("delete-duplicates"))->value, a, nargs);
+    v.define_proc("delete-duplicates!", 1, 1, false, [del_dups_impl](const SCM* a, size_t nargs) -> SCM {
+        return del_dups_impl("delete-duplicates!", a, nargs);
     });
     v.define_proc("remove", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
@@ -521,6 +587,7 @@ static void init_srfi_1_extension() {
             }
             cur = cdr(cur);
         }
+        if (!cur.is_null()) v.wrong_type_arg("remove", 2, a[1], "proper list");
         return head;
     });
     v.define_proc("remove!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
@@ -535,9 +602,10 @@ static void init_srfi_1_extension() {
             }
             cur = nxt;
         }
+        if (!cur.is_null()) v.wrong_type_arg("remove!", 2, a[1], "proper list");
         return head;
     });
-    v.define_proc("partition", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
+    auto partition_impl = [&v](const char* name, const SCM* a, size_t) -> SCM {
         SCM ih = SCM_EOL, it = SCM_EOL, oh = SCM_EOL, ot = SCM_EOL, cur = a[1];
         while (is_pair(cur)) {
             SCM n = v.cons(car(cur), SCM_EOL);
@@ -548,11 +616,14 @@ static void init_srfi_1_extension() {
             }
             cur = cdr(cur);
         }
-        if (!cur.is_null()) v.wrong_type_arg("partition", 2, a[1], "proper list");
+        if (!cur.is_null()) v.wrong_type_arg(name, 2, a[1], "proper list");
         return v.make_values(v.list2(ih, oh));
+    };
+    v.define_proc("partition", 2, 0, false, [partition_impl](const SCM* a, size_t nargs) -> SCM {
+        return partition_impl("partition", a, nargs);
     });
-    v.define_proc("partition!", 2, 0, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        return v.apply(as_obj<VariableObj>(v.lookup("partition"))->value, a, nargs);
+    v.define_proc("partition!", 2, 0, false, [partition_impl](const SCM* a, size_t nargs) -> SCM {
+        return partition_impl("partition!", a, nargs);
     });
     v.define_proc("length+", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t n = scm_ilength(a[0]);
@@ -560,10 +631,17 @@ static void init_srfi_1_extension() {
     });
     v.define_proc("list-copy", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
         if (!is_pair(a[0])) return a[0];
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[0];
+        SCM head = v.cons(car(a[0]), SCM_EOL), tail = head;
+        SCM cur = cdr(a[0]), slow = a[0];
+        size_t step = 0;
         while (is_pair(cur)) {
+            if (++step > 0 && cur == slow) {
+                v.wrong_type_arg("list-copy", 1, a[0], "finite list");
+            }
+            if ((step & 1) == 0) slow = cdr(slow);
             SCM n = v.cons(car(cur), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
+            set_cdr(tail, n);
+            tail = n;
             cur = cdr(cur);
         }
         set_cdr(tail, cur);
@@ -639,16 +717,23 @@ static void init_srfi_1_extension() {
     });
     auto srfi1_map = [&v](const SCM* a, size_t nargs) -> SCM {
         SCM proc = a[0];
-        std::vector<SCM> ls;
+        ScmRootVec ls(v.heap());
         ls.push_back(a[1]);
         SCM rest = nargs > 2 ? a[2] : SCM_EOL;
         while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
         SCM head = SCM_EOL, tail = SCM_EOL;
+        ScmRootVec cargs(v.heap());
         while (true) {
-            std::vector<SCM> cargs;
-            for (auto& l : ls) {
-                if (!is_pair(l)) return head;
-                cargs.push_back(car(l)); l = cdr(l);
+            bool done = false;
+            for (size_t i = 0; i < ls.size(); ++i) {
+                if (ls[i].is_null()) done = true;
+                else if (!is_pair(ls[i])) v.wrong_type_arg("map", static_cast<int>(2 + i), ls[i], "proper list");
+            }
+            if (done) return head;
+            cargs.clear();
+            for (size_t i = 0; i < ls.size(); ++i) {
+                cargs.push_back(car(ls[i]));
+                ls[i] = cdr(ls[i]);
             }
             SCM n = v.cons(v.apply(proc, cargs.data(), cargs.size()), SCM_EOL);
             if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
@@ -658,15 +743,22 @@ static void init_srfi_1_extension() {
     v.define_proc("map-in-order", 2, 0, true, srfi1_map);
     v.define_proc("for-each", 2, 0, true, [&v](const SCM* a, size_t nargs) -> SCM {
         SCM proc = a[0];
-        std::vector<SCM> ls;
+        ScmRootVec ls(v.heap());
         ls.push_back(a[1]);
         SCM rest = nargs > 2 ? a[2] : SCM_EOL;
         while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
+        ScmRootVec cargs(v.heap());
         while (true) {
-            std::vector<SCM> cargs;
-            for (auto& l : ls) {
-                if (!is_pair(l)) return SCM_UNSPECIFIED;
-                cargs.push_back(car(l)); l = cdr(l);
+            bool done = false;
+            for (size_t i = 0; i < ls.size(); ++i) {
+                if (ls[i].is_null()) done = true;
+                else if (!is_pair(ls[i])) v.wrong_type_arg("for-each", static_cast<int>(2 + i), ls[i], "proper list");
+            }
+            if (done) return SCM_UNSPECIFIED;
+            cargs.clear();
+            for (size_t i = 0; i < ls.size(); ++i) {
+                cargs.push_back(car(ls[i]));
+                ls[i] = cdr(ls[i]);
             }
             v.apply(proc, cargs.data(), cargs.size());
         }

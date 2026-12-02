@@ -1,0 +1,1 @@
+((mode "w+") (seek-last 3) (last-char #\d) (pos-before-eof 4) (reached-eof #t) (pos-after-eof 4) (back-one 3) (end-after-write 4) (contents "abcX") (mode "w+0") (seek-last 3) (last-char #\d) (pos-before-eof 4) (reached-eof #t) (pos-after-eof 4) (back-one 3) (end-after-write 4) (contents "abcX"))

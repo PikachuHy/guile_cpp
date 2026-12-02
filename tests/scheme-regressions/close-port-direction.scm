@@ -1,0 +1,10 @@
+(define ends (pipe))
+(define (check-close closer port)
+  (write (catch 'wrong-type-arg
+           (lambda () (closer port) 'closed)
+           (lambda (key . args) key))) (newline)
+  (write (port-closed? port)) (newline))
+(check-close close-input-port (cdr ends))
+(check-close close-output-port (car ends))
+(close-port (cdr ends))
+(close-port (car ends))

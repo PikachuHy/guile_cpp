@@ -69,7 +69,7 @@ bool scm_eqv(SCM a, SCM b) {
 static bool equal_rec(SCM a, SCM b, int depth) {
     if (a == b) return true;
     if (a.is_imp() || b.is_imp()) return false;
-    if (depth > 10000) return true; // Cycle guard
+    if (depth > 1000) return true; // Cycle guard
 
     ObjTag ta = a.to_obj()->tag;
     ObjTag tb = b.to_obj()->tag;
@@ -100,12 +100,20 @@ static bool equal_rec(SCM a, SCM b, int depth) {
     }
 
     if (ta == ObjTag::Pair && tb == ObjTag::Pair) {
-        // Iterative cdr walk to avoid deep recursion on long lists
+        // Iterative cdr walk with cycle detection to avoid deep recursion and infinite loops
+        SCM slow_a = a, slow_b = b;
+        size_t steps = 0;
         while (is_pair(a) && is_pair(b)) {
             if (a == b) return true;
             if (!equal_rec(car(a), car(b), depth + 1)) return false;
             a = cdr(a);
             b = cdr(b);
+            if ((++steps & 1) == 0) {
+                slow_a = cdr(slow_a);
+                slow_b = cdr(slow_b);
+                if (a == slow_a && b == slow_b) return true;
+            }
+            if (steps > 1000000) return true;
         }
         return equal_rec(a, b, depth + 1);
     }
@@ -145,11 +153,11 @@ static bool equal_rec(SCM a, SCM b, int depth) {
     }
 
     if (ta == ObjTag::Struct && tb == ObjTag::Struct && !is_goops_instance(a) && !is_goops_instance(b)) {
-        return struct_equal(a, b);
+        return struct_equal(a, b, depth + 1);
     }
 
     if (is_any_array(a) && is_any_array(b)) {
-        return array_equal(a, b);
+        return array_equal(a, b, depth + 1);
     }
 
     if (ta == ObjTag::Smob && tb == ObjTag::Smob) {
@@ -172,6 +180,10 @@ static bool equal_rec(SCM a, SCM b, int depth) {
     }
 
     return false;
+}
+
+bool scm_equal_rec(SCM a, SCM b, int depth) {
+    return equal_rec(a, b, depth);
 }
 
 bool scm_equal(SCM a, SCM b) {

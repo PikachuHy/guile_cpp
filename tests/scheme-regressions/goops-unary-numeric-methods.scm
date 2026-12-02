@@ -1,0 +1,15 @@
+(use-modules (oop goops))
+(define-class <sample> ())
+(define x (make <sample>))
+
+(define (outcome thunk)
+  (catch #t thunk (lambda (key . args) key)))
+
+(write (outcome (lambda ()
+                  (define-method (magnitude (v <sample>)) 'custom-magnitude)
+                  (list (magnitude x) (magnitude -3)))))
+(newline)
+(write (outcome (lambda ()
+                  (define-method (zero? (v <sample>)) 'custom-zero)
+                  (list (zero? x) (zero? 0)))))
+(newline)

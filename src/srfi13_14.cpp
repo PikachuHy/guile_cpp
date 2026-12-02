@@ -266,7 +266,10 @@ void VM::init_srfi13_14() {
     define_proc("ucs-range->char-set", 2, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
         int64_t lo = scm_to_int64(a[0], "ucs-range->char-set", 1);
         int64_t hi = scm_to_int64(a[1], "ucs-range->char-set", 2);
-        if (lo < 0 || hi < lo) out_of_range("ucs-range->char-set", a[0]);
+        if (lo < 0 || hi < lo) out_of_range("ucs-range->char-set", lo < 0 ? a[0] : a[1]);
+        if (nargs >= 3 && !a[2].is_undefined() && a[2].is_true() && hi > 256) {
+            out_of_range("ucs-range->char-set", a[1]);
+        }
         auto* cs = heap_.alloc<CharSetObj>();
         if (nargs >= 4 && !a[3].is_undefined()) {
             if (!is_charset(a[3])) wrong_type_arg("ucs-range->char-set", 4, a[3], "char-set");
@@ -278,6 +281,8 @@ void VM::init_srfi13_14() {
     define_proc("ucs-range->char-set!", 4, 0, false, [this](const SCM* a, size_t) -> SCM {
         int64_t lo = scm_to_int64(a[0], "ucs-range->char-set!", 1);
         int64_t hi = scm_to_int64(a[1], "ucs-range->char-set!", 2);
+        if (lo < 0 || hi < lo) out_of_range("ucs-range->char-set!", lo < 0 ? a[0] : a[1]);
+        if (a[2].is_true() && hi > 256) out_of_range("ucs-range->char-set!", a[1]);
         if (!is_charset(a[3])) wrong_type_arg("ucs-range->char-set!", 4, a[3], "char-set");
         auto* cs = as_obj<CharSetObj>(a[3]);
         for (int64_t i = lo; i < hi && i < 256; ++i) cs->add(static_cast<uint8_t>(i));
@@ -482,7 +487,12 @@ void VM::init_srfi13_14() {
         return make_values(list2(SCM::from_obj(diff), SCM::from_obj(inter)));
     });
     define_proc("char-set-diff+intersection!", 2, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
-        if (!is_charset(a[0]) || !is_charset(a[1])) wrong_type_arg("char-set-diff+intersection!", 1, a[0], "char-set");
+        if (!is_charset(a[0])) wrong_type_arg("char-set-diff+intersection!", 1, a[0], "char-set");
+        if (!is_charset(a[1])) wrong_type_arg("char-set-diff+intersection!", 2, a[1], "char-set");
+        SCM lst = nargs > 2 ? a[2] : SCM_EOL;
+        for (SCM p = lst; is_pair(p); p = cdr(p)) {
+            if (!is_charset(car(p))) wrong_type_arg("char-set-diff+intersection!", 3, car(p), "char-set");
+        }
         auto* cs1 = as_obj<CharSetObj>(a[0]);
         auto* cs2 = as_obj<CharSetObj>(a[1]);
         uint64_t inter_bits[4];
@@ -490,7 +500,6 @@ void VM::init_srfi13_14() {
             inter_bits[i] = cs1->bits[i] & cs2->bits[i];
             cs1->bits[i] &= ~cs2->bits[i];
         }
-        SCM lst = nargs > 2 ? a[2] : SCM_EOL;
         while (is_pair(lst)) {
             auto* c = as_obj<CharSetObj>(car(lst));
             for (int i = 0; i < 4; ++i) {
@@ -499,12 +508,20 @@ void VM::init_srfi13_14() {
             }
             lst = cdr(lst);
         }
+        if (cs1 == cs2) {
+            auto* inter_obj = heap_.alloc<CharSetObj>();
+            std::memcpy(inter_obj->bits, inter_bits, sizeof(inter_bits));
+            return make_values(list2(a[0], SCM::from_obj(inter_obj)));
+        }
         std::memcpy(cs2->bits, inter_bits, sizeof(inter_bits));
         return make_values(list2(a[0], a[1]));
     });
     define_proc("char-set-unfold", 4, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         auto* cs = heap_.alloc<CharSetObj>();
-        if (nargs >= 5 && !a[4].is_undefined()) std::memcpy(cs->bits, as_obj<CharSetObj>(a[4])->bits, sizeof(cs->bits));
+        if (nargs >= 5 && !a[4].is_undefined()) {
+            if (!is_charset(a[4])) wrong_type_arg("char-set-unfold", 5, a[4], "char-set");
+            std::memcpy(cs->bits, as_obj<CharSetObj>(a[4])->bits, sizeof(cs->bits));
+        }
         SCM seed = a[3];
         while (call1(a[0], seed).is_false()) {
             SCM c = call1(a[1], seed);
@@ -623,33 +640,49 @@ void VM::init_srfi13_14() {
     });
 
     define_proc("string-join", 1, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
-        std::string delim = (nargs >= 2 && !a[1].is_undefined()) ? as_obj<StringObj>(a[1])->to_std_string() : " ";
-        SCM grammar = (nargs >= 3 && !a[2].is_undefined()) ? a[2] : make_symbol("infix");
+        std::string delim = " ";
+        if (nargs >= 2 && !a[1].is_undefined()) {
+            if (!is_string(a[1])) wrong_type_arg("string-join", 2, a[1], "string");
+            delim = as_obj<StringObj>(a[1])->to_std_string();
+        }
+        SCM sym_infix = make_symbol("infix");
+        SCM sym_strict_infix = make_symbol("strict-infix");
+        SCM sym_prefix = make_symbol("prefix");
+        SCM sym_suffix = make_symbol("suffix");
+        SCM grammar = (nargs >= 3 && !a[2].is_undefined()) ? a[2] : sym_infix;
+        if (grammar != sym_infix && grammar != sym_strict_infix &&
+            grammar != sym_prefix && grammar != sym_suffix) {
+            misc_error("string-join", "invalid grammar: ~S", list1(grammar));
+        }
         std::string res;
         bool first = true;
         SCM cur = a[0];
-        if (cur.is_null() && grammar == make_symbol("strict-infix")) {
+        if (cur.is_null() && grammar == sym_strict_infix) {
             misc_error("string-join", "strict-infix grammar requires non-empty list");
         }
         while (is_pair(cur)) {
             if (!is_string(car(cur))) wrong_type_arg("string-join", 1, car(cur), "string");
-            if (grammar == make_symbol("prefix")) res += delim;
-            else if (!first && (grammar == make_symbol("infix") || grammar == make_symbol("strict-infix"))) res += delim;
+            if (grammar == sym_prefix) res += delim;
+            else if (!first && (grammar == sym_infix || grammar == sym_strict_infix)) res += delim;
             res.append(as_obj<StringObj>(car(cur))->view());
-            if (grammar == make_symbol("suffix")) res += delim;
+            if (grammar == sym_suffix) res += delim;
             first = false;
             cur = cdr(cur);
         }
+        if (!cur.is_null()) wrong_type_arg("string-join", 1, a[0], "proper list");
         return make_string(std::move(res));
     });
 
     define_proc("string-copy!", 3, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
         // (string-copy! target tstart s [start [end]])
         if (!is_string(a[0])) wrong_type_arg("string-copy!", 1, a[0], "string");
+        auto* dst = as_obj<StringObj>(a[0]);
+        if (dst->read_only || dst->buf->read_only) {
+            misc_error("string-copy!", "string is read-only: ~S", list1(a[0]));
+        }
         int64_t tstart = scm_to_int64(a[1], "string-copy!", 2);
         size_t s = 0, e = 0;
         parse_str_bounds(a[2], a, nargs, 3, "string-copy!", s, e);
-        auto* dst = as_obj<StringObj>(a[0]);
         auto src = as_obj<StringObj>(a[2])->view();
         if (tstart < 0 || static_cast<size_t>(tstart) + (e - s) > dst->len) out_of_range("string-copy!", a[1]);
         std::memmove(dst->mutable_data() + tstart, src.data() + s, e - s);
@@ -689,7 +722,11 @@ void VM::init_srfi13_14() {
         if (!is_string(a[0])) wrong_type_arg("string-pad", 1, a[0], "string");
         int64_t len = scm_to_int64(a[1], "string-pad", 2);
         if (len < 0) out_of_range("string-pad", a[1]);
-        char pad = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<char>(a[2].to_char()) : ' ';
+        char pad = ' ';
+        if (nargs >= 3 && !a[2].is_undefined()) {
+            if (!a[2].is_char()) wrong_type_arg("string-pad", 3, a[2], "char");
+            pad = static_cast<char>(a[2].to_char());
+        }
         size_t s = 0, e = 0;
         parse_str_bounds(a[0], a, nargs, 3, "string-pad", s, e);
         auto sv = as_obj<StringObj>(a[0])->view().substr(s, e - s);
@@ -700,7 +737,11 @@ void VM::init_srfi13_14() {
         if (!is_string(a[0])) wrong_type_arg("string-pad-right", 1, a[0], "string");
         int64_t len = scm_to_int64(a[1], "string-pad-right", 2);
         if (len < 0) out_of_range("string-pad-right", a[1]);
-        char pad = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<char>(a[2].to_char()) : ' ';
+        char pad = ' ';
+        if (nargs >= 3 && !a[2].is_undefined()) {
+            if (!a[2].is_char()) wrong_type_arg("string-pad-right", 3, a[2], "char");
+            pad = static_cast<char>(a[2].to_char());
+        }
         size_t s = 0, e = 0;
         parse_str_bounds(a[0], a, nargs, 3, "string-pad-right", s, e);
         auto sv = as_obj<StringObj>(a[0])->view().substr(s, e - s);
@@ -814,6 +855,12 @@ void VM::init_srfi13_14() {
         define_proc(name, 1, 2, false, [this, name, mode, destructive](const SCM* a, size_t nargs) -> SCM {
             size_t s = 0, e = 0;
             parse_str_bounds(a[0], a, nargs, 1, name, s, e);
+            if (destructive) {
+                auto* so = as_obj<StringObj>(a[0]);
+                if (so->read_only || so->buf->read_only) {
+                    misc_error(name, "string is read-only: ~S", list1(a[0]));
+                }
+            }
             SCM target = destructive ? a[0] : make_string(as_obj<StringObj>(a[0])->to_std_string());
             char* d = as_obj<StringObj>(target)->mutable_data();
             bool in_word = false;
@@ -849,15 +896,19 @@ void VM::init_srfi13_14() {
         std::reverse(res.begin(), res.end());
         return make_string(std::move(res));
     });
-    define_proc("string-reverse!", 1, 2, false, [](const SCM* a, size_t nargs) -> SCM {
+    define_proc("string-reverse!", 1, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
         size_t s = 0, e = 0;
         parse_str_bounds(a[0], a, nargs, 1, "string-reverse!", s, e);
-        char* d = as_obj<StringObj>(a[0])->mutable_data();
+        auto* so = as_obj<StringObj>(a[0]);
+        if (so->read_only || so->buf->read_only) {
+            misc_error("string-reverse!", "string is read-only: ~S", list1(a[0]));
+        }
+        char* d = so->mutable_data();
         std::reverse(d + s, d + e);
         return a[0];
     });
 
-    define_proc("string-concatenate", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+    auto str_concat_impl = [this](const SCM* a, size_t) -> SCM {
         std::string res;
         SCM cur = a[0];
         while (is_pair(cur)) {
@@ -867,8 +918,8 @@ void VM::init_srfi13_14() {
         }
         if (!cur.is_null()) wrong_type_arg("string-concatenate", 1, a[0], "proper list");
         return make_string(std::move(res));
-    });
-    define_proc("string-concatenate-reverse", 1, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
+    };
+    auto str_concat_rev_impl = [this](const SCM* a, size_t nargs) -> SCM {
         std::vector<std::string_view> parts;
         SCM cur = a[0];
         while (is_pair(cur)) {
@@ -876,24 +927,24 @@ void VM::init_srfi13_14() {
             parts.push_back(as_obj<StringObj>(car(cur))->view());
             cur = cdr(cur);
         }
+        if (!cur.is_null()) wrong_type_arg("string-concatenate-reverse", 1, a[0], "proper list");
         std::string res;
         for (size_t i = parts.size(); i > 0; --i) res.append(parts[i - 1]);
         if (nargs >= 2 && !a[1].is_undefined()) {
             if (!is_string(a[1])) wrong_type_arg("string-concatenate-reverse", 2, a[1], "string");
             auto tail = as_obj<StringObj>(a[1])->view();
-            size_t end = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<size_t>(scm_to_int64(a[2], "string-concatenate-reverse", 3)) : tail.size();
-            if (end > tail.size()) out_of_range("string-concatenate-reverse", a[2]);
-            res.append(tail.substr(0, end));
+            int64_t end64 = (nargs >= 3 && !a[2].is_undefined())
+                            ? scm_to_int64(a[2], "string-concatenate-reverse", 3)
+                            : static_cast<int64_t>(tail.size());
+            if (end64 < 0 || static_cast<size_t>(end64) > tail.size()) out_of_range("string-concatenate-reverse", a[2]);
+            res.append(tail.substr(0, static_cast<size_t>(end64)));
         }
         return make_string(std::move(res));
-    });
-    define_proc("string-concatenate/shared", 1, 0, false, [this](const SCM* a, size_t nargs) -> SCM {
-        return call1(as_obj<VariableObj>(lookup("string-concatenate"))->value, a[0]);
-    });
-    define_proc("string-concatenate-reverse/shared", 1, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
-        std::vector<SCM> v(a, a + nargs);
-        return apply(as_obj<VariableObj>(lookup("string-concatenate-reverse"))->value, v.data(), v.size());
-    });
+    };
+    define_proc("string-concatenate", 1, 0, false, str_concat_impl);
+    define_proc("string-concatenate-reverse", 1, 2, false, str_concat_rev_impl);
+    define_proc("string-concatenate/shared", 1, 0, false, str_concat_impl);
+    define_proc("string-concatenate-reverse/shared", 1, 2, false, str_concat_rev_impl);
 
     define_proc("string-map", 2, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
         if (!is_procedure(a[0])) wrong_type_arg("string-map", 1, a[0], "procedure");
@@ -914,6 +965,9 @@ void VM::init_srfi13_14() {
         size_t s = 0, e = 0;
         parse_str_bounds(a[1], a, nargs, 2, "string-map!", s, e);
         auto* so = as_obj<StringObj>(a[1]);
+        if (so->read_only || so->buf->read_only) {
+            misc_error("string-map!", "string is read-only: ~S", list1(a[1]));
+        }
         for (size_t i = s; i < e; ++i) {
             SCM c = call1(a[0], SCM::from_char(static_cast<unsigned char>(so->view()[i])));
             if (!c.is_char()) wrong_type_arg("string-map!", 1, c, "char");
@@ -1007,17 +1061,20 @@ void VM::init_srfi13_14() {
         res.append(v1.substr(static_cast<size_t>(en1)));
         return make_string(std::move(res));
     });
-    define_proc("xsubstring", 2, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
+    auto xsubstring_impl = [this](const SCM* a, size_t nargs) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("xsubstring", 1, a[0], "string");
         int64_t from = scm_to_int64(a[1], "xsubstring", 2);
         auto sv = as_obj<StringObj>(a[0])->view();
-        size_t s = (nargs >= 4 && !a[3].is_undefined()) ? static_cast<size_t>(scm_to_int64(a[3], "xsubstring", 4)) : 0;
-        size_t e = (nargs >= 5 && !a[4].is_undefined()) ? static_cast<size_t>(scm_to_int64(a[4], "xsubstring", 5)) : sv.size();
-        auto sub = sv.substr(s, e - s);
+        int64_t s64 = (nargs >= 4 && !a[3].is_undefined()) ? scm_to_int64(a[3], "xsubstring", 4) : 0;
+        int64_t e64 = (nargs >= 5 && !a[4].is_undefined()) ? scm_to_int64(a[4], "xsubstring", 5) : static_cast<int64_t>(sv.size());
+        if (s64 < 0 || static_cast<size_t>(s64) > sv.size()) out_of_range("xsubstring", a[3]);
+        if (e64 < s64 || static_cast<size_t>(e64) > sv.size()) out_of_range("xsubstring", a[4]);
+        auto sub = sv.substr(static_cast<size_t>(s64), static_cast<size_t>(e64 - s64));
         int64_t to = (nargs >= 3 && !a[2].is_undefined()) ? scm_to_int64(a[2], "xsubstring", 3) : (from + static_cast<int64_t>(sub.size()));
         if (to < from) out_of_range("xsubstring", a[2]);
         if (to == from) return make_string("");
         if (sub.empty()) misc_error("xsubstring", "cannot replicate empty string");
+        if (static_cast<uint64_t>(to - from) > (1ULL << 28)) out_of_range("xsubstring", a[2]);
         std::string res;
         res.reserve(static_cast<size_t>(to - from));
         int64_t n = static_cast<int64_t>(sub.size());
@@ -1026,25 +1083,34 @@ void VM::init_srfi13_14() {
             res.push_back(sub[static_cast<size_t>(idx)]);
         }
         return make_string(std::move(res));
-    });
-    define_proc("string-xcopy!", 4, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
+    };
+    define_proc("xsubstring", 2, 3, false, xsubstring_impl);
+    define_proc("string-xcopy!", 4, 3, false, [this, xsubstring_impl](const SCM* a, size_t nargs) -> SCM {
         // (string-xcopy! target tstart s sfrom [sto [start [end]]])
-        if (!is_string(a[0]) || !is_string(a[2])) wrong_type_arg("string-xcopy!", 1, a[0], "string");
-        int64_t tstart = scm_to_int64(a[1], "string-xcopy!", 2);
-        std::vector<SCM> xs_args;
-        xs_args.push_back(a[2]);
-        xs_args.push_back(a[3]);
-        for (size_t i = 4; i < nargs; ++i) xs_args.push_back(a[i]);
-        SCM rep = apply(as_obj<VariableObj>(lookup("xsubstring"))->value, xs_args.data(), xs_args.size());
-        auto rv = as_obj<StringObj>(rep)->view();
+        if (!is_string(a[0])) wrong_type_arg("string-xcopy!", 1, a[0], "string");
         auto* dst = as_obj<StringObj>(a[0]);
+        if (dst->read_only || dst->buf->read_only) {
+            misc_error("string-xcopy!", "string is read-only: ~S", list1(a[0]));
+        }
+        if (!is_string(a[2])) wrong_type_arg("string-xcopy!", 3, a[2], "string");
+        int64_t tstart = scm_to_int64(a[1], "string-xcopy!", 2);
+        SCM xs_args[5];
+        size_t xn = 0;
+        xs_args[xn++] = a[2];
+        xs_args[xn++] = a[3];
+        for (size_t i = 4; i < nargs && xn < 5; ++i) xs_args[xn++] = a[i];
+        SCM rep = xsubstring_impl(xs_args, xn);
+        auto rv = as_obj<StringObj>(rep)->view();
         if (tstart < 0 || static_cast<size_t>(tstart) + rv.size() > dst->len) out_of_range("string-xcopy!", a[1]);
         std::memcpy(dst->mutable_data() + tstart, rv.data(), rv.size());
         return SCM_UNSPECIFIED;
     });
     define_proc("string-unfold", 4, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
         std::string res;
-        if (nargs >= 5 && !a[4].is_undefined()) res = as_obj<StringObj>(a[4])->to_std_string();
+        if (nargs >= 5 && !a[4].is_undefined()) {
+            if (!is_string(a[4])) wrong_type_arg("string-unfold", 5, a[4], "string");
+            res = as_obj<StringObj>(a[4])->to_std_string();
+        }
         SCM seed = a[3];
         while (call1(a[0], seed).is_false()) {
             SCM c = call1(a[1], seed);
@@ -1054,11 +1120,17 @@ void VM::init_srfi13_14() {
         }
         if (nargs >= 6 && !a[5].is_undefined()) {
             SCM tail = call1(a[5], seed);
+            if (!is_string(tail)) wrong_type_arg("string-unfold", 6, tail, "string");
             res.append(as_obj<StringObj>(tail)->view());
         }
         return make_string(std::move(res));
     });
     define_proc("string-unfold-right", 4, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
+        std::string suffix;
+        if (nargs >= 5 && !a[4].is_undefined()) {
+            if (!is_string(a[4])) wrong_type_arg("string-unfold-right", 5, a[4], "string");
+            suffix = as_obj<StringObj>(a[4])->to_std_string();
+        }
         std::string chars;
         SCM seed = a[3];
         while (call1(a[0], seed).is_false()) {
@@ -1071,10 +1143,9 @@ void VM::init_srfi13_14() {
         std::string prefix;
         if (nargs >= 6 && !a[5].is_undefined()) {
             SCM hd = call1(a[5], seed);
+            if (!is_string(hd)) wrong_type_arg("string-unfold-right", 6, hd, "string");
             prefix = as_obj<StringObj>(hd)->to_std_string();
         }
-        std::string suffix;
-        if (nargs >= 5 && !a[4].is_undefined()) suffix = as_obj<StringObj>(a[4])->to_std_string();
         return make_string(prefix + chars + suffix);
     });
 
@@ -1168,16 +1239,24 @@ void VM::init_srfi13_14() {
 
     define_proc("string-hash", 1, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("string-hash", 1, a[0], "string");
-        uint64_t bound = (nargs >= 2 && !a[1].is_undefined() && scm_to_int64(a[1], "string-hash", 2) > 0)
-                         ? scm_to_uint64(a[1], "string-hash", 2) : 871ULL;
+        uint64_t bound = 871ULL;
+        if (nargs >= 2 && !a[1].is_undefined()) {
+            int64_t b = scm_to_int64(a[1], "string-hash", 2);
+            if (b <= 0) out_of_range("string-hash", a[1]);
+            bound = static_cast<uint64_t>(b);
+        }
         size_t s = 0, e = 0;
         parse_str_bounds(a[0], a, nargs, 2, "string-hash", s, e);
         return make_uinteger(scm_hash_string(as_obj<StringObj>(a[0])->view().substr(s, e - s)) % bound);
     });
     define_proc("string-hash-ci", 1, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("string-hash-ci", 1, a[0], "string");
-        uint64_t bound = (nargs >= 2 && !a[1].is_undefined() && scm_to_int64(a[1], "string-hash-ci", 2) > 0)
-                         ? scm_to_uint64(a[1], "string-hash-ci", 2) : 871ULL;
+        uint64_t bound = 871ULL;
+        if (nargs >= 2 && !a[1].is_undefined()) {
+            int64_t b = scm_to_int64(a[1], "string-hash-ci", 2);
+            if (b <= 0) out_of_range("string-hash-ci", a[1]);
+            bound = static_cast<uint64_t>(b);
+        }
         size_t s = 0, e = 0;
         parse_str_bounds(a[0], a, nargs, 2, "string-hash-ci", s, e);
         std::string tmp(as_obj<StringObj>(a[0])->view().substr(s, e - s));

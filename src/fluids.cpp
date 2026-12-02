@@ -42,7 +42,8 @@ void VM::fluid_set(SCM fluid, SCM val) {
 
 SCM VM::make_dynamic_state(SCM parent) {
     auto* ds = heap_.alloc<DynamicStateObj>();
-    SCM src = parent.is_true() ? parent : default_dynamic_state;
+    SCM src = (parent.is_true() && !parent.is_undefined()) ? parent : current_dyn_state;
+    if (!is_dynamic_state(src)) src = default_dynamic_state;
     if (is_dynamic_state(src)) {
         ds->values = as_obj<DynamicStateObj>(src)->values;
     }
@@ -86,8 +87,11 @@ void VM::init_fluids() {
     });
 
     define_proc("make-dynamic-state", 0, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
-        SCM par = (nargs >= 1 && !a[0].is_undefined()) ? a[0] : SCM_BOOL_F;
-        if (par.is_true() && !is_dynamic_state(par)) wrong_type_arg("make-dynamic-state", 1, par, "dynamic-state");
+        SCM par = SCM_UNDEFINED;
+        if (nargs >= 1 && !a[0].is_undefined()) {
+            if (!is_dynamic_state(a[0])) wrong_type_arg("make-dynamic-state", 1, a[0], "dynamic-state");
+            par = a[0];
+        }
         return make_dynamic_state(par);
     });
     define_proc("dynamic-state?", 1, 0, false, [](const SCM* a, size_t) -> SCM {

@@ -1,0 +1,1 @@
+(((wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg) ("#0(42)" 42 #t "#2:0:3()" (0 3)) (out-of-range #t out-of-range out-of-range wrong-type-arg) (42 #t #t)))

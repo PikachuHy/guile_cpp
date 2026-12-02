@@ -213,7 +213,7 @@ bool is_syntax_sym(SCM sym, BuiltinSyntax expected, SCM env) {
 
 // Desugar (define (f a b) body...) -> (define f (lambda (a b) body...))
 // Also handles curried (define ((f a) b) body...)
-void desugar_define(SCM form, SCM& out_name, SCM& out_expr) {
+void desugar_define(SCM form, SCM& out_name, SCM& out_expr, SCM* out_printable = nullptr) {
     SCM rest = cdr(form);
     if (!is_pair(rest)) vm().error(vm().sym_syntax_error, "define", "Missing expression in ~S", vm().list1(form));
     SCM target = car(rest);
@@ -227,90 +227,196 @@ void desugar_define(SCM form, SCM& out_name, SCM& out_expr) {
         } else {
             vm().error(vm().sym_syntax_error, "define", "Missing or extra expression in ~S", vm().list1(form));
         }
+        if (out_printable) *out_printable = out_expr;
         return;
     }
     if (is_pair(target)) {
         if (body.is_null()) vm().error(vm().sym_syntax_error, "define", "Missing expression in ~S", vm().list1(form));
-        SCM expr = vm().cons(vm().sym_lambda, vm().cons(cdr(target), body));
+        SCM expr = vm().cons(vm().builtin_lambda_macro, vm().cons(cdr(target), body));
+        SCM pexpr = out_printable ? vm().cons(vm().sym_lambda, vm().cons(cdr(target), body)) : SCM_BOOL_F;
         target = car(target);
         while (is_pair(target)) {
-            expr = vm().list3(vm().sym_lambda, cdr(target), expr);
+            expr = vm().list3(vm().builtin_lambda_macro, cdr(target), expr);
+            if (out_printable) pexpr = vm().list3(vm().sym_lambda, cdr(target), pexpr);
             target = car(target);
         }
         if (!is_symbol(target)) vm().error(vm().sym_syntax_error, "define", "Bad variable in ~S", vm().list1(form));
         out_name = target;
         out_expr = expr;
+        if (out_printable) *out_printable = pexpr;
         return;
     }
     vm().error(vm().sym_syntax_error, "define", "Bad variable in ~S", vm().list1(form));
 }
 
-// Check for internal definitions at the start of a body; if present, wrap in (letrec (...) rest...)
-// Returns true if transformed into a single letrec expression `out_expr`.
-bool transform_internal_defines(SCM body, SCM env, SCM& out_expr) {
+// Guile 1.8 semantics: MemoizingMacro (defmacro / define-macro / procedure->memoizing-macro)
+// overwrites the macro call pair in-place so the macro is expanded ONCE, never again!
+void memoize_macro_in_place(SCM orig_pair, SCM expanded) {
+    if (!is_pair(orig_pair) || expanded == orig_pair) return;
+    auto contains_cell = [](auto& self, SCM val, SCM target, int depth) noexcept -> bool {
+        if (!is_pair(val)) return false;
+        if (val == target) return true;
+        if (depth > 24) return true;
+        SCM cur = val;
+        int steps = 0;
+        while (is_pair(cur)) {
+            if (cur == target || ++steps > 256) return true;
+            if (self(self, car(cur), target, depth + 1)) return true;
+            cur = cdr(cur);
+        }
+        return cur == target;
+    };
+    if (!contains_cell(contains_cell, expanded, orig_pair, 0)) {
+        auto& v = vm();
+        if (is_pair(expanded)) {
+            set_car(orig_pair, car(expanded));
+            set_cdr(orig_pair, cdr(expanded));
+        } else {
+            // Use hygienic builtin begin macro so shadowing local `begin` never breaks memoized
+            // atomic expansions; procedure-source unmemoizes builtin macros back to clean symbols!
+            set_car(orig_pair, v.builtin_begin_macro);
+            set_cdr(orig_pair, v.list1(expanded));
+        }
+    }
+}
+
+// Check for internal definitions at the start of a body; if present, wrap in (letrec (...) rest...).
+// Expands each leading macro AT MOST ONCE (never re-expands on scan vs transform),
+// memoizes chained MemoizingMacro expansions into the root pair in place, keeps non-memoizing
+// macros unmemoized for future calls via `out_memo_expr`, and roots all temporary vectors across GC.
+bool transform_internal_defines(SCM& body, SCM env, SCM& out_expr,
+                                SCM* out_printable = nullptr, SCM* out_memo_expr = nullptr) {
     if (!is_pair(body)) return false;
-    auto maybe_expand_macro = [&](SCM form) -> SCM {
+    ScmRootVec defined_names(vm().heap());
+    auto is_defined_locally = [&](SCM sym) -> bool {
+        for (size_t i = 0; i < defined_names.size(); ++i) if (defined_names[i] == sym) return true;
+        return false;
+    };
+    auto is_unshadowed_syntax = [&](SCM head, BuiltinSyntax expected) -> bool {
+        if (is_symbol(head) && is_defined_locally(head)) return false;
+        return is_syntax_sym(head, expected, env);
+    };
+    auto maybe_expand_macro = [&](SCM form, bool& out_used_nonmemo) -> SCM {
+        out_used_nonmemo = false;
+        SCM memo_root = is_pair(form) ? form : SCM_BOOL_F;
+        bool all_memoizing = true;
         int limit = 16;
         while (limit-- > 0 && is_pair(form) && (is_symbol(car(form)) || is_macro(car(form)))) {
+            if (is_symbol(car(form)) && is_defined_locally(car(form))) break;
             SCM op = is_symbol(car(form)) ? lookup_env_opt(car(form), env) : car(form);
             if (is_macro(op) && as_obj<MacroObj>(op)->kind != MacroKind::BuiltinMacro &&
                 as_obj<MacroObj>(op)->kind != MacroKind::Syntax) {
-                form = vm().call2(as_obj<MacroObj>(op)->transformer, form, env);
+                bool is_memo = (as_obj<MacroObj>(op)->kind == MacroKind::MemoizingMacro);
+                SCM prev = form;
+                SCM expanded = vm().call2(as_obj<MacroObj>(op)->transformer, form, env);
+                if (is_memo) {
+                    if (all_memoizing && is_pair(memo_root)) {
+                        memoize_macro_in_place(memo_root, expanded);
+                        if (is_pair(expanded)) {
+                            form = memo_root;
+                            continue;
+                        }
+                    } else {
+                        memoize_macro_in_place(prev, expanded);
+                    }
+                } else {
+                    all_memoizing = false;
+                    out_used_nonmemo = true;
+                }
+                form = expanded;
             } else {
                 break;
             }
         }
         return form;
     };
-    auto starts_with_def = [&](SCM e) -> bool {
-        e = maybe_expand_macro(e);
-        if (!is_pair(e)) return false;
-        SCM h = car(e);
-        if (is_syntax_sym(h, BuiltinSyntax::Define, env)) return true;
-        if (is_syntax_sym(h, BuiltinSyntax::Begin, env)) {
-            SCM b = cdr(e);
-            while (is_pair(b)) {
-                SCM sub = maybe_expand_macro(car(b));
-                if (is_pair(sub) && is_syntax_sym(car(sub), BuiltinSyntax::Define, env)) return true;
-                b = cdr(b);
-            }
-        }
-        return false;
-    };
-    if (!starts_with_def(car(body))) return false;
 
-    SCM bindings_rev = SCM_EOL;
-    SCM cur = body;
-    // Flatten leading (define ...), (begin (define ...) ...), and macros expanding to them
-    std::vector<SCM> queue;
-    while (is_pair(cur)) {
-        queue.push_back(car(cur));
-        cur = cdr(cur);
+    ScmRootVec queue(vm().heap());
+    {
+        SCM cur = body;
+        while (is_pair(cur)) {
+            queue.push_back(car(cur));
+            cur = cdr(cur);
+        }
+        if (!cur.is_null()) {
+            vm().error(vm().sym_syntax_error, "eval", "Bad expression ~S", vm().list1(body));
+        }
     }
+
+    bool queue_modified = false;
+    bool first_body_used_nonmemo = false;
+    SCM first_body_raw = SCM_UNDEFINED;
+    SCM bindings_exec_rev = SCM_EOL;
+    SCM bindings_print_rev = SCM_EOL;
     size_t idx = 0;
     while (idx < queue.size()) {
-        SCM form = maybe_expand_macro(queue[idx]);
-        if (is_pair(form) && is_syntax_sym(car(form), BuiltinSyntax::Define, env)) {
-            SCM nm = SCM_BOOL_F, ex = SCM_BOOL_F;
-            desugar_define(form, nm, ex);
-            bindings_rev = vm().cons(vm().list2(nm, ex), bindings_rev);
-            ++idx;
-        } else if (is_pair(form) && is_syntax_sym(car(form), BuiltinSyntax::Begin, env)) {
-            SCM sub = cdr(form);
-            if (sub.is_null()) { ++idx; continue; }
-            std::vector<SCM> spliced;
-            while (is_pair(sub)) { spliced.push_back(car(sub)); sub = cdr(sub); }
-            if (!spliced.empty() && starts_with_def(spliced[0])) {
-                queue.erase(queue.begin() + static_cast<ptrdiff_t>(idx));
-                queue.insert(queue.begin() + static_cast<ptrdiff_t>(idx), spliced.begin(), spliced.end());
-            } else {
-                break;
+        SCM raw = queue[idx];
+        bool used_nm = false;
+        SCM form = maybe_expand_macro(raw, used_nm);
+        if (form != raw) queue_modified = true;
+        if (is_pair(form) && is_unshadowed_syntax(car(form), BuiltinSyntax::Define)) {
+            SCM nm = SCM_BOOL_F, ex_exec = SCM_BOOL_F, ex_print = SCM_BOOL_F;
+            desugar_define(form, nm, ex_exec, out_printable ? &ex_print : nullptr);
+            defined_names.push_back(nm);
+            bindings_exec_rev = vm().cons(vm().list2(nm, ex_exec), bindings_exec_rev);
+            if (out_printable) {
+                bindings_print_rev = vm().cons(vm().list2(nm, ex_print), bindings_print_rev);
             }
+            ++idx;
+        } else if (is_pair(form) && is_unshadowed_syntax(car(form), BuiltinSyntax::Begin)) {
+            SCM sub = cdr(form);
+            if (sub.is_null()) { queue_modified = true; ++idx; continue; }
+            ScmRootVec spliced(vm().heap());
+            while (is_pair(sub)) { spliced.push_back(car(sub)); sub = cdr(sub); }
+            if (!sub.is_null()) {
+                vm().error(vm().sym_syntax_error, "begin", "Bad expression ~S", vm().list1(form));
+            }
+            if (!spliced.empty()) {
+                SCM first_raw = spliced[0];
+                bool sub_nm = false;
+                SCM first_sub = maybe_expand_macro(first_raw, sub_nm);
+                if (first_sub != first_raw) queue_modified = true;
+                if (is_pair(first_sub) &&
+                    (is_unshadowed_syntax(car(first_sub), BuiltinSyntax::Define) ||
+                     is_unshadowed_syntax(car(first_sub), BuiltinSyntax::Begin))) {
+                    spliced[0] = first_sub;
+                    queue.vec.erase(queue.vec.begin() + static_cast<ptrdiff_t>(idx));
+                    queue.vec.insert(queue.vec.begin() + static_cast<ptrdiff_t>(idx), spliced.vec.begin(), spliced.vec.end());
+                    queue.sync();
+                    queue_modified = true;
+                    continue;
+                }
+                spliced[0] = first_sub;
+                SCM rebuilt = SCM_EOL;
+                for (size_t i = spliced.size(); i > 0; --i) rebuilt = vm().cons(spliced[i - 1], rebuilt);
+                queue[idx] = vm().cons(car(form), rebuilt);
+                if (used_nm || sub_nm) {
+                    first_body_used_nonmemo = true;
+                    first_body_raw = raw;
+                }
+            }
+            break;
         } else {
+            if (used_nm) {
+                first_body_used_nonmemo = true;
+                first_body_raw = raw;
+            }
+            queue[idx] = form;
             break;
         }
     }
-    if (bindings_rev.is_null()) return false;
+    if (bindings_exec_rev.is_null()) {
+        // Rebuild the full remaining queue (preserving spliced nested begin forms and
+        // avoiding double-expanding any leading non-define macro during this call).
+        if (queue_modified && idx < queue.size()) {
+            SCM rebuilt_body = SCM_EOL;
+            for (size_t i = queue.size(); i > idx; --i) {
+                rebuilt_body = vm().cons(queue[i - 1], rebuilt_body);
+            }
+            body = rebuilt_body;
+        }
+        return false;
+    }
     SCM rem_body = SCM_EOL;
     for (size_t i = queue.size(); i > idx; --i) {
         rem_body = vm().cons(queue[i - 1], rem_body);
@@ -318,8 +424,20 @@ bool transform_internal_defines(SCM body, SCM env, SCM& out_expr) {
     if (rem_body.is_null()) {
         vm().error(vm().sym_syntax_error, "define", "Missing body expression in ~S", vm().list1(body));
     }
-    SCM bindings = scm_reverse(bindings_rev);
-    out_expr = vm().cons(vm().sym_letrec, vm().cons(bindings, rem_body));
+    SCM rem_body_memo = rem_body;
+    if (first_body_used_nonmemo && !first_body_raw.is_undefined()) {
+        rem_body_memo = vm().cons(first_body_raw, cdr(rem_body));
+    }
+    SCM rev_exec = scm_reverse(bindings_exec_rev);
+    out_expr = vm().cons(vm().builtin_letrec_macro, vm().cons(rev_exec, rem_body));
+    if (out_memo_expr) {
+        *out_memo_expr = (rem_body_memo == rem_body)
+            ? out_expr
+            : vm().cons(vm().builtin_letrec_macro, vm().cons(rev_exec, rem_body_memo));
+    }
+    if (out_printable) {
+        *out_printable = vm().cons(vm().sym_letrec, vm().cons(scm_reverse(bindings_print_rev), rem_body_memo));
+    }
     return true;
 }
 
@@ -349,6 +467,26 @@ void swap_fluid_node(DynWindObj* dw, bool unwinding) {
             dw->b = cur_ds;
             vm().set_current_dynamic_state(dw->a);
         }
+    } else if (dw->kind == DynWindKind::AsyncBlock) {
+        int delta = static_cast<int>(dw->a.to_fixnum());
+        if (unwinding) {
+            vm().async_block_count -= delta;
+            if (vm().async_block_count < 0) vm().async_block_count = 0;
+        } else {
+            if (delta < 0 && vm().async_block_count + delta < 0) {
+                vm().misc_error("call-with-unblocked-asyncs", "asyncs already unblocked");
+            }
+            vm().async_block_count += delta;
+        }
+    } else if (dw->kind == DynWindKind::StackId) {
+        SCM cur_id = vm().current_stack_id;
+        if (unwinding) {
+            dw->a = cur_id;
+            vm().current_stack_id = dw->b;
+        } else {
+            dw->b = cur_id;
+            vm().current_stack_id = dw->a;
+        }
     }
 }
 
@@ -374,11 +512,15 @@ void switch_dynwind(SCM target_dw) {
                 }
             }
             vm().call0(after);
-        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState) {
+        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState ||
+                   dw->kind == DynWindKind::AsyncBlock || dw->kind == DynWindKind::StackId) {
             swap_fluid_node(dw, true);
+            if (dw->kind == DynWindKind::AsyncBlock && vm().async_block_count == 0) {
+                vm().check_pending_signals();
+            }
         } else if (dw->kind == DynWindKind::FlagReset) {
             if (is_a<DynWindObj>(dw->a, ObjTag::DynWind)) {
-                as_obj<DynWindObj>(dw->a)->flags &= ~1U;
+                as_obj<DynWindObj>(dw->a)->extra &= ~1U;
             }
         }
         return;
@@ -416,11 +558,17 @@ void switch_dynwind(SCM target_dw) {
         vm().current_dynwind = dw->parent;
         if (dw->kind == DynWindKind::Wind) {
             vm().call0(dw->b); // after thunk
-        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState) {
+        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState ||
+                   dw->kind == DynWindKind::AsyncBlock || dw->kind == DynWindKind::StackId) {
             swap_fluid_node(dw, true);
+            // Deliver pending asyncs IMMEDIATELY upon leaving an AsyncBlock extent while
+            // enclosing fluid/dynamic-state bindings are still active (matches GNU Guile 1.8)!
+            if (dw->kind == DynWindKind::AsyncBlock && vm().async_block_count == 0) {
+                vm().check_pending_signals();
+            }
         } else if (dw->kind == DynWindKind::FlagReset) {
             if (is_a<DynWindObj>(dw->a, ObjTag::DynWind)) {
-                as_obj<DynWindObj>(dw->a)->flags &= ~1U;
+                as_obj<DynWindObj>(dw->a)->extra &= ~1U;
             }
         }
     }
@@ -432,12 +580,16 @@ void switch_dynwind(SCM target_dw) {
         if (dw->kind == DynWindKind::Wind) {
             vm().call0(dw->a); // before thunk (runs in outer dynwind!)
             vm().current_dynwind = node;
-        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState) {
+        } else if (dw->kind == DynWindKind::Fluid || dw->kind == DynWindKind::DynState ||
+                   dw->kind == DynWindKind::AsyncBlock || dw->kind == DynWindKind::StackId) {
             swap_fluid_node(dw, false);
             vm().current_dynwind = node;
+            if (dw->kind == DynWindKind::AsyncBlock && vm().async_block_count == 0) {
+                vm().check_pending_signals();
+            }
         } else if (dw->kind == DynWindKind::FlagReset) {
             if (is_a<DynWindObj>(dw->a, ObjTag::DynWind)) {
-                as_obj<DynWindObj>(dw->a)->flags |= 1U;
+                as_obj<DynWindObj>(dw->a)->extra |= 1U;
             }
             vm().current_dynwind = node;
         } else {
@@ -447,68 +599,106 @@ void switch_dynwind(SCM target_dw) {
 }
 
 // ============================================================================
-// Quasiquote Recursive Evaluator (R5RS + nested quasiquotes + vectors)
+// Quasiquote Desugarer to Core CEK Expressions (R5RS + nested + vectors)
+// Desugaring to primitive SubrObj/MacroObj nodes guarantees:
+//   1. Full first-class call/cc support inside ,(...) / ,@(..) / #(...).
+//   2. 100% immunity to lexical/global shadowing of quote/cons/append/list->vector.
+//   3. Zero C++ recursion into VM::eval.
 // ============================================================================
 
-SCM eval_quasiquote(SCM form, SCM env, int depth) {
+static bool qq_is_constant(VM& v, SCM form, int depth) noexcept {
+    if (is_vector(form)) return false; // vectors allocate fresh copies (or contain unquotes)
+    if (!is_pair(form)) return true;
+    SCM cur = form;
+    int steps = 0;
+    while (is_pair(cur)) {
+        if (++steps > 512) return false;
+        SCM a = car(cur);
+        if (a == v.sym_unquote || a == v.sym_quasiquote || a == v.sym_unquote_splicing) return false;
+        if (is_pair(a) && !qq_is_constant(v, a, depth)) return false;
+        if (is_vector(a)) return false;
+        cur = cdr(cur);
+    }
+    return !is_vector(cur);
+}
+
+static SCM expand_quasiquote_to_expr(VM& v, SCM form, int depth) {
+    auto mk_quote = [&](SCM datum) -> SCM {
+        return v.list2(v.builtin_quote_macro, datum);
+    };
+    auto mk_cons = [&](SCM a, SCM d) -> SCM {
+        return v.list3(v.prim_cons_subr, a, d);
+    };
+
     if (is_pair(form)) {
         SCM head = car(form);
-        if (head == vm().sym_unquote) {
+        if (head == v.sym_unquote) {
             if (!is_pair(cdr(form)) || !cdr(cdr(form)).is_null()) {
-                vm().error(vm().sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", vm().list1(form));
+                v.error(v.sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", v.list1(form));
             }
             if (depth == 0) {
-                return vm().eval(car(cdr(form)), env);
+                return car(cdr(form));
             }
-            return vm().list2(vm().sym_unquote, eval_quasiquote(car(cdr(form)), env, depth - 1));
+            return mk_cons(mk_quote(v.sym_unquote),
+                           mk_cons(expand_quasiquote_to_expr(v, car(cdr(form)), depth - 1),
+                                   mk_quote(SCM_EOL)));
         }
-        if (head == vm().sym_quasiquote && is_pair(cdr(form)) && cdr(cdr(form)).is_null()) {
-            return vm().list2(vm().sym_quasiquote, eval_quasiquote(car(cdr(form)), env, depth + 1));
+        if (head == v.sym_quasiquote && is_pair(cdr(form)) && cdr(cdr(form)).is_null()) {
+            return mk_cons(mk_quote(v.sym_quasiquote),
+                           mk_cons(expand_quasiquote_to_expr(v, car(cdr(form)), depth + 1),
+                                   mk_quote(SCM_EOL)));
         }
         // Check for unquote-splicing in list position
-        if (is_pair(head) && car(head) == vm().sym_unquote_splicing) {
+        if (is_pair(head) && car(head) == v.sym_unquote_splicing) {
             if (!is_pair(cdr(head)) || !cdr(cdr(head)).is_null()) {
-                vm().error(vm().sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", vm().list1(head));
+                v.error(v.sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", v.list1(head));
             }
             if (depth == 0) {
-                SCM spliced = vm().eval(car(cdr(head)), env);
-                SCM tail = eval_quasiquote(cdr(form), env, 0);
-                if (tail.is_null()) return spliced;
-                return scm_append2(spliced, tail);
+                SCM splice_expr = car(cdr(head));
+                SCM tail_form = cdr(form);
+                if (tail_form.is_null()) return splice_expr;
+                return v.list3(v.prim_append2_subr, splice_expr,
+                               expand_quasiquote_to_expr(v, tail_form, 0));
             }
-            SCM a = vm().list2(vm().sym_unquote_splicing, eval_quasiquote(car(cdr(head)), env, depth - 1));
-            return vm().cons(a, eval_quasiquote(cdr(form), env, depth));
+            SCM a_expr = mk_cons(mk_quote(v.sym_unquote_splicing),
+                                 mk_cons(expand_quasiquote_to_expr(v, car(cdr(head)), depth - 1),
+                                         mk_quote(SCM_EOL)));
+            return mk_cons(a_expr, expand_quasiquote_to_expr(v, cdr(form), depth));
         }
-        SCM a = eval_quasiquote(head, env, depth);
-        SCM d = eval_quasiquote(cdr(form), env, depth);
-        return vm().cons(a, d);
+        if (qq_is_constant(v, form, depth)) {
+            return mk_quote(form);
+        }
+        SCM a_expr = expand_quasiquote_to_expr(v, head, depth);
+        SCM d_expr = expand_quasiquote_to_expr(v, cdr(form), depth);
+        return mk_cons(a_expr, d_expr);
     }
     if (is_vector(form)) {
-        auto* v = as_obj<VectorObj>(form);
-        ScmRootVec out(vm().heap());
-        for (size_t i = 0; i < v->elts.size(); ++i) {
-            SCM e = v->elts[i];
-            if (is_pair(e) && car(e) == vm().sym_unquote_splicing) {
+        auto* vec = as_obj<VectorObj>(form);
+        size_t n = vec->elts.size();
+        SCM lst_expr = mk_quote(SCM_EOL);
+        for (size_t i = n; i > 0; --i) {
+            SCM e = vec->elts[i - 1];
+            if (is_pair(e) && car(e) == v.sym_unquote_splicing) {
                 if (!is_pair(cdr(e)) || !cdr(cdr(e)).is_null()) {
-                    vm().error(vm().sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", vm().list1(e));
+                    v.error(v.sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", v.list1(e));
                 }
                 if (depth == 0) {
-                    SCM spliced = vm().eval(car(cdr(e)), env);
-                    while (is_pair(spliced)) {
-                        out.push_back(car(spliced));
-                        spliced = cdr(spliced);
-                    }
-                    if (!spliced.is_null()) vm().wrong_type_arg("quasiquote", 1, spliced, "proper list");
+                    SCM splice_expr = car(cdr(e));
+                    if (i == n) lst_expr = splice_expr;
+                    else lst_expr = v.list3(v.prim_append2_subr, splice_expr, lst_expr);
                 } else {
-                    out.push_back(vm().list2(vm().sym_unquote_splicing, eval_quasiquote(car(cdr(e)), env, depth - 1)));
+                    SCM a_expr = mk_cons(mk_quote(v.sym_unquote_splicing),
+                                         mk_cons(expand_quasiquote_to_expr(v, car(cdr(e)), depth - 1),
+                                                 mk_quote(SCM_EOL)));
+                    lst_expr = mk_cons(a_expr, lst_expr);
                 }
             } else {
-                out.push_back(eval_quasiquote(e, env, depth));
+                lst_expr = mk_cons(expand_quasiquote_to_expr(v, e, depth), lst_expr);
             }
         }
-        return vm().heap().alloc_scm<VectorObj>(out.vec);
+        return v.list2(v.prim_list_to_vector_subr, lst_expr);
     }
-    return form;
+    return mk_quote(form);
 }
 
 // ============================================================================
@@ -541,13 +731,13 @@ void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, i
             auto* dw = as_obj<DynWindObj>(dw_cur);
             if ((dw->kind == DynWindKind::Catch || dw->kind == DynWindKind::LazyCatch || dw->kind == DynWindKind::ThrowHandler) &&
                 (dw->a == SCM_BOOL_T || dw->a == key)) {
-                if ((dw->kind == DynWindKind::ThrowHandler || dw->kind == DynWindKind::LazyCatch) && (dw->flags & 1U)) {
+                if ((dw->kind == DynWindKind::ThrowHandler || dw->kind == DynWindKind::LazyCatch) && (dw->extra & 1U)) {
                     dw_cur = dw->parent;
                     continue;
                 }
                 if (dw->kind == DynWindKind::ThrowHandler && passed_base) {
                     // Run outer ThrowHandler immediately without unwinding current C++ stack!
-                    dw->flags |= 1U;
+                    dw->extra |= 1U;
                     SCM fr = v.heap().alloc_scm<DynWindObj>(DynWindKind::FlagReset, dw_cur, SCM_BOOL_F, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
                     v.current_dynwind = fr;
                     SCM stk = build_stack_from_cont(st.cont);
@@ -579,6 +769,9 @@ void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, i
         }
         if (restarted) continue;
         if (found.is_false()) {
+            if (v.debug_opts.debug && is_a<ContFrameObj>(st.cont, ObjTag::ContFrame) && v.debug_throw_cont.is_null()) {
+                v.debug_throw_cont = st.cont;
+            }
             throw SchemeThrow(key, throw_args);
         }
         auto* dw = as_obj<DynWindObj>(found);
@@ -602,7 +795,7 @@ void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, i
         }
         if (dw->kind == DynWindKind::ThrowHandler) {
             // Run handler WITHOUT unwinding; mark running and push FlagReset dynwind guard (stays until non-local exit!)
-            dw->flags |= 1U;
+            dw->extra |= 1U;
             SCM fr = v.heap().alloc_scm<DynWindObj>(DynWindKind::FlagReset, found, SCM_BOOL_F, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
             v.current_dynwind = fr;
             SCM stk = build_stack_from_cont(st.cont);
@@ -621,8 +814,8 @@ void dispatch_throw(VM& v, CekState& st, SCM key, SCM throw_args, SCM base_dw, i
         }
         // Regular catch:
         // 1. Optional pre-unwind handler (runs BEFORE unwinding in CEK with running flag!)
-        if (dw->c.is_true() && v.is_procedure(dw->c) && !(dw->flags & 1U)) {
-            dw->flags |= 1U;
+        if (dw->c.is_true() && v.is_procedure(dw->c) && !(dw->extra & 1U)) {
+            dw->extra |= 1U;
             SCM fr = v.heap().alloc_scm<DynWindObj>(DynWindKind::FlagReset, found, SCM_BOOL_F, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
             v.current_dynwind = fr;
             SCM stk = build_stack_from_cont(st.cont);
@@ -676,6 +869,9 @@ SCM run_cek(VM& v, CekState& st) {
             vm_ref.current_cont = saved_cont;
             vm_ref.heap().pop_root_span();
             --vm_ref.trampoline_depth;
+            if (vm_ref.trampoline_depth == 0) {
+                vm_ref.debug_throw_cont = SCM_EOL;
+            }
         }
     } dguard{v, v.current_cont};
 
@@ -735,8 +931,14 @@ SCM run_cek(VM& v, CekState& st) {
                                 if (!is_pair(arg_exprs) || !cdr(arg_exprs).is_null()) {
                                     v.error(v.sym_syntax_error, "quasiquote", "Missing or extra expression in ~S", v.list1(expr));
                                 }
-                                st.val = eval_quasiquote(car(arg_exprs), env, 0);
-                                st.mode = StepMode::ApplyVal;
+                                SCM tmpl = car(arg_exprs);
+                                if (qq_is_constant(v, tmpl, 0)) {
+                                    st.val = tmpl;
+                                    st.mode = StepMode::ApplyVal;
+                                    continue;
+                                }
+                                st.expr = expand_quasiquote_to_expr(v, tmpl, 0);
+                                st.mode = StepMode::Eval;
                                 continue;
                             }
                             case BuiltinSyntax::Lambda: {
@@ -751,7 +953,7 @@ SCM run_cek(VM& v, CekState& st) {
                                 if (body.is_null()) {
                                     v.error(v.sym_syntax_error, "lambda", "Missing expression in ~S", v.list1(expr));
                                 }
-                                if (!is_pair(body)) {
+                                if (!is_pair(body) || scm_ilength(body) < 0) {
                                     v.error(v.sym_syntax_error, "lambda", "Bad expression ~S", v.list1(expr));
                                 }
                                 if (!formals.is_null() && !is_symbol(formals)) {
@@ -815,7 +1017,9 @@ SCM run_cek(VM& v, CekState& st) {
                                     st.mode = StepMode::ApplyVal;
                                     continue;
                                 }
-                                if (!is_pair(arg_exprs)) v.error(v.sym_syntax_error, "begin", "Bad expression ~S", v.list1(expr));
+                                if (!is_pair(arg_exprs) || scm_ilength(arg_exprs) < 0) {
+                                    v.error(v.sym_syntax_error, "begin", "Bad expression ~S", v.list1(expr));
+                                }
                                 if (cdr(arg_exprs).is_null()) {
                                     st.expr = car(arg_exprs);
                                     continue;
@@ -842,15 +1046,32 @@ SCM run_cek(VM& v, CekState& st) {
                                 }
                                 SCM target = car(arg_exprs);
                                 SCM val_expr = car(cdr(arg_exprs));
-                                // If target is a macro call (e.g. (@ (mod) var) or (@@ (mod) var)), expand it first!
-                                if (is_pair(target) && (is_symbol(car(target)) || is_macro(car(target)))) {
-                                    SCM mv = is_symbol(car(target)) ? lookup_env_opt(car(target), env) : car(target);
-                                    if (is_macro(mv)) {
+                                // If target is a macro call (e.g. (@ (mod) var), (@@ (mod) var), or a macro
+                                // expanding to a symbol or generalized target like (car p)), expand it in a loop!
+                                {
+                                    int mlimit = 16;
+                                    while (mlimit-- > 0 && is_pair(target) && (is_symbol(car(target)) || is_macro(car(target)))) {
+                                        SCM mv = is_symbol(car(target)) ? lookup_env_opt(car(target), env) : car(target);
+                                        if (!is_macro(mv)) break;
                                         if (as_obj<MacroObj>(mv)->kind == MacroKind::BuiltinMacro) {
+                                            // Unwrap memoized atomic `(builtin_begin sym)` if present
+                                            if (mv == v.builtin_begin_macro && is_pair(cdr(target)) && cdr(cdr(target)).is_null()) {
+                                                target = car(cdr(target));
+                                                continue;
+                                            }
                                             v.error(v.sym_syntax_error, "set!", "Bad variable in set!: ~S", v.list1(target));
                                         }
+                                        SCM prev_t = target;
                                         SCM expanded = v.call2(as_obj<MacroObj>(mv)->transformer, target, env);
-                                        if (is_variable(expanded) || is_symbol(expanded)) {
+                                        if (as_obj<MacroObj>(mv)->kind == MacroKind::MemoizingMacro) {
+                                            if (is_pair(expanded)) {
+                                                memoize_macro_in_place(prev_t, expanded);
+                                            } else if (is_symbol(expanded) || is_variable(expanded)) {
+                                                if (prev_t == car(arg_exprs)) set_car(arg_exprs, expanded);
+                                                else memoize_macro_in_place(prev_t, expanded);
+                                            }
+                                        }
+                                        if (is_variable(expanded) || is_symbol(expanded) || is_pair(expanded)) {
                                             target = expanded;
                                         } else {
                                             v.error(v.sym_syntax_error, "set!", "Bad variable in set!: ~S", v.list1(target));
@@ -859,7 +1080,10 @@ SCM run_cek(VM& v, CekState& st) {
                                 }
                                 // SRFI-17 generalized set!: (set! (proc arg...) val) => ((setter proc) arg... val)
                                 if (is_pair(target)) {
-                                    SCM setter_call = v.cons(v.list2(v.make_symbol("setter"), car(target)),
+                                    if (scm_ilength(target) < 0) {
+                                        v.error(v.sym_syntax_error, "set!", "Bad target in set!: ~S", v.list1(target));
+                                    }
+                                    SCM setter_call = v.cons(v.list2(v.subr_setter, car(target)),
                                                              scm_append2(cdr(target), v.list1(val_expr)));
                                     st.expr = setter_call;
                                     continue;
@@ -875,6 +1099,11 @@ SCM run_cek(VM& v, CekState& st) {
                                 continue;
                             }
                             case BuiltinSyntax::Define: {
+                                // Internal defines are transformed at body entry; a bare (define ...) inside
+                                // a local lexical scope (after an expression or inside if/cond/etc.) is a syntax-error!
+                                if (is_pair(env) && is_pair(car(env))) {
+                                    v.error(v.sym_syntax_error, "define", "Bad define placement: ~S", v.list1(expr));
+                                }
                                 SCM nm = SCM_BOOL_F, val_expr = SCM_BOOL_F;
                                 desugar_define(expr, nm, val_expr);
                                 // Evaluate val_expr BEFORE creating the local binding so (define x x) sees imported x!
@@ -1073,6 +1302,9 @@ SCM run_cek(VM& v, CekState& st) {
                                     st.mode = StepMode::ApplyVal;
                                     continue;
                                 }
+                                if (!is_pair(arg_exprs) || scm_ilength(arg_exprs) < 0) {
+                                    v.error(v.sym_syntax_error, "and", "Bad expression ~S", v.list1(expr));
+                                }
                                 if (cdr(arg_exprs).is_null()) {
                                     st.expr = car(arg_exprs);
                                     continue;
@@ -1089,6 +1321,9 @@ SCM run_cek(VM& v, CekState& st) {
                                     st.val = SCM_BOOL_F;
                                     st.mode = StepMode::ApplyVal;
                                     continue;
+                                }
+                                if (!is_pair(arg_exprs) || scm_ilength(arg_exprs) < 0) {
+                                    v.error(v.sym_syntax_error, "or", "Bad expression ~S", v.list1(expr));
                                 }
                                 if (cdr(arg_exprs).is_null()) {
                                     st.expr = car(arg_exprs);
@@ -1112,7 +1347,7 @@ SCM run_cek(VM& v, CekState& st) {
                                     SCM cl_it = arg_exprs;
                                     while (is_pair(cl_it)) {
                                         SCM cl = car(cl_it);
-                                        if (!is_pair(cl)) {
+                                        if (!is_pair(cl) || scm_ilength(cl) < 0) {
                                             v.error(v.sym_syntax_error, "cond", "Bad cond clause ~S in ~S", v.list2(cl, expr));
                                         }
                                         if (else_unbound && car(cl) == v.sym_else) {
@@ -1169,7 +1404,7 @@ SCM run_cek(VM& v, CekState& st) {
                                     SCM c = clauses;
                                     while (is_pair(c)) {
                                         SCM cl = car(c);
-                                        if (!is_pair(cl) || !is_pair(cdr(cl))) {
+                                        if (!is_pair(cl) || !is_pair(cdr(cl)) || scm_ilength(cl) < 0) {
                                             v.error(v.sym_syntax_error, "case", "Bad case clause ~S in ~S", v.list2(cl, expr));
                                         }
                                         SCM labels = car(cl);
@@ -1198,21 +1433,45 @@ SCM run_cek(VM& v, CekState& st) {
                             }
                             case BuiltinSyntax::Do: {
                                 // (do ((var init [step]) ...) (test expr ...) command ...)
-                                if (!is_pair(arg_exprs) || !is_pair(cdr(arg_exprs))) {
+                                if (!is_pair(arg_exprs) || !is_pair(cdr(arg_exprs)) || scm_ilength(arg_exprs) < 0) {
                                     v.error(v.sym_syntax_error, "do", "Bad do form: ~S", v.list1(expr));
                                 }
                                 SCM var_specs = car(arg_exprs);
                                 SCM test_and_cmds = cdr(arg_exprs);
-                                // Reduce redundant (var init var) step to (var init) for Guile 1.8 unmemoization compatibility
+                                if (!is_pair(car(test_and_cmds)) || scm_ilength(car(test_and_cmds)) < 0) {
+                                    v.error(v.sym_syntax_error, "do", "Bad do test clause: ~S", v.list1(expr));
+                                }
+                                // Validate all variable specs upfront (proper list, symbol vars, no duplicates, len 2 or 3)
+                                // and reduce redundant (var init var) step to (var init) for Guile 1.8 unmemoization compatibility.
                                 {
+                                    std::vector<SCM> seen_vars;
                                     SCM vs = var_specs;
                                     while (is_pair(vs)) {
                                         SCM sp = car(vs);
-                                        if (is_pair(sp) && is_pair(cdr(sp)) && is_pair(cdr(cdr(sp))) &&
-                                            cdr(cdr(cdr(sp))).is_null() && car(cdr(cdr(sp))) == car(sp)) {
-                                            set_cdr(cdr(sp), SCM_EOL);
+                                        if (!is_pair(sp) || !is_symbol(car(sp)) || !is_pair(cdr(sp))) {
+                                            v.error(v.sym_syntax_error, "do", "Bad do variable spec: ~S", v.list1(sp));
+                                        }
+                                        for (SCM s : seen_vars) {
+                                            if (s == car(sp)) {
+                                                v.error(v.sym_syntax_error, "do", "Duplicate do variable: ~S", v.list1(car(sp)));
+                                            }
+                                        }
+                                        seen_vars.push_back(car(sp));
+                                        SCM step_rest = cdr(cdr(sp));
+                                        if (is_pair(step_rest)) {
+                                            if (!cdr(step_rest).is_null()) {
+                                                v.error(v.sym_syntax_error, "do", "Bad do variable spec: ~S", v.list1(sp));
+                                            }
+                                            if (car(step_rest) == car(sp)) {
+                                                set_cdr(cdr(sp), SCM_EOL);
+                                            }
+                                        } else if (!step_rest.is_null()) {
+                                            v.error(v.sym_syntax_error, "do", "Bad do variable spec: ~S", v.list1(sp));
                                         }
                                         vs = cdr(vs);
+                                    }
+                                    if (!vs.is_null()) {
+                                        v.error(v.sym_syntax_error, "do", "Bad do form: ~S", v.list1(expr));
                                     }
                                 }
                                 if (var_specs.is_null()) {
@@ -1344,6 +1603,7 @@ SCM run_cek(VM& v, CekState& st) {
             }
 
             if (st.mode == StepMode::ApplyProc) {
+                v.check_pending_signals();
                 SCM proc = st.proc;
                 size_t nargs = st.args.size();
 
@@ -1353,9 +1613,9 @@ SCM run_cek(VM& v, CekState& st) {
                     // on deep mutual recursion: when C stack is already past half the
                     // limit and the closure is CEK-compatible (no bytecode-only upvals),
                     // execute it directly on the heap-allocated CEK continuation stack.
-                    bool prefer_cek = (cl->inline_upval_cnt == 0 && cl->upvals.is_false() &&
+                    bool prefer_cek = (!cl->is_compact() && cl->inline_upval_cnt == 0 && cl->upvals.is_false() &&
                                        is_pair(cl->body) &&
-                                       v.c_stack_used() > (v.c_stack_limit_bytes() >> 1));
+                                       (v.debug_opts.debug || v.c_stack_used() > (v.c_stack_limit_bytes() >> 1)));
                     if (!prefer_cek &&
                         (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_should_compile(cl) && bytecode_compile_closure(cl)))) {
                         st.val = bytecode_run_closure(cl, st.args.data(), nargs);
@@ -1364,24 +1624,32 @@ SCM run_cek(VM& v, CekState& st) {
                     }
                     SCM new_env = extend_env_formals(cl->formals, st.args.data(), nargs, cl->env, proc);
                     SCM body = cl->body;
-                    SCM transformed;
-                    if (transform_internal_defines(body, new_env, transformed)) {
-                        cl->body = v.list1(transformed);
+                    SCM doc = SCM_UNDEFINED;
+                    SCM exec_body = body;
+                    if (is_pair(body) && is_string(car(body)) && is_pair(cdr(body))) {
+                        doc = car(body);
+                        exec_body = cdr(body);
+                    }
+                    SCM transformed, printable, memo_expr;
+                    if (transform_internal_defines(exec_body, new_env, transformed, &printable, &memo_expr)) {
+                        // Memoize expanded internal definitions ONCE on the closure while preserving docstring!
+                        cl->body = doc.is_undefined() ? v.list1(memo_expr) : v.list2(doc, memo_expr);
+                        cl->source_body = doc.is_undefined() ? v.list1(printable) : v.list2(doc, printable);
                         st.mode = StepMode::Eval;
                         st.env = new_env;
                         st.expr = transformed;
-                    } else if (cdr(body).is_null()) {
+                    } else if (cdr(exec_body).is_null()) {
                         st.mode = StepMode::Eval;
                         st.env = new_env;
-                        st.expr = car(body);
+                        st.expr = car(exec_body);
                     } else {
                         auto* cf = v.heap().alloc<ContFrameObj>(ContKind::Begin, st.cont);
                         cf->env = new_env;
-                        cf->expr = cdr(body);
+                        cf->expr = cdr(exec_body);
                         st.cont = SCM::from_obj(cf);
                         st.mode = StepMode::Eval;
                         st.env = new_env;
-                        st.expr = car(body);
+                        st.expr = car(exec_body);
                     }
                     continue;
                 }
@@ -1405,6 +1673,7 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::CallCC: {
                             if (nargs != 1) v.wrong_num_args("call-with-current-continuation", proc);
                             SCM k = v.heap().alloc_scm<ContinuationObj>(st.cont, v.current_dynwind, my_depth);
+                            as_obj<ContinuationObj>(k)->stack_id = v.current_stack_id;
                             st.proc = st.args[0];
                             st.args = {k};
                             continue;
@@ -1421,6 +1690,9 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::DynamicWind: {
                             if (nargs != 3) v.wrong_num_args("dynamic-wind", proc);
                             SCM before = st.args[0], thunk = st.args[1], after = st.args[2];
+                            if (!v.is_procedure(before)) v.wrong_type_arg("dynamic-wind", 1, before, "procedure");
+                            if (!v.is_procedure(thunk)) v.wrong_type_arg("dynamic-wind", 2, thunk, "procedure");
+                            if (!v.is_procedure(after)) v.wrong_type_arg("dynamic-wind", 3, after, "procedure");
                             SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::Wind, before, after, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
                             auto* cf = v.heap().alloc<ContFrameObj>(ContKind::DynWindEnter, st.cont);
                             cf->expr = thunk;
@@ -1435,7 +1707,11 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::Catch: {
                             if (nargs < 3 || nargs > 4) v.wrong_num_args("catch", proc);
                             SCM key = st.args[0], thunk = st.args[1], handler = st.args[2];
+                            if (key != SCM_BOOL_T && !is_symbol(key)) v.wrong_type_arg("catch", 1, key, "symbol or #t");
                             SCM pre_unwind = (nargs == 4) ? st.args[3] : SCM_BOOL_F;
+                            if (nargs == 4 && !pre_unwind.is_false() && !v.is_procedure(pre_unwind)) {
+                                v.wrong_type_arg("catch", 4, pre_unwind, "procedure");
+                            }
                             SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::Catch, key, handler, pre_unwind, st.cont, v.current_dynwind, v.next_dw_id++);
                             v.current_dynwind = dw;
                             auto* cf = v.heap().alloc<ContFrameObj>(ContKind::CatchPop, st.cont);
@@ -1448,6 +1724,7 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::LazyCatch: {
                             if (nargs != 3) v.wrong_num_args("lazy-catch", proc);
                             SCM key = st.args[0], thunk = st.args[1], handler = st.args[2];
+                            if (key != SCM_BOOL_T && !is_symbol(key)) v.wrong_type_arg("lazy-catch", 1, key, "symbol or #t");
                             SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::LazyCatch, key, handler, SCM_BOOL_F, st.cont, v.current_dynwind, v.next_dw_id++);
                             v.current_dynwind = dw;
                             auto* cf = v.heap().alloc<ContFrameObj>(ContKind::CatchPop, st.cont);
@@ -1460,6 +1737,7 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::WithThrowHandler: {
                             if (nargs != 3) v.wrong_num_args("with-throw-handler", proc);
                             SCM key = st.args[0], thunk = st.args[1], handler = st.args[2];
+                            if (key != SCM_BOOL_T && !is_symbol(key)) v.wrong_type_arg("with-throw-handler", 1, key, "symbol or #t");
                             SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::ThrowHandler, key, handler, SCM_BOOL_F, st.cont, v.current_dynwind, v.next_dw_id++);
                             v.current_dynwind = dw;
                             auto* cf = v.heap().alloc<ContFrameObj>(ContKind::CatchPop, st.cont);
@@ -1484,13 +1762,65 @@ SCM run_cek(VM& v, CekState& st) {
                             st.args.clear();
                             continue;
                         }
+                        case SpecialSubr::CallWithBlockedAsyncs: {
+                            if (nargs != 1) v.wrong_num_args("call-with-blocked-asyncs", proc);
+                            SCM thunk = st.args[0];
+                            ++v.async_block_count;
+                            SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::AsyncBlock, SCM::from_fixnum(1), SCM_BOOL_F, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
+                            v.current_dynwind = dw;
+                            auto* cf = v.heap().alloc<ContFrameObj>(ContKind::FluidPop, st.cont);
+                            cf->aux = dw;
+                            st.cont = SCM::from_obj(cf);
+                            st.proc = thunk;
+                            st.args.clear();
+                            continue;
+                        }
+                        case SpecialSubr::CallWithUnblockedAsyncs: {
+                            if (nargs != 1) v.wrong_num_args("call-with-unblocked-asyncs", proc);
+                            if (v.async_block_count <= 0) {
+                                v.misc_error("call-with-unblocked-asyncs", "asyncs already unblocked");
+                            }
+                            SCM thunk = st.args[0];
+                            --v.async_block_count;
+                            SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::AsyncBlock, SCM::from_fixnum(-1), SCM_BOOL_F, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
+                            v.current_dynwind = dw;
+                            auto* cf = v.heap().alloc<ContFrameObj>(ContKind::FluidPop, st.cont);
+                            cf->aux = dw;
+                            st.cont = SCM::from_obj(cf);
+                            if (v.async_block_count == 0) v.check_pending_signals();
+                            st.proc = thunk;
+                            st.args.clear();
+                            continue;
+                        }
+                        case SpecialSubr::WithStackId: {
+                            if (nargs != 2) v.wrong_num_args("start-stack", proc);
+                            SCM id = st.args[0], thunk = st.args[1];
+                            SCM old_id = v.current_stack_id;
+                            v.current_stack_id = id;
+                            SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::StackId, id, old_id, SCM_BOOL_F, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
+                            v.current_dynwind = dw;
+                            auto* cf = v.heap().alloc<ContFrameObj>(ContKind::FluidPop, st.cont);
+                            cf->aux = dw;
+                            st.cont = SCM::from_obj(cf);
+                            st.proc = thunk;
+                            st.args.clear();
+                            continue;
+                        }
                         case SpecialSubr::WithFluidsStar: {
                             if (nargs != 3) v.wrong_num_args("with-fluids*", proc);
                             SCM fls = st.args[0], vals = st.args[1], thunk = st.args[2];
+                            // Validate proper lists, fluid types, and equal lengths BEFORE mutating any fluid!
+                            int64_t flen = scm_ilength(fls);
+                            int64_t vlen = scm_ilength(vals);
+                            if (flen < 0) v.wrong_type_arg("with-fluids*", 1, fls, "list");
+                            if (vlen < 0) v.wrong_type_arg("with-fluids*", 2, vals, "list");
+                            if (flen != vlen) v.out_of_range("with-fluids*", vals);
+                            for (SCM fc = fls; is_pair(fc); fc = cdr(fc)) {
+                                if (!is_fluid(car(fc))) v.wrong_type_arg("with-fluids*", 1, car(fc), "fluid");
+                            }
                             SCM fcur = fls, vcur = vals;
                             while (is_pair(fcur) && is_pair(vcur)) {
                                 SCM fl = car(fcur), val = car(vcur);
-                                if (!is_fluid(fl)) v.wrong_type_arg("with-fluids*", 1, fl, "fluid");
                                 SCM old_val = v.fluid_ref(fl);
                                 v.fluid_set(fl, val);
                                 SCM dw = v.heap().alloc_scm<DynWindObj>(DynWindKind::Fluid, fl, val, old_val, SCM_BOOL_F, v.current_dynwind, v.next_dw_id++);
@@ -1521,7 +1851,7 @@ SCM run_cek(VM& v, CekState& st) {
                         }
                         case SpecialSubr::PrimitiveEval: {
                             if (nargs != 1) v.wrong_num_args("primitive-eval", proc);
-                            SCM form = st.args[0];
+                            SCM form = is_pair(st.args[0]) ? scm_copy_tree(st.args[0]) : st.args[0];
                             SCM xform = v.current_module_transformer();
                             if (xform.is_true() && v.is_procedure(xform)) {
                                 form = v.call1(xform, form);
@@ -1554,7 +1884,10 @@ SCM run_cek(VM& v, CekState& st) {
                                 st.env = tl.is_true() ? v.list1(tl) : SCM_EOL;
                                 continue;
                             }
-                            // Allow evaluating in a lexical environment list too
+                            // Allow evaluating in a valid lexical environment list (null or pair)
+                            if (!mod.is_null() && !is_pair(mod)) {
+                                v.wrong_type_arg("eval", 2, mod, "module or environment");
+                            }
                             st.mode = StepMode::Eval;
                             st.expr = form;
                             st.env = mod;
@@ -1593,10 +1926,23 @@ SCM run_cek(VM& v, CekState& st) {
                         case SpecialSubr::OrMap: {
                             if (nargs < 2) v.wrong_num_args(sub->name.c_str(), proc);
                             SCM fn = st.args[0];
+                            if (!v.is_procedure(fn)) {
+                                v.wrong_type_arg(sub->name.c_str(), 1, fn, "procedure");
+                            }
                             int mode = (sub->special == SpecialSubr::Map) ? 0
                                      : (sub->special == SpecialSubr::ForEach) ? 1
                                      : (sub->special == SpecialSubr::AndMap) ? 2 : 3;
-                            // Validate all list args: for core map/for-each (mode 0/1), all must have equal length!
+                            // Validate all list args upfront: for core map/for-each (mode 0/1),
+                            // all must be proper lists of equal length before invoking fn!
+                            if (mode == 0 || mode == 1) {
+                                int64_t expected_len = -1;
+                                for (size_t i = 1; i < nargs; ++i) {
+                                    int64_t len = scm_ilength(st.args[i]);
+                                    if (len < 0) v.wrong_type_arg(sub->name.c_str(), static_cast<int>(i + 1), st.args[i], "proper list");
+                                    if (expected_len < 0) expected_len = len;
+                                    else if (len != expected_len) v.out_of_range(sub->name.c_str(), st.args[i]);
+                                }
+                            }
                             bool any_empty = false;
                             bool any_nonempty = false;
                             std::vector<SCM> call_args;
@@ -1632,6 +1978,235 @@ SCM run_cek(VM& v, CekState& st) {
                             st.cont = SCM::from_obj(cf);
                             st.proc = fn;
                             st.args = std::move(call_args);
+                            continue;
+                        }
+                        case SpecialSubr::CallWithInputString: {
+                            if (nargs != 2) v.wrong_num_args("call-with-input-string", proc);
+                            if (!is_string(st.args[0])) v.wrong_type_arg("call-with-input-string", 1, st.args[0], "string");
+                            if (!v.is_procedure(st.args[1])) v.wrong_type_arg("call-with-input-string", 2, st.args[1], "procedure");
+                            SCM p = make_input_string_port(as_obj<StringObj>(st.args[0])->to_std_string());
+                            st.proc = st.args[1];
+                            st.args = {p};
+                            continue;
+                        }
+                        case SpecialSubr::CallWithOutputString: {
+                            if (nargs != 1) v.wrong_num_args("call-with-output-string", proc);
+                            if (!v.is_procedure(st.args[0])) v.wrong_type_arg("call-with-output-string", 1, st.args[0], "procedure");
+                            SCM p = make_output_string_port();
+                            auto* cf = v.heap().alloc<ContFrameObj>(ContKind::OutputStringFinish, st.cont);
+                            cf->aux = p;
+                            st.cont = SCM::from_obj(cf);
+                            st.proc = st.args[0];
+                            st.args = {p};
+                            continue;
+                        }
+                        case SpecialSubr::HashForEach:
+                        case SpecialSubr::HashFold:
+                        case SpecialSubr::HashForEachHandle:
+                        case SpecialSubr::HashMapToList: {
+                            int mode = (sub->special == SpecialSubr::HashForEach) ? 0
+                                     : (sub->special == SpecialSubr::HashFold) ? 1
+                                     : (sub->special == SpecialSubr::HashForEachHandle) ? 2 : 3;
+                            size_t expected_nargs = (mode == 1) ? 3 : 2;
+                            if (nargs != expected_nargs) v.wrong_num_args(sub->name.c_str(), proc);
+                            SCM fn = st.args[0];
+                            SCM acc = (mode == 1) ? st.args[1] : SCM_EOL;
+                            SCM tbl = st.args[mode == 1 ? 2 : 1];
+                            if (!v.is_procedure(fn)) v.wrong_type_arg(sub->name.c_str(), 1, fn, "procedure");
+                            if (!is_hashtable(tbl)) v.wrong_type_arg(sub->name.c_str(), static_cast<int>(expected_nargs), tbl, "hash table");
+                            auto* ht = as_obj<HashTableObj>(tbl);
+                            SCM head = SCM_EOL, tail = SCM_EOL;
+                            for (SCM b : ht->buckets) {
+                                SCM cur = b;
+                                while (is_pair(cur)) {
+                                    SCM e = car(cur);
+                                    if (mode == 2 || is_pair(e)) {
+                                        SCM cell = v.cons(e, SCM_EOL);
+                                        if (head.is_null()) head = tail = cell;
+                                        else { set_cdr(tail, cell); tail = cell; }
+                                    }
+                                    cur = cdr(cur);
+                                }
+                            }
+                            if (head.is_null()) {
+                                st.val = (mode == 1 || mode == 3) ? acc : SCM_UNSPECIFIED;
+                                st.mode = StepMode::ApplyVal;
+                                continue;
+                            }
+                            SCM first = car(head);
+                            auto* cf = v.heap().alloc<ContFrameObj>(ContKind::HashIter, st.cont);
+                            cf->aux = fn;
+                            cf->expr = cdr(head);
+                            cf->aux2 = acc;
+                            cf->aux3 = SCM::from_fixnum(mode);
+                            st.cont = SCM::from_obj(cf);
+                            st.proc = fn;
+                            if (mode == 1) st.args = {car(first), cdr(first), acc};
+                            else if (mode == 2) st.args = {first};
+                            else st.args = {car(first), cdr(first)};
+                            continue;
+                        }
+                        case SpecialSubr::Sort:
+                        case SpecialSubr::SortX:
+                        case SpecialSubr::RestrictedVecSortX:
+                        case SpecialSubr::SortedP:
+                        case SpecialSubr::Merge: {
+                            auto validate_less = [&](SCM less, const char* sname, int pos) {
+                                if (!v.is_procedure(less)) v.wrong_type_arg(sname, pos, less, "procedure");
+                                if (is_closure(less)) {
+                                    int req = 0; bool rst = false;
+                                    SCM f = as_obj<ClosureObj>(less)->get_formals();
+                                    while (is_pair(f)) { ++req; f = cdr(f); }
+                                    if (!f.is_null()) rst = true;
+                                    if (req > 2 || (!rst && req < 2)) v.wrong_type_arg(sname, pos, less, "2-argument procedure");
+                                } else if (is_subr(less)) {
+                                    auto* s = as_obj<SubrObj>(less);
+                                    if (s->req > 2 || (!s->rst && s->req + s->opt < 2)) v.wrong_type_arg(sname, pos, less, "2-argument procedure");
+                                }
+                            };
+                            auto start_sort_list = [&](SCM lst, size_t n, SCM less, SCM cont) {
+                                while (n > 1) {
+                                    size_t mid = n >> 1;
+                                    SCM lh = SCM_EOL, lt = SCM_EOL;
+                                    SCM cur = lst;
+                                    for (size_t i = 0; i < mid; ++i) {
+                                        SCM c = v.cons(car(cur), SCM_EOL);
+                                        if (lh.is_null()) lh = lt = c;
+                                        else { set_cdr(lt, c); lt = c; }
+                                        cur = cdr(cur);
+                                    }
+                                    auto* rcf = v.heap().alloc<ContFrameObj>(ContKind::SortRight, cont);
+                                    rcf->aux = less;
+                                    rcf->expr = cur;
+                                    rcf->aux2 = SCM::from_fixnum(static_cast<int64_t>(n - mid));
+                                    cont = SCM::from_obj(rcf);
+                                    lst = lh;
+                                    n = mid;
+                                }
+                                st.cont = cont;
+                                st.val = lst;
+                                st.mode = StepMode::ApplyVal;
+                            };
+
+                            if (sub->special == SpecialSubr::Merge) {
+                                if (nargs != 3) v.wrong_num_args(sub->name.c_str(), proc);
+                                SCM l1 = st.args[0], l2 = st.args[1], less = st.args[2];
+                                if (scm_ilength(l1) < 0) v.wrong_type_arg(sub->name.c_str(), 1, l1, "proper list");
+                                if (scm_ilength(l2) < 0) v.wrong_type_arg(sub->name.c_str(), 2, l2, "proper list");
+                                validate_less(less, sub->name.c_str(), 3);
+                                if (l1.is_null()) { st.val = l2; st.mode = StepMode::ApplyVal; continue; }
+                                if (l2.is_null()) { st.val = l1; st.mode = StepMode::ApplyVal; continue; }
+                                auto* mcf = v.heap().alloc<ContFrameObj>(ContKind::SortMergeStep, st.cont);
+                                mcf->aux = less;
+                                mcf->expr = l1;
+                                mcf->aux2 = l2;
+                                mcf->aux3 = SCM_EOL;
+                                st.cont = SCM::from_obj(mcf);
+                                st.proc = less;
+                                st.args = {car(l2), car(l1)};
+                                continue;
+                            }
+
+                            if (sub->special == SpecialSubr::RestrictedVecSortX) {
+                                if (nargs != 4) v.wrong_num_args("restricted-vector-sort!", proc);
+                                SCM vec = st.args[0], less = st.args[1];
+                                if (!is_vector(vec)) v.wrong_type_arg("restricted-vector-sort!", 1, vec, "vector");
+                                validate_less(less, "restricted-vector-sort!", 2);
+                                auto* vo = as_obj<VectorObj>(vec);
+                                int64_t start = scm_to_int64(st.args[2], "restricted-vector-sort!", 3);
+                                int64_t end = scm_to_int64(st.args[3], "restricted-vector-sort!", 4);
+                                if (start < 0 || end < start || static_cast<size_t>(end) > vo->elts.size()) {
+                                    v.out_of_range("restricted-vector-sort!", st.args[2]);
+                                }
+                                size_t len = static_cast<size_t>(end - start);
+                                if (len <= 1) { st.val = vec; st.mode = StepMode::ApplyVal; continue; }
+                                SCM items = SCM_EOL;
+                                for (int64_t i = end - 1; i >= start; --i) {
+                                    items = v.cons(vo->elts[static_cast<size_t>(i)], items);
+                                }
+                                auto* fcf = v.heap().alloc<ContFrameObj>(ContKind::SortFinish, st.cont);
+                                fcf->aux = vec;
+                                fcf->aux2 = SCM::from_fixnum(10); // restricted-vector-sort!
+                                fcf->aux3 = SCM::from_fixnum(start);
+                                start_sort_list(items, len, less, SCM::from_obj(fcf));
+                                continue;
+                            }
+
+                            if (nargs != 2) v.wrong_num_args(sub->name.c_str(), proc);
+                            SCM seq = st.args[0], less = st.args[1];
+                            validate_less(less, sub->name.c_str(), 2);
+                            bool destructive = (sub->special == SpecialSubr::SortX);
+                            bool is_sorted_q = (sub->special == SpecialSubr::SortedP);
+
+                            SCM items = SCM_EOL;
+                            size_t len = 0;
+                            int smode = 0; // 0=list,1=list!,2=vec,3=vec!,4=uvec,5=uvec!,6=arrv,7=arrv!,8=arru,9=arru!
+                            if (seq.is_null()) {
+                                st.val = is_sorted_q ? SCM_BOOL_T : SCM_EOL;
+                                st.mode = StepMode::ApplyVal;
+                                continue;
+                            } else if (is_pair(seq)) {
+                                int64_t il = scm_ilength(seq);
+                                if (il < 0) v.wrong_type_arg(sub->name.c_str(), 1, seq, "proper list");
+                                len = static_cast<size_t>(il);
+                                smode = destructive ? 1 : 0;
+                                SCM head = SCM_EOL, tail = SCM_EOL;
+                                for (SCM p = seq; is_pair(p); p = cdr(p)) {
+                                    SCM c = v.cons(car(p), SCM_EOL);
+                                    if (head.is_null()) head = tail = c;
+                                    else { set_cdr(tail, c); tail = c; }
+                                }
+                                items = head;
+                            } else if (is_vector(seq)) {
+                                auto* vo = as_obj<VectorObj>(seq);
+                                len = vo->elts.size();
+                                smode = destructive ? 3 : 2;
+                                for (size_t i = len; i > 0; --i) items = v.cons(vo->elts[i - 1], items);
+                            } else if (is_uniform_vector(seq)) {
+                                auto* uv = as_obj<UniformVectorObj>(seq);
+                                len = uv->length;
+                                smode = destructive ? 5 : 4;
+                                for (size_t i = len; i > 0; --i) items = v.cons(uniform_vector_ref(uv, i - 1), items);
+                            } else if (is_array(seq)) {
+                                auto* ar = as_obj<ArrayObj>(seq);
+                                if (ar->dims.size() != 1 || (!is_vector(ar->base_vec) && !is_uniform_vector(ar->base_vec))) {
+                                    v.wrong_type_arg(sub->name.c_str(), 1, seq, "list or vector");
+                                }
+                                int64_t alen = (ar->dims[0].ubnd < ar->dims[0].lbnd) ? 0 : (ar->dims[0].ubnd - ar->dims[0].lbnd + 1);
+                                len = static_cast<size_t>(alen);
+                                if (is_vector(ar->base_vec)) {
+                                    smode = destructive ? 7 : 6;
+                                    auto* vo = as_obj<VectorObj>(ar->base_vec);
+                                    for (int64_t i = alen - 1; i >= 0; --i) {
+                                        items = v.cons(vo->elts[static_cast<size_t>(ar->base_offset + i * ar->dims[0].inc)], items);
+                                    }
+                                } else {
+                                    smode = destructive ? 9 : 8;
+                                    auto* uv = as_obj<UniformVectorObj>(ar->base_vec);
+                                    for (int64_t i = alen - 1; i >= 0; --i) {
+                                        items = v.cons(uniform_vector_ref(uv, static_cast<size_t>(ar->base_offset + i * ar->dims[0].inc)), items);
+                                    }
+                                }
+                            } else {
+                                v.wrong_type_arg(sub->name.c_str(), 1, seq, "list or vector");
+                            }
+
+                            if (is_sorted_q) {
+                                if (len <= 1) { st.val = SCM_BOOL_T; st.mode = StepMode::ApplyVal; continue; }
+                                auto* scf = v.heap().alloc<ContFrameObj>(ContKind::SortedStep, st.cont);
+                                scf->aux = less;
+                                scf->expr = cdr(items);
+                                st.cont = SCM::from_obj(scf);
+                                st.proc = less;
+                                st.args = {car(cdr(items)), car(items)};
+                                continue;
+                            }
+
+                            auto* fcf = v.heap().alloc<ContFrameObj>(ContKind::SortFinish, st.cont);
+                            fcf->aux = seq;
+                            fcf->aux2 = SCM::from_fixnum(smode);
+                            fcf->aux3 = SCM::from_fixnum(0);
+                            start_sort_list(items, len, less, SCM::from_obj(fcf));
                             continue;
                         }
                         default:
@@ -1768,7 +2343,13 @@ SCM run_cek(VM& v, CekState& st) {
                     auto* so = as_obj<StructObj>(proc);
                     uint32_t of = obj_class_flags(proc);
                     if ((of & CLASSF_PURE_GENERIC) != 0) {
-                        st.val = goops_apply_generic(proc, st.args.data(), nargs);
+                        bool is_clo = false;
+                        SCM res = goops_resolve_generic(proc, st.args.data(), nargs, is_clo);
+                        if (is_clo) {
+                            st.proc = res;
+                            continue;
+                        }
+                        st.val = res;
                         st.mode = StepMode::ApplyVal;
                         continue;
                     }
@@ -1867,16 +2448,14 @@ SCM run_cek(VM& v, CekState& st) {
             case ContKind::SetVar: {
                 if (is_variable(cf->expr)) {
                     auto* vo = as_obj<VariableObj>(cf->expr);
-                    vo->value = st.val;
-                    v.notify_var_mutated(vo);
+                    v.set_variable_value(vo, st.val);
                 } else {
                     auto loc = lookup_binding(cf->expr, cf->env, false);
                     if (loc.kind == BindingKind::LocalCar) set_car(loc.cell, st.val);
                     else if (loc.kind == BindingKind::LocalCdr) set_cdr(loc.cell, st.val);
                     else if (loc.kind == BindingKind::GlobalVar) {
                         auto* vo = as_obj<VariableObj>(loc.cell);
-                        vo->value = st.val;
-                        v.notify_var_mutated(vo);
+                        v.set_variable_value(vo, st.val);
                     }
                     else v.error(v.sym_unbound_variable, "set!", "Unbound variable: ~S", v.list1(cf->expr));
                 }
@@ -1887,9 +2466,11 @@ SCM run_cek(VM& v, CekState& st) {
 
             case ContKind::Define: {
                 SCM var = v.sym2var(cf->expr, cf->aux, true);
+                if (!is_variable(var)) {
+                    v.misc_error("define", "Cannot define in read-only environment: ~S", v.list1(cf->expr));
+                }
                 auto* vo = as_obj<VariableObj>(var);
-                vo->value = st.val;
-                v.notify_var_mutated(vo);
+                v.set_variable_value(vo, st.val);
                 if (v.debug_opts.procnames) {
                     if (is_closure(st.val) && v.procedure_property(st.val, v.sym_name).is_false()) {
                         v.set_procedure_property(st.val, v.sym_name, cf->expr);
@@ -2139,7 +2720,7 @@ SCM run_cek(VM& v, CekState& st) {
                 // Check SRFI-61: (generator guard => receiver)
                 if (arrow_unbound && is_pair(body) && is_pair(cdr(body)) &&
                     car(cdr(body)) == v.sym_arrow && is_pair(cdr(cdr(body)))) {
-                    std::vector<SCM> gvals;
+                    ScmRootVec gvals(v.heap());
                     if (is_values(st.val)) {
                         SCM cur = as_obj<ValuesObj>(st.val)->values;
                         while (is_pair(cur)) { gvals.push_back(car(cur)); cur = cdr(cur); }
@@ -2152,7 +2733,7 @@ SCM run_cek(VM& v, CekState& st) {
                         SCM recv_fn = v.eval(car(cdr(cdr(body))), cf->env);
                         st.mode = StepMode::ApplyProc;
                         st.proc = recv_fn;
-                        st.args = std::move(gvals);
+                        st.args = std::move(gvals.vec);
                         continue;
                     }
                     // Guard failed: fall through to rem_clauses
@@ -2418,34 +2999,8 @@ SCM run_cek(VM& v, CekState& st) {
             }
 
             case ContKind::MacroExpand: {
-                // Guile 1.8 semantics: MemoizingMacro (defmacro / define-macro / procedure->memoizing-macro)
-                // overwrites the macro call pair in-place so the macro is expanded ONCE, never again!
-                if (is_macro(cf->aux) && as_obj<MacroObj>(cf->aux)->kind == MacroKind::MemoizingMacro &&
-                    is_pair(cf->expr) && st.val != cf->expr) {
-                    // Check target pair doesn't appear inside expanded form (prevent cycles)
-                    auto contains_cell = [](auto& self, SCM val, SCM target, int depth) noexcept -> bool {
-                        if (!is_pair(val)) return false;
-                        if (val == target) return true;
-                        if (depth > 24) return true;
-                        SCM cur = val;
-                        int steps = 0;
-                        while (is_pair(cur)) {
-                            if (cur == target || ++steps > 256) return true;
-                            if (self(self, car(cur), target, depth + 1)) return true;
-                            cur = cdr(cur);
-                        }
-                        return cur == target;
-                    };
-                    if (!contains_cell(contains_cell, st.val, cf->expr, 0)) {
-                        auto* p = as_obj<PairObj>(cf->expr);
-                        if (is_pair(st.val)) {
-                            p->car = car(st.val);
-                            p->cdr = cdr(st.val);
-                        } else if (is_macro(v.builtin_begin_macro)) {
-                            p->car = v.builtin_begin_macro;
-                            p->cdr = v.list1(st.val);
-                        }
-                    }
+                if (is_macro(cf->aux) && as_obj<MacroObj>(cf->aux)->kind == MacroKind::MemoizingMacro) {
+                    memoize_macro_in_place(cf->expr, st.val);
                 }
                 // Evaluate the expanded form in the original env!
                 st.mode = StepMode::Eval;
@@ -2528,6 +3083,9 @@ SCM run_cek(VM& v, CekState& st) {
                 auto* dw = as_obj<DynWindObj>(cf->aux);
                 v.current_dynwind = dw->parent;
                 swap_fluid_node(dw, true);
+                if (dw->kind == DynWindKind::AsyncBlock && v.async_block_count == 0) {
+                    v.check_pending_signals();
+                }
                 st.mode = StepMode::ApplyVal;
                 continue;
             }
@@ -2618,10 +3176,276 @@ SCM run_cek(VM& v, CekState& st) {
                 continue;
             }
 
+            case ContKind::OutputStringFinish: {
+                auto* po = as_obj<PortObj>(cf->aux);
+                if (po->closed) v.wrong_type_arg("get-output-string", 1, cf->aux, "open output string port");
+                st.val = v.make_string(po->str_buf);
+                st.mode = StepMode::ApplyVal;
+                continue;
+            }
+
+            case ContKind::HashIter: {
+                int mode = static_cast<int>(cf->aux3.to_fixnum());
+                SCM acc = cf->aux2;
+                if (mode == 1) acc = st.val;
+                else if (mode == 3) acc = v.cons(st.val, acc);
+                if (cf->expr.is_null()) {
+                    st.val = (mode == 1 || mode == 3) ? acc : SCM_UNSPECIFIED;
+                    st.mode = StepMode::ApplyVal;
+                    continue;
+                }
+                SCM first = car(cf->expr);
+                auto* ncf = v.heap().alloc<ContFrameObj>(ContKind::HashIter, st.cont);
+                ncf->aux = cf->aux;
+                ncf->expr = cdr(cf->expr);
+                ncf->aux2 = acc;
+                ncf->aux3 = cf->aux3;
+                st.cont = SCM::from_obj(ncf);
+                st.mode = StepMode::ApplyProc;
+                st.proc = cf->aux;
+                if (mode == 1) st.args = {car(first), cdr(first), acc};
+                else if (mode == 2) st.args = {first};
+                else st.args = {car(first), cdr(first)};
+                continue;
+            }
+
+            case ContKind::SortRight: {
+                // st.val = left_sorted; now sort cf->expr (right, len cf->aux2) then merge!
+                SCM less = cf->aux;
+                SCM right = cf->expr;
+                size_t rlen = static_cast<size_t>(cf->aux2.to_fixnum());
+                auto* mcf = v.heap().alloc<ContFrameObj>(ContKind::SortMergeInit, st.cont);
+                mcf->aux = less;
+                mcf->expr = st.val; // left_sorted
+                SCM cont = SCM::from_obj(mcf);
+                while (rlen > 1) {
+                    size_t mid = rlen >> 1;
+                    SCM lh = SCM_EOL, lt = SCM_EOL;
+                    SCM cur = right;
+                    for (size_t i = 0; i < mid; ++i) {
+                        SCM c = v.cons(car(cur), SCM_EOL);
+                        if (lh.is_null()) lh = lt = c;
+                        else { set_cdr(lt, c); lt = c; }
+                        cur = cdr(cur);
+                    }
+                    auto* rcf = v.heap().alloc<ContFrameObj>(ContKind::SortRight, cont);
+                    rcf->aux = less;
+                    rcf->expr = cur;
+                    rcf->aux2 = SCM::from_fixnum(static_cast<int64_t>(rlen - mid));
+                    cont = SCM::from_obj(rcf);
+                    right = lh;
+                    rlen = mid;
+                }
+                st.cont = cont;
+                st.val = right;
+                st.mode = StepMode::ApplyVal;
+                continue;
+            }
+
+            case ContKind::SortMergeInit: {
+                SCM less = cf->aux;
+                SCM left = cf->expr;
+                SCM right = st.val;
+                if (left.is_null()) { st.val = right; st.mode = StepMode::ApplyVal; continue; }
+                if (right.is_null()) { st.val = left; st.mode = StepMode::ApplyVal; continue; }
+                auto* mcf = v.heap().alloc<ContFrameObj>(ContKind::SortMergeStep, st.cont);
+                mcf->aux = less;
+                mcf->expr = left;
+                mcf->aux2 = right;
+                mcf->aux3 = SCM_EOL;
+                st.cont = SCM::from_obj(mcf);
+                st.mode = StepMode::ApplyProc;
+                st.proc = less;
+                st.args = {car(right), car(left)};
+                continue;
+            }
+
+            case ContKind::SortMergeStep: {
+                SCM less = cf->aux;
+                SCM left = cf->expr;
+                SCM right = cf->aux2;
+                SCM rev_acc = cf->aux3;
+                if (st.val.is_true()) {
+                    rev_acc = v.cons(car(right), rev_acc);
+                    right = cdr(right);
+                } else {
+                    rev_acc = v.cons(car(left), rev_acc);
+                    left = cdr(left);
+                }
+                if (left.is_null() || right.is_null()) {
+                    SCM res = left.is_null() ? right : left;
+                    while (is_pair(rev_acc)) {
+                        res = v.cons(car(rev_acc), res);
+                        rev_acc = cdr(rev_acc);
+                    }
+                    st.val = res;
+                    st.mode = StepMode::ApplyVal;
+                    continue;
+                }
+                auto* mcf = v.heap().alloc<ContFrameObj>(ContKind::SortMergeStep, st.cont);
+                mcf->aux = less;
+                mcf->expr = left;
+                mcf->aux2 = right;
+                mcf->aux3 = rev_acc;
+                st.cont = SCM::from_obj(mcf);
+                st.mode = StepMode::ApplyProc;
+                st.proc = less;
+                st.args = {car(right), car(left)};
+                continue;
+            }
+
+            case ContKind::SortFinish: {
+                SCM seq = cf->aux;
+                int smode = static_cast<int>(cf->aux2.to_fixnum());
+                int64_t start_off = cf->aux3.to_fixnum();
+                SCM sorted = st.val;
+                switch (smode) {
+                case 0: // sort list
+                    st.val = sorted;
+                    break;
+                case 1: { // sort! list (safe even if comparator mutated spine!)
+                    SCM cur = seq, s = sorted;
+                    while (is_pair(cur) && is_pair(s)) {
+                        set_car(cur, car(s));
+                        cur = cdr(cur);
+                        s = cdr(s);
+                    }
+                    st.val = seq;
+                    break;
+                }
+                case 2: // sort vector
+                case 6: { // sort 1D vector array
+                    ScmRootVec out(v.heap());
+                    for (SCM s = sorted; is_pair(s); s = cdr(s)) out.push_back(car(s));
+                    st.val = v.heap().alloc_scm<VectorObj>(std::move(out.vec));
+                    break;
+                }
+                case 3: { // sort! vector
+                    auto* vo = as_obj<VectorObj>(seq);
+                    size_t i = 0;
+                    for (SCM s = sorted; is_pair(s) && i < vo->elts.size(); s = cdr(s), ++i) {
+                        vo->elts[i] = car(s);
+                        v.heap().write_barrier(vo, vo->elts[i]);
+                    }
+                    st.val = seq;
+                    break;
+                }
+                case 4: // sort uniform vector
+                case 8: { // sort 1D uniform vector array
+                    UniformType ut = is_uniform_vector(seq)
+                        ? as_obj<UniformVectorObj>(seq)->utype
+                        : as_obj<UniformVectorObj>(as_obj<ArrayObj>(seq)->base_vec)->utype;
+                    size_t n = static_cast<size_t>(scm_ilength(sorted));
+                    auto* nuv = v.heap().alloc<UniformVectorObj>(ut, n);
+                    size_t i = 0;
+                    for (SCM s = sorted; is_pair(s) && i < n; s = cdr(s), ++i) {
+                        uniform_vector_set(nuv, i, car(s));
+                    }
+                    st.val = SCM::from_obj(nuv);
+                    break;
+                }
+                case 5: { // sort! uniform vector
+                    auto* uv = as_obj<UniformVectorObj>(seq);
+                    size_t i = 0;
+                    for (SCM s = sorted; is_pair(s) && i < uv->length; s = cdr(s), ++i) {
+                        uniform_vector_set(uv, i, car(s));
+                    }
+                    st.val = seq;
+                    break;
+                }
+                case 7: { // sort! 1D vector array
+                    auto* ar = as_obj<ArrayObj>(seq);
+                    auto* vo = as_obj<VectorObj>(ar->base_vec);
+                    int64_t alen = (ar->dims[0].ubnd < ar->dims[0].lbnd) ? 0 : (ar->dims[0].ubnd - ar->dims[0].lbnd + 1);
+                    int64_t i = 0;
+                    for (SCM s = sorted; is_pair(s) && i < alen; s = cdr(s), ++i) {
+                        size_t idx = static_cast<size_t>(ar->base_offset + i * ar->dims[0].inc);
+                        vo->elts[idx] = car(s);
+                        v.heap().write_barrier(vo, vo->elts[idx]);
+                    }
+                    st.val = seq;
+                    break;
+                }
+                case 9: { // sort! 1D uniform vector array
+                    auto* ar = as_obj<ArrayObj>(seq);
+                    auto* uv = as_obj<UniformVectorObj>(ar->base_vec);
+                    int64_t alen = (ar->dims[0].ubnd < ar->dims[0].lbnd) ? 0 : (ar->dims[0].ubnd - ar->dims[0].lbnd + 1);
+                    int64_t i = 0;
+                    for (SCM s = sorted; is_pair(s) && i < alen; s = cdr(s), ++i) {
+                        size_t idx = static_cast<size_t>(ar->base_offset + i * ar->dims[0].inc);
+                        uniform_vector_set(uv, idx, car(s));
+                    }
+                    st.val = seq;
+                    break;
+                }
+                case 10: { // restricted-vector-sort!
+                    auto* vo = as_obj<VectorObj>(seq);
+                    size_t i = static_cast<size_t>(start_off);
+                    for (SCM s = sorted; is_pair(s) && i < vo->elts.size(); s = cdr(s), ++i) {
+                        vo->elts[i] = car(s);
+                        v.heap().write_barrier(vo, vo->elts[i]);
+                    }
+                    st.val = seq;
+                    break;
+                }
+                default:
+                    st.val = sorted;
+                    break;
+                }
+                st.mode = StepMode::ApplyVal;
+                continue;
+            }
+
+            case ContKind::SortedStep: {
+                if (st.val.is_true()) {
+                    st.val = SCM_BOOL_F;
+                    st.mode = StepMode::ApplyVal;
+                    continue;
+                }
+                SCM rem = cf->expr;
+                if (!is_pair(rem) || !is_pair(cdr(rem))) {
+                    st.val = SCM_BOOL_T;
+                    st.mode = StepMode::ApplyVal;
+                    continue;
+                }
+                auto* scf = v.heap().alloc<ContFrameObj>(ContKind::SortedStep, st.cont);
+                scf->aux = cf->aux;
+                scf->expr = cdr(rem);
+                st.cont = SCM::from_obj(scf);
+                st.mode = StepMode::ApplyProc;
+                st.proc = cf->aux;
+                st.args = {car(cdr(rem)), car(rem)};
+                continue;
+            }
+
             default:
                 return st.val;
             }
         } catch (const SchemeThrow& ex) {
+            if (v.debug_opts.debug && is_a<ContFrameObj>(v.debug_throw_cont, ObjTag::ContFrame)) {
+                // Clone the inner throwing debug frame chain onto st.cont without mutating any captured continuation!
+                std::vector<ContFrameObj*> chain;
+                SCM cur = v.debug_throw_cont;
+                v.debug_throw_cont = SCM_EOL;
+                while (is_a<ContFrameObj>(cur, ObjTag::ContFrame) && chain.size() < 64) {
+                    auto* cf = as_obj<ContFrameObj>(cur);
+                    chain.push_back(cf);
+                    cur = cf->next;
+                }
+                SCM merged = st.cont;
+                for (size_t i = chain.size(); i > 0; --i) {
+                    auto* src = chain[i - 1];
+                    auto* copy = v.heap().alloc<ContFrameObj>(src->kind, merged);
+                    copy->expr = src->expr;
+                    copy->env = src->env;
+                    copy->aux = src->aux;
+                    copy->aux2 = src->aux2;
+                    copy->aux3 = src->aux3;
+                    copy->vals.assign_from(src->vals.data(), src->vals.size());
+                    merged = SCM::from_obj(copy);
+                }
+                st.cont = merged;
+            }
             dispatch_throw(v, st, ex.key, ex.args, base_dw, my_depth);
         } catch (const ContinuationEscape& esc) {
             if (esc.target_vm_depth == -1 && esc.target_depth == my_depth) {
@@ -2652,6 +3476,7 @@ SCM VM::eval(SCM expr, SCM env) {
 }
 
 SCM VM::primitive_eval(SCM expr) {
+    if (is_pair(expr)) expr = scm_copy_tree(expr);
     SCM xform = current_module_transformer();
     if (xform.is_true() && is_procedure(xform)) {
         expr = call1(xform, expr);
@@ -2679,7 +3504,10 @@ void switch_dynwind_pub(SCM target_dw) {
 SCM VM::apply(SCM proc, const SCM* args, size_t nargs) {
     if (is_closure(proc)) {
         auto* cl = as_obj<ClosureObj>(proc);
-        if (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_compile_closure(cl))) {
+        bool prefer_cek = (debug_opts.debug && !cl->is_compact() && cl->inline_upval_cnt == 0 &&
+                           cl->upvals.is_false() && is_pair(cl->body));
+        if (!prefer_cek &&
+            (is_bytecode(cl->bytecode) || (cl->bytecode.is_false() && bytecode_should_compile(cl) && bytecode_compile_closure(cl)))) {
             return bytecode_run_closure(cl, args, nargs);
         }
     } else if (is_subr(proc) && !debug_opts.debug) {
@@ -2794,6 +3622,7 @@ void display_error_impl(SCM stack, SCM port, SCM subr, SCM message, SCM args, SC
 void VM::init_eval() {
     the_last_stack_fluid = make_fluid(SCM_BOOL_F);
     define("the-last-stack", the_last_stack_fluid);
+    current_stack_id = SCM_BOOL_T;
 
     // Register built-in syntax macros
     auto reg_syntax = [this](const char* name, BuiltinSyntax bs) -> SCM {
@@ -2804,16 +3633,39 @@ void VM::init_eval() {
         define_sym(sym, ms);
         return ms;
     };
-    reg_syntax("quote", BuiltinSyntax::Quote);
+    builtin_quote_macro = reg_syntax("quote", BuiltinSyntax::Quote);
     reg_syntax("quasiquote", BuiltinSyntax::Quasiquote);
-    reg_syntax("lambda", BuiltinSyntax::Lambda);
+    builtin_lambda_macro = reg_syntax("lambda", BuiltinSyntax::Lambda);
     reg_syntax("if", BuiltinSyntax::If);
     reg_syntax("set!", BuiltinSyntax::SetX);
     reg_syntax("define", BuiltinSyntax::Define);
     builtin_begin_macro = reg_syntax("begin", BuiltinSyntax::Begin);
+
+    // Internal shadow-proof primitive SubrObjs used by quasiquote desugaring
+    {
+        auto* sc = heap_.alloc<SubrObj>("quasiquote-cons", 2, 0, false,
+            [](const SCM* a, size_t) -> SCM { return vm().cons(a[0], a[1]); });
+        sc->raw_fn = [](const SCM* a, size_t) -> SCM { return vm().cons(a[0], a[1]); };
+        prim_cons_subr = SCM::from_obj(sc);
+
+        auto* sa = heap_.alloc<SubrObj>("quasiquote-append", 2, 0, false,
+            [](const SCM* a, size_t) -> SCM { return a[1].is_null() ? a[0] : scm_append2(a[0], a[1]); });
+        sa->raw_fn = [](const SCM* a, size_t) -> SCM { return a[1].is_null() ? a[0] : scm_append2(a[0], a[1]); };
+        prim_append2_subr = SCM::from_obj(sa);
+
+        auto* sv = heap_.alloc<SubrObj>("quasiquote-list->vector", 1, 0, false,
+            [](const SCM* a, size_t) -> SCM {
+                std::vector<SCM> elts;
+                SCM cur = a[0];
+                while (is_pair(cur)) { elts.push_back(car(cur)); cur = cdr(cur); }
+                if (!cur.is_null()) vm().wrong_type_arg("quasiquote", 1, a[0], "proper list");
+                return vm().heap().alloc_scm<VectorObj>(std::move(elts));
+            });
+        prim_list_to_vector_subr = SCM::from_obj(sv);
+    }
     reg_syntax("let", BuiltinSyntax::Let);
     reg_syntax("let*", BuiltinSyntax::LetStar);
-    reg_syntax("letrec", BuiltinSyntax::Letrec);
+    builtin_letrec_macro = reg_syntax("letrec", BuiltinSyntax::Letrec);
     reg_syntax("cond", BuiltinSyntax::Cond);
     reg_syntax("case", BuiltinSyntax::Case);
     reg_syntax("do", BuiltinSyntax::Do);
@@ -2876,8 +3728,11 @@ void VM::init_eval() {
     define_proc("lazy-catch", 3, 0, false, noop_fn, SpecialSubr::LazyCatch);
     define_proc("with-throw-handler", 3, 0, false, noop_fn, SpecialSubr::WithThrowHandler);
     define_proc("with-fluid*", 3, 0, false, noop_fn, SpecialSubr::WithFluidStar);
+    subr_with_stack_id = make_subr("start-stack", 2, 0, false, noop_fn, SpecialSubr::WithStackId);
     define_proc("with-fluids*", 3, 0, false, noop_fn, SpecialSubr::WithFluidsStar);
     define_proc("with-dynamic-state", 2, 0, false, noop_fn, SpecialSubr::WithDynamicState);
+    define_proc("call-with-blocked-asyncs", 1, 0, false, noop_fn, SpecialSubr::CallWithBlockedAsyncs);
+    define_proc("call-with-unblocked-asyncs", 1, 0, false, noop_fn, SpecialSubr::CallWithUnblockedAsyncs);
     define_proc("eval", 2, 0, false, noop_fn, SpecialSubr::Eval);
     define_proc("primitive-eval", 1, 0, false, noop_fn, SpecialSubr::PrimitiveEval);
     define_proc("local-eval", 1, 1, false, noop_fn, SpecialSubr::LocalEval);
@@ -2914,10 +3769,13 @@ void VM::init_eval() {
         return SCM::from_bool(is_closure(a[0]));
     });
     define_proc("thunk?", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        if (!is_procedure(a[0])) return SCM_BOOL_F;
-        if (is_subr(a[0])) return SCM::from_bool(as_obj<SubrObj>(a[0])->req == 0);
-        if (is_closure(a[0])) {
-            SCM f = as_obj<ClosureObj>(a[0])->formals;
+        SCM p = a[0];
+        while (is_proc_with_setter(p)) p = as_obj<ProcWithSetterObj>(p)->getter;
+        if (!is_procedure(p)) return SCM_BOOL_F;
+        if (is_eval_closure(p)) return SCM_BOOL_F;
+        if (is_subr(p)) return SCM::from_bool(as_obj<SubrObj>(p)->req == 0);
+        if (is_closure(p)) {
+            SCM f = as_obj<ClosureObj>(p)->get_formals();
             return SCM::from_bool(f.is_null() || is_symbol(f));
         }
         return SCM_BOOL_T;
@@ -2925,10 +3783,12 @@ void VM::init_eval() {
     define_proc("procedure-environment", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (is_closure(a[0])) {
             auto* cl = as_obj<ClosureObj>(a[0]);
-            if (is_bytecode(cl->bytecode) && (cl->inline_upval_cnt > 0 || is_vector(cl->upvals))) {
+            uint8_t icnt = cl->get_inline_upval_cnt();
+            SCM uv_vec = cl->get_upvals_vec();
+            if (is_bytecode(cl->bytecode) && (icnt > 0 || is_vector(uv_vec))) {
                 auto* bc = as_obj<BytecodeObj>(cl->bytecode);
-                const SCM* uv_data = cl->inline_upval_cnt > 0 ? cl->inline_upvals : as_obj<VectorObj>(cl->upvals)->elts.data();
-                size_t uv_len = cl->inline_upval_cnt > 0 ? static_cast<size_t>(cl->inline_upval_cnt) : as_obj<VectorObj>(cl->upvals)->elts.size();
+                const SCM* uv_data = icnt > 0 ? cl->inline_upvals : as_obj<VectorObj>(uv_vec)->elts.data();
+                size_t uv_len = icnt > 0 ? static_cast<size_t>(icnt) : as_obj<VectorObj>(uv_vec)->elts.size();
                 if (!bc->upval_syms.empty() && bc->upval_syms.size() == uv_len) {
                     SCM names_h = SCM_EOL, names_t = SCM_EOL;
                     SCM vals_h = SCM_EOL, vals_t = SCM_EOL;
@@ -2943,10 +3803,10 @@ void VM::init_eval() {
                         if (names_h.is_null()) { names_h = names_t = nc; vals_h = vals_t = vc; }
                         else { set_cdr(names_t, nc); names_t = nc; set_cdr(vals_t, vc); vals_t = vc; }
                     }
-                    return cons(cons(names_h, vals_h), cl->env);
+                    return cons(cons(names_h, vals_h), cl->get_env());
                 }
             }
-            return cl->env;
+            return cl->get_env();
         }
         if (is_procedure(a[0])) return SCM_BOOL_F;
         wrong_type_arg("procedure-environment", 1, a[0], "procedure");
@@ -2963,7 +3823,7 @@ void VM::init_eval() {
         if (is_proc_with_setter(a[0])) return as_obj<ProcWithSetterObj>(a[0])->getter;
         wrong_type_arg("procedure", 1, a[0], "procedure-with-setter");
     });
-    define_proc("setter", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+    subr_setter = define_proc("setter", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (is_proc_with_setter(a[0])) return as_obj<ProcWithSetterObj>(a[0])->setter;
         if (is_struct(a[0])) {
             auto* so = as_obj<StructObj>(a[0]);
@@ -3044,11 +3904,11 @@ void VM::init_eval() {
     });
 
     // Stack & Backtrace primitives
-    define_proc("make-stack", 1, 0, true, [this](const SCM* a, size_t) -> SCM {
-        if (is_stack(a[0])) return a[0];
-        if (is_continuation(a[0])) {
-            auto* k = as_obj<ContinuationObj>(a[0]);
-            SCM stk_scm = build_stack_from_cont(k->cont_frame, a[0]);
+    auto build_stack_for_target = [this](SCM target) -> SCM {
+        if (is_stack(target)) return target;
+        if (is_continuation(target)) {
+            auto* k = as_obj<ContinuationObj>(target);
+            SCM stk_scm = build_stack_from_cont(k->cont_frame, k->stack_id);
             if (k->has_vm_snap && k->snap_frames_size() > 0) {
                 auto* st = as_obj<StackObj>(stk_scm);
                 const VmFrameSnap* fd = k->snap_frames_data();
@@ -3071,13 +3931,109 @@ void VM::init_eval() {
             }
             return stk_scm;
         }
-        return build_stack_from_cont(current_cont, a[0]);
+        SCM sid = (target == SCM_BOOL_T) ? current_stack_id : target;
+        return build_stack_from_cont(current_cont, sid);
+    };
+    define_proc("make-stack", 1, 0, true, [this, build_stack_for_target](const SCM* a, size_t nargs) -> SCM {
+        SCM stk_scm = build_stack_for_target(a[0]);
+        auto* src_st = as_obj<StackObj>(stk_scm);
+        size_t n = src_st->frames.size();
+        size_t lo = 0, hi = n;
+        SCM cuts = (nargs >= 2) ? a[1] : SCM_EOL;
+        bool has_cuts = is_pair(cuts);
+
+        auto frame_matches_proc_or_sym = [this](SCM frame_scm, SCM target) -> bool {
+            auto* fr = as_obj<FrameObj>(frame_scm);
+            if (!fr->is_proc) return false;
+            if (fr->proc == target) return true;
+            if (is_symbol(target)) {
+                if (is_subr(fr->proc) && as_obj<SubrObj>(fr->proc)->name == as_obj<SymbolObj>(target)->name) return true;
+                if (is_closure(fr->proc) && procedure_property(fr->proc, sym_name) == target) return true;
+            }
+            return false;
+        };
+
+        int arg_pos = 2;
+        while (is_pair(cuts) && lo < hi) {
+            SCM inner = car(cuts);
+            cuts = cdr(cuts);
+            // Apply inner cut (trim from index lo inward)
+            if (is_exact_integer(inner)) {
+                int64_t k = scm_to_int64(inner, "make-stack", arg_pos);
+                if (k < 0) out_of_range("make-stack", inner);
+                lo = (static_cast<size_t>(k) >= hi - lo) ? hi : (lo + static_cast<size_t>(k));
+            } else if (inner.is_false()) {
+                // no-op
+            } else if (inner == SCM_BOOL_T) {
+                // Guile #t inner cut: drop leading non-source frames if any (without emptying unless all are non-source)
+            } else if (is_procedure(inner) || is_symbol(inner)) {
+                bool found = false;
+                for (size_t i = lo; i < hi; ++i) {
+                    if (frame_matches_proc_or_sym(src_st->frames[i], inner)) {
+                        lo = i + 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) lo = hi;
+            }
+            ++arg_pos;
+
+            if (!is_pair(cuts) || lo >= hi) break;
+            SCM outer = car(cuts);
+            cuts = cdr(cuts);
+            // Apply outer cut (trim from index hi outward)
+            if (is_exact_integer(outer)) {
+                int64_t k = scm_to_int64(outer, "make-stack", arg_pos);
+                if (k < 0) out_of_range("make-stack", outer);
+                hi = (static_cast<size_t>(k) >= hi - lo) ? lo : (hi - static_cast<size_t>(k));
+            } else if (outer.is_false() || outer == SCM_BOOL_T) {
+                // no-op
+            } else if (is_procedure(outer) || is_symbol(outer)) {
+                bool found = false;
+                for (size_t i = hi; i > lo; --i) {
+                    if (frame_matches_proc_or_sym(src_st->frames[i - 1], outer)) {
+                        hi = i - 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) hi = lo;
+            }
+            ++arg_pos;
+        }
+
+        if (lo >= hi) {
+            return SCM_BOOL_F;
+        }
+        if (!has_cuts || (lo == 0 && hi == n && !is_stack(a[0]))) {
+            return stk_scm;
+        }
+        // Build fresh narrowed StackObj with cloned FrameObjs so original StackObj is never mutated!
+        auto* nst = heap_.alloc<StackObj>();
+        nst->id = src_st->id;
+        nst->frames.reserve(hi - lo);
+        for (size_t i = lo; i < hi; ++i) {
+            auto* ofr = as_obj<FrameObj>(src_st->frames[i]);
+            auto* nfr = heap_.alloc<FrameObj>();
+            nfr->is_proc = ofr->is_proc;
+            nfr->proc = ofr->proc;
+            nfr->args = ofr->args;
+            nfr->source = ofr->source;
+            nst->frames.push_back(SCM::from_obj(nfr));
+        }
+        for (size_t i = 0; i < nst->frames.size(); ++i) {
+            auto* fr = as_obj<FrameObj>(nst->frames[i]);
+            fr->prev = (i + 1 < nst->frames.size()) ? nst->frames[i + 1] : SCM_BOOL_F;
+            fr->next = (i > 0) ? nst->frames[i - 1] : SCM_BOOL_F;
+        }
+        return SCM::from_obj(nst);
     });
     define_proc("stack?", 1, 0, false, [](const SCM* a, size_t) -> SCM { return SCM::from_bool(is_stack(a[0])); });
     define_proc("stack-id", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (is_stack(a[0])) return as_obj<StackObj>(a[0])->id;
-        if (is_continuation(a[0])) return make_symbol("continuation");
-        if (a[0] == SCM_BOOL_T) return SCM_BOOL_T;
+        if (is_continuation(a[0])) return as_obj<ContinuationObj>(a[0])->stack_id;
+        if (a[0] == SCM_BOOL_T) return current_stack_id;
         wrong_type_arg("stack-id", 1, a[0], "stack");
     });
     define_proc("stack-length", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
@@ -3116,9 +4072,8 @@ void VM::init_eval() {
         if (!is_frame(a[0])) wrong_type_arg("frame-previous", 1, a[0], "frame");
         return as_obj<FrameObj>(a[0])->prev;
     });
-    define_proc("last-stack-frame", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        SCM cont = is_continuation(a[0]) ? as_obj<ContinuationObj>(a[0])->cont_frame : current_cont;
-        SCM stk = build_stack_from_cont(cont, a[0]);
+    define_proc("last-stack-frame", 1, 0, false, [this, build_stack_for_target](const SCM* a, size_t) -> SCM {
+        SCM stk = build_stack_for_target(a[0]);
         auto* s = as_obj<StackObj>(stk);
         if (s->frames.empty()) return SCM_BOOL_F;
         return cons(s->frames.front(), SCM_EOL);
@@ -3138,11 +4093,17 @@ void VM::init_eval() {
         write_to_port(a[0], port, false);
         return SCM_UNSPECIFIED;
     });
-    // start-stack syntax: (start-stack id exp) => exp
+    // start-stack syntax: (start-stack id exp) => (%with-stack-id id (lambda () exp))
     define("start-stack", make_macro(MacroKind::MemoizingMacro,
-        make_subr("start-stack", 2, 0, false, [](const SCM* a, size_t) -> SCM {
+        make_subr("start-stack", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
             SCM form = a[0];
-            return (is_pair(form) && is_pair(cdr(form)) && is_pair(cdr(cdr(form)))) ? car(cdr(cdr(form))) : SCM_UNSPECIFIED;
+            if (!is_pair(form) || !is_pair(cdr(form)) || !is_pair(cdr(cdr(form))) || !cdr(cdr(cdr(form))).is_null()) {
+                error(sym_syntax_error, "start-stack", "Bad start-stack form: ~S", list1(form));
+            }
+            SCM id_expr = car(cdr(form));
+            SCM body = cdr(cdr(form));
+            SCM thunk = cons(builtin_lambda_macro, cons(SCM_EOL, body));
+            return list3(subr_with_stack_id, id_expr, thunk);
         }), make_symbol("start-stack")));
 
     // @bind dynamic scoping syntax: (@bind ((var val) ...) body ...)
@@ -3154,7 +4115,7 @@ void VM::init_eval() {
             }
             SCM bindings = car(cdr(form));
             SCM body = cdr(cdr(form));
-            std::vector<SCM> vars, vals, tmps, olds;
+            ScmRootVec vars(heap_), vals(heap_), tmps(heap_), olds(heap_);
             SCM cur = bindings;
             while (is_pair(cur)) {
                 SCM b = car(cur);
@@ -3162,7 +4123,7 @@ void VM::init_eval() {
                     error(sym_syntax_error, "@bind", "Bad binding: ~S", list1(b));
                 }
                 SCM v = car(b);
-                for (SCM prev : vars) {
+                for (SCM prev : vars.vec) {
                     if (prev == v) error(sym_syntax_error, "@bind", "Duplicate binding: ~S", list1(v));
                 }
                 vars.push_back(v);
@@ -3174,18 +4135,18 @@ void VM::init_eval() {
             if (!cur.is_null()) error(sym_syntax_error, "@bind", "Bad binding: ~S", list1(bindings));
             // Build (let ((tmp val) ...) (dynamic-wind swap (lambda () body ...) swap))
             SCM let_binds = SCM_EOL;
-            for (size_t i = vars.size(); i > 0; --i) {
-                let_binds = cons(list2(tmps[i - 1], vals[i - 1]), let_binds);
+            for (size_t i = vars.vec.size(); i > 0; --i) {
+                let_binds = cons(list2(tmps.vec[i - 1], vals.vec[i - 1]), let_binds);
             }
             SCM swap_binds = SCM_EOL;
             SCM swap_body = SCM_EOL;
-            for (size_t i = vars.size(); i > 0; --i) {
-                swap_binds = cons(list2(olds[i - 1], vars[i - 1]), swap_binds);
-                swap_body = cons(list3(sym_set_x, tmps[i - 1], olds[i - 1]), swap_body);
-                swap_body = cons(list3(sym_set_x, vars[i - 1], tmps[i - 1]), swap_body);
+            for (size_t i = vars.vec.size(); i > 0; --i) {
+                swap_binds = cons(list2(olds.vec[i - 1], vars.vec[i - 1]), swap_binds);
+                swap_body = cons(list3(sym_set_x, tmps.vec[i - 1], olds.vec[i - 1]), swap_body);
+                swap_body = cons(list3(sym_set_x, vars.vec[i - 1], tmps.vec[i - 1]), swap_body);
             }
             SCM swap_thunk = list3(sym_lambda, SCM_EOL,
-                vars.empty() ? SCM_BOOL_F : cons(sym_let, cons(swap_binds, swap_body)));
+                vars.vec.empty() ? SCM_BOOL_F : cons(sym_let, cons(swap_binds, swap_body)));
             SCM body_thunk = cons(sym_lambda, cons(SCM_EOL, body));
             SCM dw_call = list4(make_symbol("dynamic-wind"), swap_thunk, body_thunk, swap_thunk);
             return list3(sym_let, let_binds, dw_call);

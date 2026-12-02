@@ -159,6 +159,13 @@ enum class ObjTag : uint16_t {
     Bytecode,
 };
 
+inline constexpr uint8_t OBJ_FLAG_BUMP            = 0x01; // Allocated in unified Heap::BumpArena
+inline constexpr uint8_t OBJ_FLAG_COMPACT_CLOSURE = 0x02; // Compact ClosureObj (24 + 8*nuv bytes)
+// Bits 2..4 (0x1C) on CompactClosure encode arity_req (0..6)
+inline constexpr uint8_t OBJ_FLAG_JIT_FAST        = 0x20; // CompactClosure::gc_next holds valid current-epoch jit_code_int
+inline constexpr uint8_t OBJ_FLAG_REMEMBERED      = 0x40; // Recorded in Heap::remembered_set_
+inline constexpr uint8_t OBJ_FLAG_FREE            = 0x80; // Free slot in SlabPool
+
 struct alignas(8) Obj {
     Obj* gc_next = nullptr;
     ObjTag tag;
@@ -313,6 +320,20 @@ enum class SpecialSubr : uint8_t {
     ForEach,
     AndMap,
     OrMap,
+    CallWithBlockedAsyncs,
+    CallWithUnblockedAsyncs,
+    WithStackId,
+    CallWithOutputString,
+    CallWithInputString,
+    HashForEach,
+    HashFold,
+    HashForEachHandle,
+    HashMapToList,
+    Sort,
+    SortX,
+    RestrictedVecSortX,
+    SortedP,
+    Merge,
 };
 
 struct SubrObj : Obj {
@@ -343,6 +364,7 @@ struct BytecodeObj : Obj {
     bool has_loop = false;
     uint16_t max_locals = 0;
     uint16_t num_upvals = 0;
+    uint32_t max_stack = 64;
     SCM eval_closure = SCM_BOOL_F;
     SCM cached_env = SCM_EOL;     // pre-consed (eval_closure) or EOL to avoid PairObj alloc per OP_MAKE_CLOSURE
     SCM source_formals = SCM_EOL;
@@ -360,27 +382,66 @@ struct BytecodeObj : Obj {
     uint64_t jit_epoch = 0;       // VM::jit_epoch when compiled
     uint32_t jit_calls = 0;       // Hotness counter (0xFFFFFFFFu = declined)
     uint16_t jit_bailouts = 0;    // Consecutive/total non-exception bailouts (deopt if >= 4)
+    bool jit_can_bailout = true;  // True if jit_code_int may return JIT_BAILOUT without pending_exc
+    bool jit_has_side_effect = false; // True if jit_code_int may perform observable side effects
+    bool jit_has_hints = false;   // True if jit_hint_table() has mutable box/cell checks for this bc
     BytecodeObj() : Obj(ObjTag::Bytecode) {}
 };
 
 struct ClosureObj : Obj {
     static constexpr size_t INLINE_UPVAL_CAP = 8;
-    // Shared prefix layout with JIT nursery JitClosure:
-    //   +0:  Obj::gc_next
-    //   +8:  Obj::tag, gc_mark, flags, extra
-    //   +16: bytecode
-    //   +24: inline_upvals[0..INLINE_UPVAL_CAP-1]
+    // Unified prefix layout for full ClosureObj and bump-allocated CompactClosure:
+    //   +0:  Obj::gc_next      (for CompactClosure: current-epoch ARM64 int_entry or nullptr; bit 0 == 0)
+    //   +8:  Obj::tag (u16), gc_mark (u8), flags (u8), extra (u32: arity_req | (nuv<<8) | (alloc_size<<16))
+    //   +16: bytecode          (SCM::from_obj(BytecodeObj*))
+    //   +24: inline_upvals[0..nuv-1]
     SCM bytecode = SCM_BOOL_F; // BytecodeObj*, SCM_BOOL_F = uncompiled, SCM_BOOL_T = CEK fallback
     SCM inline_upvals[INLINE_UPVAL_CAP];
     SCM formals;   // e.g. (a b . rest) or sym or ()
-    SCM body;      // list of body expressions
+    SCM body;      // list of body expressions (memoized executable form)
     SCM env;       // lexical environment: ((vars . vals) ... . (eval-closure))
     SCM props = SCM_EOL;
     SCM upvals = SCM_BOOL_F;   // VectorObj of captured values/boxes when > INLINE_UPVAL_CAP, else SCM_BOOL_F
+    SCM source_body = SCM_UNDEFINED; // clean readable body for procedure-source (no internal MacroObj)
     uint8_t inline_upval_cnt = 0;
 
     ClosureObj(SCM f, SCM b, SCM e) noexcept
         : Obj(ObjTag::Closure), formals(f), body(b), env(e) {}
+
+    static inline constexpr uint16_t compact_size_for(uint8_t nuv) noexcept {
+        return static_cast<uint16_t>(24u + 8u * nuv);
+    }
+    static inline constexpr uint8_t make_compact_flags(uint8_t arity_req, bool jit_fast) noexcept {
+        return static_cast<uint8_t>(OBJ_FLAG_BUMP | OBJ_FLAG_COMPACT_CLOSURE |
+                                    (jit_fast ? OBJ_FLAG_JIT_FAST : 0u) |
+                                    ((arity_req & 7u) << 2));
+    }
+    static inline constexpr uint32_t make_compact_extra(uint8_t arity_req, uint8_t nuv) noexcept {
+        return static_cast<uint32_t>(arity_req)
+             | (static_cast<uint32_t>(nuv) << 8)
+             | (static_cast<uint32_t>(compact_size_for(nuv)) << 16);
+    }
+
+    inline bool is_compact() const noexcept { return (flags & OBJ_FLAG_COMPACT_CLOSURE) != 0; }
+    inline uint8_t compact_arity_req() const noexcept { return static_cast<uint8_t>(extra & 0xFFu); }
+    inline uint8_t compact_upval_cnt() const noexcept { return static_cast<uint8_t>((extra >> 8) & 0xFFu); }
+    inline uint16_t compact_alloc_size() const noexcept { return static_cast<uint16_t>(extra >> 16); }
+    inline uint8_t get_inline_upval_cnt() const noexcept {
+        return is_compact() ? compact_upval_cnt() : inline_upval_cnt;
+    }
+    inline SCM get_formals() const noexcept {
+        return is_compact() ? as_obj<BytecodeObj>(bytecode)->source_formals : formals;
+    }
+    inline SCM get_body() const noexcept {
+        if (is_compact()) return as_obj<BytecodeObj>(bytecode)->source_body;
+        return source_body.is_undefined() ? body : source_body;
+    }
+    inline SCM get_env() const noexcept {
+        return is_compact() ? as_obj<BytecodeObj>(bytecode)->cached_env : env;
+    }
+    inline SCM get_upvals_vec() const noexcept {
+        return is_compact() ? SCM_BOOL_F : upvals;
+    }
 };
 
 enum class MacroKind : uint8_t {
@@ -440,6 +501,8 @@ struct PortObj : Obj {
     // Write buffer for file/pipe ports
     std::string write_buf;
     int buf_mode = _IOFBF; // _IONBF, _IOLBF, _IOFBF
+    size_t read_buf_size = 16384;
+    size_t write_buf_size = 4096;
 
     PortObj() : Obj(ObjTag::Port) {}
     ~PortObj();
@@ -517,6 +580,8 @@ enum class DynWindKind : uint8_t {
     LazyCatch = 4,  // lazy-catch handler (key, handler)
     ThrowHandler = 5, // with-throw-handler (key, handler)
     FlagReset = 6,  // resets running flag bit on a (DynWindObj) when unwound
+    AsyncBlock = 7, // delta (+1 blocked, -1 unblocked) for call-with-(un)blocked-asyncs
+    StackId = 8,    // start-stack dynamic stack ID (independent of fluid dynamic-state)
 };
 
 struct DynWindObj : Obj {
@@ -566,6 +631,13 @@ enum class ContKind : uint16_t {
     ForceFinish,     // aux=promise
     MapLoop,         // aux=proc, aux2=rem_lists, vals=results_rev, aux3=mode(0=map,1=foreach,2=andmap,3=ormap)
     LoadLoop,        // aux=port, aux2=old_load_port
+    OutputStringFinish, // aux=port
+    HashIter,        // aux=proc, expr=rem_entries, aux2=acc, aux3=mode(0=foreach,1=fold,2=handle,3=map)
+    SortRight,       // aux=less, expr=right_list, aux2=right_len
+    SortMergeInit,   // aux=less, expr=left_sorted
+    SortMergeStep,   // aux=less, expr=left, aux2=right, aux3=rev_acc
+    SortFinish,      // aux=seq, aux2=mode_flags, aux3=start_offset
+    SortedStep,      // aux=less, expr=rem_list
 };
 
 struct SmallScmVec {
@@ -636,6 +708,7 @@ struct ContinuationObj : Obj {
 
     SCM cont_frame;    // saved ContFrameObj
     SCM dynwind_chain; // saved DynWindObj chain
+    SCM stack_id = SCM_BOOL_T; // saved start-stack id at capture time
     int cek_depth = -1;
     int vm_depth = -1;
     bool has_vm_snap = false;

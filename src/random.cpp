@@ -75,8 +75,9 @@ void VM::init_random() {
     define_proc("copy-random-state", 0, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         auto* src = get_rstate(a, nargs, 0, "copy-random-state");
         auto* dst = heap_.alloc<RandomStateObj>();
-        *dst = *src;
-        dst->gc_next = nullptr;
+        for (int i = 0; i < 4; ++i) dst->s[i] = src->s[i];
+        dst->has_normal = src->has_normal;
+        dst->cached_normal = src->cached_normal;
         return SCM::from_obj(dst);
     });
     define_proc("random-state-from-platform", 0, 0, false, [this](const SCM*, size_t) -> SCM {
@@ -88,6 +89,30 @@ void VM::init_random() {
     });
     define_proc("datum->random-state", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         auto* rs = heap_.alloc<RandomStateObj>();
+        // Exact round-trip for 4-element uint64 list produced by random-state->datum
+        if (scm_ilength(a[0]) == 4) {
+            uint64_t vals[4];
+            bool ok = true;
+            SCM p = a[0];
+            for (int i = 0; i < 4; ++i, p = cdr(p)) {
+                SCM e = car(p);
+                if (!is_exact_integer(e)) { ok = false; break; }
+                if (e.is_fixnum()) {
+                    int64_t v = e.to_fixnum();
+                    if (v < 0) { ok = false; break; }
+                    vals[i] = static_cast<uint64_t>(v);
+                } else {
+                    const BigInt& b = as_obj<BignumObj>(e)->val;
+                    if (b.is_neg() || b.bit_length_abs() > 64) { ok = false; break; }
+                    vals[i] = b.low_u64();
+                }
+            }
+            if (ok && (vals[0] | vals[1] | vals[2] | vals[3]) != 0) {
+                for (int i = 0; i < 4; ++i) rs->s[i] = vals[i];
+                rs->has_normal = false;
+                return SCM::from_obj(rs);
+            }
+        }
         seed_rstate(rs, scm_ihash(a[0], UINT64_MAX));
         return SCM::from_obj(rs);
     });
@@ -103,17 +128,27 @@ void VM::init_random() {
             if (a[0].is_fixnum()) {
                 int64_t n = a[0].to_fixnum();
                 if (n <= 0) out_of_range("random", a[0]);
-                return make_uinteger(rstate_next_u64(rs) % static_cast<uint64_t>(n));
+                uint64_t un = static_cast<uint64_t>(n);
+                uint64_t threshold = (0ULL - un) % un;
+                uint64_t r;
+                do { r = rstate_next_u64(rs); } while (r < threshold);
+                return make_uinteger(r % un);
             }
             uint64_t scratch = 0;
             BigIntView zn = scm_to_bigint_view(a[0], scratch, "random", 1);
             if (zn.sgn() <= 0) out_of_range("random", a[0]);
-            size_t nlimbs = (zn.bit_length_abs() + 63) >> 6;
+            size_t bits = zn.bit_length_abs();
+            size_t nlimbs = (bits + 63) >> 6;
+            unsigned top_bits = static_cast<unsigned>(bits & 63);
+            uint64_t top_mask = top_bits ? ((1ULL << top_bits) - 1ULL) : ~0ULL;
             BigInt zr;
-            uint64_t* rp = zr.alloc_uninit(nlimbs);
-            for (size_t i = 0; i < nlimbs; ++i) rp[i] = rstate_next_u64(rs);
-            zr.set_size_and_normalize(nlimbs, false);
-            return scm_from_bigint(BigInt::mod(zr, zn));
+            for (;;) {
+                uint64_t* rp = zr.alloc_uninit(nlimbs);
+                for (size_t i = 0; i < nlimbs; ++i) rp[i] = rstate_next_u64(rs);
+                rp[nlimbs - 1] &= top_mask;
+                zr.set_size_and_normalize(nlimbs, false);
+                if (BigInt::cmp(zr, zn) < 0) return scm_from_bigint(std::move(zr));
+            }
         }
         if (is_real_obj(a[0])) {
             double n = as_obj<RealObj>(a[0])->val;
@@ -137,8 +172,58 @@ void VM::init_random() {
         auto* rs = get_rstate(a, nargs, 1, "random:normal-vector!");
         if (is_vector(a[0])) {
             auto* v = as_obj<VectorObj>(a[0]);
-            for (SCM& e : v->elts) e = make_real(rstate_normal(rs));
+            for (SCM& e : v->elts) {
+                e = make_real(rstate_normal(rs));
+                heap_.write_barrier(v, e);
+            }
             return SCM_UNSPECIFIED;
+        }
+        if (is_uniform_vector(a[0])) {
+            auto* uv = as_obj<UniformVectorObj>(a[0]);
+            if (uv->utype == UniformType::F64) {
+                double* p = reinterpret_cast<double*>(uv->bytes.data());
+                for (size_t i = 0; i < uv->length; ++i) p[i] = rstate_normal(rs);
+                return SCM_UNSPECIFIED;
+            }
+            if (uv->utype == UniformType::F32) {
+                float* p = reinterpret_cast<float*>(uv->bytes.data());
+                for (size_t i = 0; i < uv->length; ++i) p[i] = static_cast<float>(rstate_normal(rs));
+                return SCM_UNSPECIFIED;
+            }
+            wrong_type_arg("random:normal-vector!", 1, a[0], "f32/f64 vector");
+        }
+        if (is_array(a[0])) {
+            auto* ar = as_obj<ArrayObj>(a[0]);
+            if (ar->dims.size() != 1) wrong_type_arg("random:normal-vector!", 1, a[0], "rank-1 array");
+            int64_t lo = ar->dims[0].lbnd, hi = ar->dims[0].ubnd, inc = ar->dims[0].inc;
+            if (is_vector(ar->base_vec)) {
+                auto* v = as_obj<VectorObj>(ar->base_vec);
+                for (int64_t i = lo; i <= hi; ++i) {
+                    size_t idx = static_cast<size_t>(ar->base_offset + (i - lo) * inc);
+                    v->elts[idx] = make_real(rstate_normal(rs));
+                    heap_.write_barrier(v, v->elts[idx]);
+                }
+                return SCM_UNSPECIFIED;
+            }
+            if (is_uniform_vector(ar->base_vec)) {
+                auto* uv = as_obj<UniformVectorObj>(ar->base_vec);
+                if (uv->utype == UniformType::F64) {
+                    double* p = reinterpret_cast<double*>(uv->bytes.data());
+                    for (int64_t i = lo; i <= hi; ++i) {
+                        size_t idx = static_cast<size_t>(ar->base_offset + (i - lo) * inc);
+                        p[idx] = rstate_normal(rs);
+                    }
+                    return SCM_UNSPECIFIED;
+                }
+                if (uv->utype == UniformType::F32) {
+                    float* p = reinterpret_cast<float*>(uv->bytes.data());
+                    for (int64_t i = lo; i <= hi; ++i) {
+                        size_t idx = static_cast<size_t>(ar->base_offset + (i - lo) * inc);
+                        p[idx] = static_cast<float>(rstate_normal(rs));
+                    }
+                    return SCM_UNSPECIFIED;
+                }
+            }
         }
         wrong_type_arg("random:normal-vector!", 1, a[0], "vector");
     });

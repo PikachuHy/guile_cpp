@@ -6,11 +6,10 @@ namespace guile {
 
 SCM VM::make_string(std::string_view sv, bool read_only) {
     if (sv.empty() && !read_only) {
-        static SCM s_nullstr = SCM_BOOL_F;
-        if (s_nullstr.is_false()) {
-            s_nullstr = permanent_object(heap_.alloc_scm<StringObj>(std::string(), false));
+        if (nullstr.is_false()) {
+            nullstr = permanent_object(heap_.alloc_scm<StringObj>(std::string(), false));
         }
-        return s_nullstr;
+        return nullstr;
     }
     return heap_.alloc_scm<StringObj>(std::string(sv), read_only);
 }
@@ -55,13 +54,20 @@ void VM::init_strings() {
 
     define_proc("make-string", 1, 1, false, [this](const SCM* args, size_t nargs) -> SCM {
         int64_t k = scm_to_int64(args[0], "make-string", 1);
-        if (k < 0) out_of_range("make-string", args[0]);
+        constexpr int64_t MAX_STR_LEN = 1LL << 30; // 1 GiB cap so huge requests throw catchably
+        if (k < 0 || k > MAX_STR_LEN) out_of_range("make-string", args[0]);
         char fill = ' ';
         if (nargs >= 2 && !args[1].is_undefined()) {
             if (!args[1].is_char()) wrong_type_arg("make-string", 2, args[1], "char");
             fill = static_cast<char>(args[1].to_char());
         }
-        return make_string(std::string(static_cast<size_t>(k), fill));
+        try {
+            return make_string(std::string(static_cast<size_t>(k), fill));
+        } catch (const std::bad_alloc&) {
+            out_of_range("make-string", args[0]);
+        } catch (const std::length_error&) {
+            out_of_range("make-string", args[0]);
+        }
     });
 
     define_proc("string", 0, 0, true, [this](const SCM* args, size_t nargs) -> SCM {
@@ -142,7 +148,7 @@ void VM::init_strings() {
     substring_impl("substring", false, false);
     substring_impl("substring/copy", false, false);
     substring_impl("substring/shared", true, false);
-    substring_impl("substring/read-only", true, true);
+    substring_impl("substring/read-only", false, true);
     substring_impl("make-shared-substring", true, false);
 
     define_proc("string-copy", 1, 2, false, [this](const SCM* args, size_t nargs) -> SCM {
@@ -198,7 +204,8 @@ void VM::init_strings() {
         int64_t en1 = scm_to_int64(args[2], "substring-move!", 3);
         int64_t st2 = scm_to_int64(args[4], "substring-move!", 5);
         if (st1 < 0 || en1 < st1 || static_cast<size_t>(en1) > s1->len ||
-            st2 < 0 || static_cast<size_t>(st2 + (en1 - st1)) > s2->len) {
+            st2 < 0 || static_cast<size_t>(st2) > s2->len ||
+            static_cast<size_t>(en1 - st1) > s2->len - static_cast<size_t>(st2)) {
             out_of_range("substring-move!", args[1]);
         }
         std::memmove(s2->mutable_data() + st2, s1->view().data() + st1, static_cast<size_t>(en1 - st1));

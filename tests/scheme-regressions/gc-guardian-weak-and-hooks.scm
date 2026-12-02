@@ -1,0 +1,51 @@
+;; Regression: guardian + weak-table ephemeron fixed-point, guardian-guarding-guardian,
+;; and throwing inside after-gc-hook must be catchable (never std::terminate).
+(define (scrub-stack n)
+  (if (> n 0) (+ 1 (scrub-stack (- n 1))) 0))
+
+(define (reg-weak g ht)
+  (let ((k (cons 1 2))
+        (v (string-append "uaf-" "payload")))
+    (g k)
+    (hashq-set! ht k v)
+    #t))
+
+(define (test-guardian-weak)
+  (let ((g (make-guardian))
+        (ht (make-weak-key-hash-table 31)))
+    (reg-weak g ht)
+    (scrub-stack 64)
+    (gc) (gc)
+    (let ((rk (g)))
+      (and rk (equal? (hashq-ref ht rk) "uaf-payload")))))
+
+(define (reg-chain g3)
+  (let ((g2 (make-guardian)))
+    (g2 (list 'g2-garbage))
+    (g3 g2)
+    #t))
+
+(define (test-guardian-chain)
+  (let ((g3 (make-guardian)))
+    (reg-chain g3)
+    (scrub-stack 64)
+    (gc) (gc)
+    (let ((resurrected (g3)))
+      (and resurrected (equal? (resurrected) '(g2-garbage))))))
+
+(define (test-after-gc-throw)
+  (let ((armed #t))
+    (let ((h (lambda () (if armed (begin (set! armed #f) (throw 'after-gc-boom))))))
+      (add-hook! after-gc-hook h)
+      (let ((res (catch 'after-gc-boom
+                   (lambda ()
+                     (let loop ((i 0) (acc '()))
+                       (if (< i 120000) (loop (+ i 1) (cons i acc)) 'done)))
+                   (lambda args 'caught))))
+        (remove-hook! after-gc-hook h)
+        res))))
+
+(write (list (test-guardian-weak)
+             (test-guardian-chain)
+             (test-after-gc-throw)))
+(newline)

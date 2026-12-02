@@ -1,5 +1,6 @@
 #include "guile_cpp/vm.hpp"
 #include <cerrno>
+#include <climits>
 #include <cstring>
 
 namespace guile {
@@ -69,6 +70,7 @@ void VM::init_error() {
 
     define_proc("strerror", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
         int64_t e = scm_to_int64(args[0], "strerror", 1);
+        if (e < INT_MIN || e > INT_MAX) out_of_range("strerror", args[0]);
         return make_string(std::strerror(static_cast<int>(e)));
     });
 

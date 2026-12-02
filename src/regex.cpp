@@ -1,11 +1,16 @@
 #include "guile_cpp/vm.hpp"
 #include <regex.h>
+
+#ifndef REG_BASIC
+#define REG_BASIC 0
+#endif
 #include <vector>
 
 namespace guile {
 
 void VM::init_regex() {
-    define("regexp/basic",    make_integer(REG_BASIC));
+    constexpr int GUILE_REG_BASIC_FLAG = 1 << 20;
+    define("regexp/basic",    make_integer(GUILE_REG_BASIC_FLAG));
     define("regexp/extended", make_integer(REG_EXTENDED));
     define("regexp/icase",    make_integer(REG_ICASE));
     define("regexp/newline",  make_integer(REG_NEWLINE));
@@ -20,12 +25,14 @@ void VM::init_regex() {
         if (!is_string(a[0])) wrong_type_arg("make-regexp", 1, a[0], "string");
         int flags = REG_EXTENDED;
         SCM rest = nargs > 1 ? a[1] : SCM_EOL;
-        if (is_pair(rest)) {
-            flags = 0;
-            while (is_pair(rest)) {
-                flags |= static_cast<int>(scm_to_int64(car(rest), "make-regexp", 2));
-                rest = cdr(rest);
+        while (is_pair(rest)) {
+            int f = static_cast<int>(scm_to_int64(car(rest), "make-regexp", 2));
+            if (f == GUILE_REG_BASIC_FLAG || (f & GUILE_REG_BASIC_FLAG)) {
+                flags &= ~REG_EXTENDED;
+                f &= ~GUILE_REG_BASIC_FLAG;
             }
+            flags |= f;
+            rest = cdr(rest);
         }
         auto* rx = heap_.alloc<RegexpObj>();
         auto psv = as_obj<StringObj>(a[0])->view();

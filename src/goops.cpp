@@ -698,7 +698,7 @@ bool applicable_p(SCM actual, SCM formal) {
     return scm_memq(formal, raw_slot(actual, SI_CPL)).is_true();
 }
 
-bool more_specific_p(SCM m1, SCM m2, const SCM* targs) {
+bool more_specific_p(SCM m1, SCM m2, const SCM* targs, size_t ntargs) {
     SCM s1 = raw_slot(m1, SI_M_SPECIALIZERS);
     SCM s2 = raw_slot(m2, SI_M_SPECIALIZERS);
     for (size_t i = 0; ; ++i) {
@@ -707,6 +707,7 @@ bool more_specific_p(SCM m1, SCM m2, const SCM* targs) {
         if (!is_pair(s1)) return false; // dotted rest arg is less specific
         if (!is_pair(s2)) return true;
         if (car(s1) != car(s2)) {
+            if (i >= ntargs) return false;
             SCM cs1 = car(s1), cs2 = car(s2);
             for (SCM l = raw_slot(targs[i], SI_CPL); is_pair(l); l = cdr(l)) {
                 if (cs1 == car(l)) return true;
@@ -759,7 +760,7 @@ SCM compute_applicable_methods_impl(SCM gf, SCM args, int64_t len, bool find_met
                 for (int64_t j = static_cast<int64_t>(i - incr); j >= 0; j -= static_cast<int64_t>(incr)) {
                     if (more_specific_p(applicable[static_cast<size_t>(j)],
                                         applicable[static_cast<size_t>(j) + incr],
-                                        types.data())) {
+                                        types.data(), types.size())) {
                         break;
                     }
                     std::swap(applicable[static_cast<size_t>(j)], applicable[static_cast<size_t>(j) + incr]);
@@ -1172,7 +1173,7 @@ void define_goops_proc(const char* name, int req, int opt, bool rst, SubrFn fn) 
     SCM sym = v.make_symbol(name);
     SCM var = v.eval_closure_lookup(v.goops_lookup_closure, sym, true);
     if (is_variable(var)) {
-        as_obj<VariableObj>(var)->value = subr;
+        v.set_variable_value(as_obj<VariableObj>(var), subr);
     }
 }
 
@@ -1249,15 +1250,17 @@ SCM goops_class_of(SCM obj) {
     }
 }
 
-SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs) {
+SCM goops_resolve_generic(SCM gf, const SCM* args, size_t nargs, bool& is_closure_out) {
     auto& v = vm();
+    is_closure_out = false;
     if (!is_struct(gf)) v.wrong_type_arg("apply", 1, gf, "procedure");
     auto* gso = as_obj<StructObj>(gf);
     if (gso->gf_cache_tag == gso->entity_proc && is_closure(gso->gf_cache_clo)) [[likely]] {
         if (nargs == 1 && gso->gf_cache_cls1.is_undefined() && is_struct(args[0])) {
             SCM c0 = as_obj<StructObj>(args[0])->vtable;
             if (c0 == gso->gf_cache_cls0 && (as_obj<StructObj>(c0)->vtable_flags & CLASSF_GOOPS_VALID)) [[likely]] {
-                return v.apply(gso->gf_cache_clo, args, 1);
+                is_closure_out = true;
+                return gso->gf_cache_clo;
             }
         } else if (nargs == 2 && is_struct(args[0]) && is_struct(args[1])) {
             SCM c0 = as_obj<StructObj>(args[0])->vtable;
@@ -1265,7 +1268,8 @@ SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs) {
             if (c0 == gso->gf_cache_cls0 && c1 == gso->gf_cache_cls1 &&
                 (as_obj<StructObj>(c0)->vtable_flags & CLASSF_GOOPS_VALID) &&
                 (as_obj<StructObj>(c1)->vtable_flags & CLASSF_GOOPS_VALID)) [[likely]] {
-                return v.apply(gso->gf_cache_clo, args, 2);
+                is_closure_out = true;
+                return gso->gf_cache_clo;
             }
         }
     }
@@ -1310,7 +1314,15 @@ SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs) {
             }
         }
     }
-    return v.apply_list(clo, arg_list);
+    is_closure_out = true;
+    return clo;
+}
+
+SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs) {
+    bool is_clo = false;
+    SCM res = goops_resolve_generic(gf, args, nargs, is_clo);
+    if (is_clo) return vm().apply(res, args, nargs);
+    return res;
 }
 
 // ============================================================================
@@ -1687,8 +1699,13 @@ static SCM init_goops_builtins_impl() {
         validate_method("%method-more-specific?", 1, a[0]);
         validate_method("%method-more-specific?", 2, a[1]);
         int64_t len = scm_ilength(a[2]);
-        int64_t m1_s = scm_ilength(raw_slot(a[0], SI_M_SPECIALIZERS));
-        int64_t m2_s = scm_ilength(raw_slot(a[1], SI_M_SPECIALIZERS));
+        auto spec_prefix_len = [](SCM s) -> int64_t {
+            int64_t n = 0;
+            while (is_pair(s)) { ++n; s = cdr(s); }
+            return n;
+        };
+        int64_t m1_s = spec_prefix_len(raw_slot(a[0], SI_M_SPECIALIZERS));
+        int64_t m2_s = spec_prefix_len(raw_slot(a[1], SI_M_SPECIALIZERS));
         if (len < 0 || (len < m1_s && len < m2_s)) {
             vm().wrong_type_arg("%method-more-specific?", 3, a[2], "list of classes");
         }
@@ -1700,7 +1717,7 @@ static SCM init_goops_builtins_impl() {
             }
             targs.push_back(car(p));
         }
-        return SCM::from_bool(more_specific_p(a[0], a[1], targs.data()));
+        return SCM::from_bool(more_specific_p(a[0], a[1], targs.data(), targs.size()));
     });
     define_goops_proc("pure-generic?", 1, 0, false, [](const SCM* a, size_t) -> SCM {
         return SCM::from_bool(is_pure_generic(a[0]));

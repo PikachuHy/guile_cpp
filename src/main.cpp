@@ -42,21 +42,28 @@ static int handle_top_level_throw(VM& v, const SchemeThrow& ex) {
         return 0;
     }
     SCM errp = v.current_error_port();
-    port_puts(as_obj<PortObj>(errp), "ERROR: ");
-    if (is_pair(ex.args) && is_pair(cdr(ex.args)) && is_pair(cdr(cdr(ex.args)))) {
-        SCM subr = car(ex.args);
-        SCM msg = car(cdr(ex.args));
-        SCM margs = car(cdr(cdr(ex.args)));
-        SCM rest = is_pair(cdr(cdr(cdr(ex.args)))) ? car(cdr(cdr(cdr(ex.args)))) : SCM_BOOL_F;
-        display_error_impl(SCM_BOOL_F, errp, subr, msg, margs, rest);
-    } else {
-        port_puts(as_obj<PortObj>(errp), "Throw to key `");
-        v.write_to_port(ex.key, errp, true);
-        port_puts(as_obj<PortObj>(errp), "' with args `");
-        v.write_to_port(ex.args, errp, false);
-        port_puts(as_obj<PortObj>(errp), "'.\n");
+    if (!is_port(errp) || as_obj<PortObj>(errp)->closed) return 1;
+    try {
+        port_puts(as_obj<PortObj>(errp), "ERROR: ");
+        if (is_pair(ex.args) && is_pair(cdr(ex.args)) && is_pair(cdr(cdr(ex.args))) &&
+            (car(ex.args).is_false() || is_string(car(ex.args))) &&
+            is_string(car(cdr(ex.args)))) {
+            SCM subr = car(ex.args);
+            SCM msg = car(cdr(ex.args));
+            SCM margs = car(cdr(cdr(ex.args)));
+            SCM rest = is_pair(cdr(cdr(cdr(ex.args)))) ? car(cdr(cdr(cdr(ex.args)))) : SCM_BOOL_F;
+            display_error_impl(SCM_BOOL_F, errp, subr, msg, margs, rest);
+        } else {
+            port_puts(as_obj<PortObj>(errp), "Throw to key `");
+            v.write_to_port(ex.key, errp, true);
+            port_puts(as_obj<PortObj>(errp), "' with args `");
+            v.write_to_port(ex.args, errp, false);
+            port_puts(as_obj<PortObj>(errp), "'.\n");
+        }
+        port_flush(as_obj<PortObj>(errp));
+    } catch (...) {
+        std::cerr << "ERROR: uncaught exception while reporting error\n";
     }
-    port_flush(as_obj<PortObj>(errp));
     return 1;
 }
 
@@ -191,7 +198,7 @@ int main(int argc, char** argv) {
             for (size_t i = load_paths.size(); i > 0; --i) {
                 lp = v.cons(v.make_string(load_paths[i - 1]), lp);
             }
-            as_obj<VariableObj>(v.load_path_var)->value = lp;
+            v.set_variable_value(as_obj<VariableObj>(v.load_path_var), lp);
         }
 
         // Load requested SRFIs

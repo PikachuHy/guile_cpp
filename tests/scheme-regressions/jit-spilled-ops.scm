@@ -1,0 +1,21 @@
+;; Regression: spilled-slot X16 register clobber in JIT OP_EQ, OP_MUL2, OP_DIV2.
+(define (id x) x)
+(define (f-eq a b c d e g)
+  (let ((h (id a)) (i (id b)))
+    (eq? (id c) (id d))))
+(define (f-mul a b c d e g)
+  (let ((h (id a)) (i (id b)))
+    (* (id c) (id d))))
+(define (f-div a b c d e g)
+  (let ((h (id a)) (i (id b)))
+    (/ (id c) (id d))))
+
+(do ((k 0 (+ k 1))) ((= k 25))
+  (f-eq 1 2 3 1 5 6)
+  (f-mul 1 2 10 3 5 6)
+  (f-div 1 2 10 4.0 5 6))
+
+(write (list (f-eq 1 2 3 1 5 6)
+             (f-mul 1 2 10 3 5 6)
+             (f-div 1 2 10 4.0 5 6)))
+(newline)

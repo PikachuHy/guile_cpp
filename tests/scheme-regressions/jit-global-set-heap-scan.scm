@@ -1,0 +1,15 @@
+;; set! of a global that JIT code depends on must not cost a full heap walk.
+;; With ~500k live objects, 2000 rebinds take ~1.9 s (GNU 1.8.8: ~0 s).
+(define live (let loop ((i 0) (acc '())) (if (= i 500000) acc (loop (+ i 1) (cons (vector i) acc)))))
+(define (leaf x) (+ x 1))
+(define (hot n) (let loop ((i 0) (s 0)) (if (= i n) s (loop (+ i 1) (leaf s)))))
+(hot 1000) (hot 1000)
+(define (now) (let ((t (gettimeofday))) (+ (car t) (/ (cdr t) 1000000.))))
+(define t0 (now))
+(define (rebind n)
+  (if (> n 0)
+      (begin (set! leaf (if (odd? n) (lambda (x) (+ x 1)) (lambda (x) (+ 1 x))))
+             (rebind (- n 1)))))
+(rebind 2000)
+(define dt (- (now) t0))
+(write (list (hot 10) (< dt 0.5))) (newline)

@@ -1,0 +1,17 @@
+(define (tick! cell)
+  (vector-set! cell 0 (+ (vector-ref cell 0) 1)))
+(define cell (vector 0))
+(do ((i 0 (+ i 1))) ((= i 40))
+  (tick! cell))
+
+(define (dispatch callback cell)
+  (callback cell))
+(define (caller callback cell x)
+  (dispatch callback cell)
+  (+ x))
+
+(do ((i 0 (+ i 1))) ((= i 40))
+  (caller tick! cell 0))
+(write (vector-ref cell 0)) (newline)
+(write (caller tick! cell 1/3)) (newline)
+(write (vector-ref cell 0)) (newline)

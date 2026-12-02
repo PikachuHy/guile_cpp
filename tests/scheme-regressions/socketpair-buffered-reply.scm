@@ -1,0 +1,18 @@
+(define ends (socketpair AF_UNIX SOCK_STREAM 0))
+(define port (car ends))
+(define peer (cdr ends))
+(setvbuf port _IOFBF)
+
+(display "ab" peer)
+(force-output peer)
+;; The peer can still receive the reply. EOF bounds any later read on port.
+(shutdown peer 1)
+(write (read-char port)) (newline)
+(display "r" port)
+(force-output port)
+(shutdown port 1)
+(write (read-char peer)) (newline)
+(let ((c (read-char port)))
+  (write (if (eof-object? c) 'eof c)) (newline))
+(close-port port)
+(close-port peer)

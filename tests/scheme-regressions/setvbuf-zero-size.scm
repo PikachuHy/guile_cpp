@@ -1,0 +1,8 @@
+(define ends (pipe))
+(define output (cdr ends))
+(setvbuf output _IOFBF 0)
+(write-char #\x output)
+(write (pair? (car (select (list (car ends)) '() '() 0)))) (newline)
+(close-port output)
+(write (read-char (car ends))) (newline)
+(close-port (car ends))

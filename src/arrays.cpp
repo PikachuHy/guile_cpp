@@ -189,8 +189,12 @@ static SCM base_vec_ref(SCM bv, size_t idx) {
 static void base_vec_set(SCM bv, size_t idx, SCM val) {
     if (is_vector(bv)) { as_obj<VectorObj>(bv)->elts[idx] = val; return; }
     if (is_string(bv)) {
+        auto* so = as_obj<StringObj>(bv);
+        if (so->read_only || so->buf->read_only) {
+            vm().misc_error("array-set!", "string is read-only: ~S", vm().list1(bv));
+        }
         if (!val.is_char()) vm().wrong_type_arg("array-set!", 2, val, "char");
-        as_obj<StringObj>(bv)->mutable_data()[idx] = static_cast<char>(val.to_char());
+        so->mutable_data()[idx] = static_cast<char>(val.to_char());
         return;
     }
     if (is_bitvector(bv)) {
@@ -270,7 +274,9 @@ static SCM make_base_vec_for_type(SCM type_sym, size_t total_len, SCM fill) {
     vm().misc_error("make-typed-array", "unknown array type: ~S", vm().list1(type_sym));
 }
 
-bool array_equal(SCM a, SCM b) {
+bool array_equal(SCM a, SCM b, int depth) {
+    if (depth > 1000) return true;
+    if (array_type_sym(a) != array_type_sym(b)) return false;
     SCM ba, bb;
     int64_t oa = 0, ob = 0;
     std::vector<ArrayDim> da, db;
@@ -281,7 +287,7 @@ bool array_equal(SCM a, SCM b) {
         if (da[i].lbnd != db[i].lbnd || da[i].ubnd != db[i].ubnd) return false;
     }
     std::function<bool(size_t, int64_t, int64_t)> cmp = [&](size_t d, int64_t pa, int64_t pb) -> bool {
-        if (d == da.size()) return scm_equal(base_vec_ref(ba, static_cast<size_t>(pa)), base_vec_ref(bb, static_cast<size_t>(pb)));
+        if (d == da.size()) return scm_equal_rec(base_vec_ref(ba, static_cast<size_t>(pa)), base_vec_ref(bb, static_cast<size_t>(pb)), depth + 1);
         for (int64_t i = da[d].lbnd; i <= da[d].ubnd; ++i) {
             int64_t off = i - da[d].lbnd;
             if (!cmp(d + 1, pa + off * da[d].inc, pb + off * db[d].inc)) return false;
@@ -301,12 +307,27 @@ void VM::init_arrays() {
         });
         define_proc("make-" + pfx + "vector", 1, 1, false, [this, ut, pfx](const SCM* a, size_t nargs) -> SCM {
             int64_t n = scm_to_int64(a[0], ("make-" + pfx + "vector").c_str(), 1);
-            if (n < 0) out_of_range(("make-" + pfx + "vector").c_str(), a[0]);
-            auto* uv = heap_.alloc<UniformVectorObj>(ut, static_cast<size_t>(n));
-            if (nargs >= 2 && !a[1].is_undefined()) {
-                for (size_t i = 0; i < static_cast<size_t>(n); ++i) uniform_vector_set(uv, i, a[1]);
+            constexpr int64_t MAX_UVEC_BYTES = 1LL << 30;
+            size_t esz = 1;
+            switch (ut) {
+            case UniformType::U8:  case UniformType::S8:  esz = 1; break;
+            case UniformType::U16: case UniformType::S16: esz = 2; break;
+            case UniformType::U32: case UniformType::S32: case UniformType::F32: esz = 4; break;
+            case UniformType::U64: case UniformType::S64: case UniformType::F64: case UniformType::C32: esz = 8; break;
+            case UniformType::C64: esz = 16; break;
             }
-            return SCM::from_obj(uv);
+            if (n < 0 || static_cast<uint64_t>(n) > static_cast<uint64_t>(MAX_UVEC_BYTES) / esz) {
+                out_of_range(("make-" + pfx + "vector").c_str(), a[0]);
+            }
+            try {
+                auto* uv = heap_.alloc<UniformVectorObj>(ut, static_cast<size_t>(n));
+                if (nargs >= 2 && !a[1].is_undefined()) {
+                    for (size_t i = 0; i < static_cast<size_t>(n); ++i) uniform_vector_set(uv, i, a[1]);
+                }
+                return SCM::from_obj(uv);
+            } catch (const std::bad_alloc&) {
+                out_of_range(("make-" + pfx + "vector").c_str(), a[0]);
+            }
         });
         define_proc(pfx + "vector", 0, 0, true, [ut](const SCM* a, size_t nargs) -> SCM {
             return read_uniform_vector_body(ut, nargs > 0 ? a[0] : SCM_EOL);
@@ -406,9 +427,14 @@ void VM::init_arrays() {
     define_proc("bitvector?", 1, 0, false, [](const SCM* a, size_t) -> SCM { return SCM::from_bool(is_bitvector(a[0])); });
     define_proc("make-bitvector", 1, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         int64_t n = scm_to_int64(a[0], "make-bitvector", 1);
-        if (n < 0) out_of_range("make-bitvector", a[0]);
+        constexpr int64_t MAX_BV_LEN = 1LL << 33; // 1 GiB
+        if (n < 0 || n > MAX_BV_LEN) out_of_range("make-bitvector", a[0]);
         bool fill = (nargs >= 2 && !a[1].is_undefined() && a[1].is_true());
-        return heap_.alloc_scm<BitVectorObj>(static_cast<size_t>(n), fill);
+        try {
+            return heap_.alloc_scm<BitVectorObj>(static_cast<size_t>(n), fill);
+        } catch (const std::bad_alloc&) {
+            out_of_range("make-bitvector", a[0]);
+        }
     });
     define_proc("bitvector", 0, 0, true, [this](const SCM* a, size_t nargs) -> SCM {
         SCM lst = nargs > 0 ? a[0] : SCM_EOL;
@@ -472,7 +498,7 @@ void VM::init_arrays() {
         auto* bv = as_obj<BitVectorObj>(a[1]);
         bool target = a[0].is_true();
         int64_t k = scm_to_int64(a[2], "bit-position", 3);
-        if (k < 0) out_of_range("bit-position", a[2]);
+        if (k < 0 || static_cast<size_t>(k) > bv->length) out_of_range("bit-position", a[2]);
         for (size_t i = static_cast<size_t>(k); i < bv->length; ++i) {
             if (bv->get(i) == target) return make_uinteger(i);
         }
@@ -521,23 +547,47 @@ void VM::init_arrays() {
             SCM b = car(cur);
             ArrayDim d;
             if (is_pair(b)) {
+                if (!is_pair(cdr(b)) || !cdr(cdr(b)).is_null()) {
+                    wrong_type_arg("make-typed-array", 3, b, "bounds");
+                }
                 d.lbnd = scm_to_int64(car(b), "make-typed-array", 3);
                 d.ubnd = scm_to_int64(car(cdr(b)), "make-typed-array", 3);
+                if (d.ubnd < d.lbnd - 1) out_of_range("make-typed-array", b);
             } else {
+                int64_t n = scm_to_int64(b, "make-typed-array", 3);
+                if (n < 0) out_of_range("make-typed-array", b);
                 d.lbnd = 0;
-                d.ubnd = scm_to_int64(b, "make-typed-array", 3) - 1;
+                d.ubnd = n - 1;
             }
             dims.push_back(d);
             cur = cdr(cur);
         }
+        if (!cur.is_null()) wrong_type_arg("make-typed-array", 3, bounds_list, "proper list");
         int64_t total = 1;
+        bool has_zero = false;
+        for (const auto& d : dims) {
+            if (d.ubnd < d.lbnd) { has_zero = true; break; }
+        }
         for (size_t i = dims.size(); i > 0; --i) {
             dims[i - 1].inc = total;
             int64_t sz = dims[i - 1].ubnd - dims[i - 1].lbnd + 1;
             if (sz < 0) sz = 0;
-            total *= sz;
+            if (!has_zero) {
+                int64_t next_total = 0;
+                if (__builtin_mul_overflow(total, sz, &next_total) || next_total > (1LL << 27)) {
+                    out_of_range("make-typed-array", bounds_list);
+                }
+                total = next_total;
+            } else {
+                total = 0;
+            }
         }
-        SCM base = make_base_vec_for_type(type_sym, static_cast<size_t>(total), fill);
+        SCM base;
+        try {
+            base = make_base_vec_for_type(type_sym, static_cast<size_t>(total), fill);
+        } catch (const std::bad_alloc&) {
+            out_of_range("make-typed-array", bounds_list);
+        }
         if (dims.size() == 1 && dims[0].lbnd == 0) return base;
         auto* ar = heap_.alloc<ArrayObj>();
         ar->base_vec = base;
@@ -627,6 +677,7 @@ void VM::init_arrays() {
         SCM bounds = SCM_EOL;
         if (is_exact_integer(shape)) {
             int64_t rank = scm_to_int64(shape, "list->typed-array", 2);
+            if (rank < 0) out_of_range("list->typed-array", shape);
             SCM cur = lst;
             SCM rev_b = SCM_EOL;
             for (int64_t r = 0; r < rank; ++r) {
@@ -646,10 +697,11 @@ void VM::init_arrays() {
             if (d == dims.size()) { base_vec_set(base, static_cast<size_t>(pos), cur); return; }
             SCM p = cur;
             for (int64_t i = dims[d].lbnd; i <= dims[d].ubnd; ++i) {
-                if (!is_pair(p)) wrong_type_arg("list->typed-array", 3, lst, "nested list");
+                if (!is_pair(p)) misc_error("list->typed-array", "list has wrong length");
                 fill(d + 1, pos + (i - dims[d].lbnd) * dims[d].inc, car(p));
                 p = cdr(p);
             }
+            if (!p.is_null()) misc_error("list->typed-array", "list has wrong length");
         };
         fill(0, off, lst);
         return arr;
@@ -710,6 +762,11 @@ void VM::init_arrays() {
         get_array_info(a[0], b1, o1, d1);
         get_array_info(a[1], b2, o2, d2);
         if (d1.size() != d2.size()) misc_error("array-copy!", "arrays have different ranks");
+        for (size_t d = 0; d < d1.size(); ++d) {
+            int64_t l1 = d1[d].ubnd - d1[d].lbnd + 1;
+            int64_t l2 = d2[d].ubnd - d2[d].lbnd + 1;
+            if (l2 < l1) misc_error("array-copy!", "arrays have different dimensions");
+        }
         std::function<void(size_t, int64_t, int64_t)> go = [&](size_t d, int64_t p1, int64_t p2) {
             if (d == d1.size()) { base_vec_set(b2, static_cast<size_t>(p2), base_vec_ref(b1, static_cast<size_t>(p1))); return; }
             int64_t len = d1[d].ubnd - d1[d].lbnd + 1;
@@ -722,7 +779,9 @@ void VM::init_arrays() {
     define_proc("array-index-map!", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
         SCM base; int64_t off; std::vector<ArrayDim> dims;
         get_array_info(a[0], base, off, dims);
-        std::vector<SCM> idxs(dims.size());
+        ScmRootVec idxs(heap_);
+        idxs.vec.resize(dims.size(), SCM_UNSPECIFIED);
+        idxs.sync();
         std::function<void(size_t, int64_t)> go = [&](size_t d, int64_t pos) {
             if (d == dims.size()) {
                 SCM v = apply(a[1], idxs.data(), idxs.size());
@@ -743,11 +802,21 @@ void VM::init_arrays() {
         SCM srcs_lst = nargs > 2 ? a[2] : SCM_EOL;
         SCM db; int64_t doff; std::vector<ArrayDim> dd;
         get_array_info(dst, db, doff, dd);
-        struct SrcInfo { SCM base; int64_t off; std::vector<ArrayDim> dims; };
+        struct SrcInfo { int64_t off; std::vector<ArrayDim> dims; };
         std::vector<SrcInfo> srcs;
+        ScmRootVec src_bases(heap_);
         while (is_pair(srcs_lst)) {
-            SrcInfo si;
-            get_array_info(car(srcs_lst), si.base, si.off, si.dims);
+            SCM sb; SrcInfo si;
+            get_array_info(car(srcs_lst), sb, si.off, si.dims);
+            if (si.dims.size() != dd.size()) misc_error("array-map!", "arrays have different ranks");
+            for (size_t d = 0; d < dd.size(); ++d) {
+                int64_t sl = si.dims[d].ubnd - si.dims[d].lbnd + 1;
+                int64_t dl = dd[d].ubnd - dd[d].lbnd + 1;
+                if (sl < dl) {
+                    misc_error("array-map!", "arrays have different dimensions");
+                }
+            }
+            src_bases.push_back(sb);
             srcs.push_back(std::move(si));
             srcs_lst = cdr(srcs_lst);
         }
@@ -764,10 +833,12 @@ void VM::init_arrays() {
         }
         std::vector<int64_t> offsets(srcs.size());
         for (size_t s = 0; s < srcs.size(); ++s) offsets[s] = srcs[s].off;
+        ScmRootVec cargs(heap_);
+        cargs.vec.resize(srcs.size(), SCM_UNSPECIFIED);
+        cargs.sync();
         std::function<void(size_t, int64_t)> go = [&](size_t d, int64_t dpos) {
             if (d == dd.size()) {
-                std::vector<SCM> cargs(srcs.size());
-                for (size_t s = 0; s < srcs.size(); ++s) cargs[s] = base_vec_ref(srcs[s].base, static_cast<size_t>(offsets[s]));
+                for (size_t s = 0; s < srcs.size(); ++s) cargs[s] = base_vec_ref(src_bases[s], static_cast<size_t>(offsets[s]));
                 SCM v = dsubr_1arg ? call1(proc, cargs[0]) : apply(proc, cargs.data(), cargs.size());
                 base_vec_set(db, static_cast<size_t>(dpos), v);
                 return;
@@ -788,24 +859,38 @@ void VM::init_arrays() {
         SCM proc = a[0];
         SCM first = a[1];
         SCM rest = nargs > 2 ? a[2] : SCM_EOL;
-        struct SrcInfo { SCM base; int64_t off; std::vector<ArrayDim> dims; };
+        struct SrcInfo { int64_t off; std::vector<ArrayDim> dims; };
         std::vector<SrcInfo> srcs;
-        { SrcInfo si; get_array_info(first, si.base, si.off, si.dims); srcs.push_back(std::move(si)); }
+        ScmRootVec src_bases(heap_);
+        { SCM sb; SrcInfo si; get_array_info(first, sb, si.off, si.dims); src_bases.push_back(sb); srcs.push_back(std::move(si)); }
+        const auto& dd = srcs[0].dims;
         while (is_pair(rest)) {
-            SrcInfo si; get_array_info(car(rest), si.base, si.off, si.dims); srcs.push_back(std::move(si));
+            SCM sb; SrcInfo si; get_array_info(car(rest), sb, si.off, si.dims);
+            if (si.dims.size() != dd.size()) misc_error("array-for-each", "arrays have different ranks");
+            for (size_t d = 0; d < dd.size(); ++d) {
+                int64_t sl = si.dims[d].ubnd - si.dims[d].lbnd + 1;
+                int64_t dl = dd[d].ubnd - dd[d].lbnd + 1;
+                if (sl < dl) {
+                    misc_error("array-for-each", "arrays have different dimensions");
+                }
+            }
+            src_bases.push_back(sb);
+            srcs.push_back(std::move(si));
             rest = cdr(rest);
         }
         std::vector<int64_t> offsets(srcs.size());
         for (size_t s = 0; s < srcs.size(); ++s) offsets[s] = srcs[s].off;
-        const auto& dd = srcs[0].dims;
+        const auto& d0 = srcs[0].dims;
+        ScmRootVec cargs(heap_);
+        cargs.vec.resize(srcs.size(), SCM_UNSPECIFIED);
+        cargs.sync();
         std::function<void(size_t)> go = [&](size_t d) {
-            if (d == dd.size()) {
-                std::vector<SCM> cargs(srcs.size());
-                for (size_t s = 0; s < srcs.size(); ++s) cargs[s] = base_vec_ref(srcs[s].base, static_cast<size_t>(offsets[s]));
+            if (d == d0.size()) {
+                for (size_t s = 0; s < srcs.size(); ++s) cargs[s] = base_vec_ref(src_bases[s], static_cast<size_t>(offsets[s]));
                 apply(proc, cargs.data(), cargs.size());
                 return;
             }
-            int64_t len = dd[d].ubnd - dd[d].lbnd + 1;
+            int64_t len = d0[d].ubnd - d0[d].lbnd + 1;
             for (int64_t i = 0; i < len; ++i) {
                 std::vector<int64_t> saved = offsets;
                 for (size_t s = 0; s < srcs.size(); ++s) offsets[s] += i * srcs[s].dims[d].inc;
@@ -826,58 +911,85 @@ void VM::init_arrays() {
         std::vector<ArrayDim> new_dims;
         SCM cur = bounds;
         while (is_pair(cur)) {
+            SCM b = car(cur);
             ArrayDim d;
-            if (is_pair(car(cur))) {
-                d.lbnd = scm_to_int64(car(car(cur)), "make-shared-array", 3);
-                d.ubnd = scm_to_int64(car(cdr(car(cur))), "make-shared-array", 3);
+            if (is_pair(b)) {
+                if (!is_pair(cdr(b)) || !cdr(cdr(b)).is_null()) {
+                    wrong_type_arg("make-shared-array", 3, b, "bounds");
+                }
+                d.lbnd = scm_to_int64(car(b), "make-shared-array", 3);
+                d.ubnd = scm_to_int64(car(cdr(b)), "make-shared-array", 3);
+                if (d.ubnd < d.lbnd - 1) out_of_range("make-shared-array", b);
             } else {
+                int64_t n = scm_to_int64(b, "make-shared-array", 3);
+                if (n < 0) out_of_range("make-shared-array", b);
                 d.lbnd = 0;
-                d.ubnd = scm_to_int64(car(cur), "make-shared-array", 3) - 1;
+                d.ubnd = n - 1;
             }
             new_dims.push_back(d);
             cur = cdr(cur);
         }
 
-        auto eval_pos = [&](const std::vector<SCM>& idxs, bool check_low, bool check_high) -> int64_t {
+        auto eval_coords = [&](const std::vector<SCM>& idxs) -> std::vector<int64_t> {
             SCM mapped = apply(mapfunc, idxs.data(), idxs.size());
-            int64_t pos = old_off;
-            size_t d = 0;
+            std::vector<int64_t> coords;
+            coords.reserve(old_dims.size());
             while (is_pair(mapped)) {
-                if (d >= old_dims.size()) misc_error("make-shared-array", "mapping out of range");
-                int64_t i = scm_to_int64(car(mapped), "make-shared-array", 2);
-                if (check_low && (i < old_dims[d].lbnd || i > old_dims[d].ubnd)) {
-                    out_of_range("make-shared-array", car(mapped));
-                }
-                if (check_high && (i < old_dims[d].lbnd || i > old_dims[d].ubnd)) {
-                    misc_error("make-shared-array", "mapping out of range");
-                }
-                pos += (i - old_dims[d].lbnd) * old_dims[d].inc;
-                ++d; mapped = cdr(mapped);
+                if (coords.size() >= old_dims.size()) misc_error("make-shared-array", "mapping out of range");
+                coords.push_back(scm_to_int64(car(mapped), "make-shared-array", 2));
+                mapped = cdr(mapped);
             }
-            if (d != old_dims.size()) misc_error("make-shared-array", "mapping out of range");
-            return pos;
+            if (!mapped.is_null() || coords.size() != old_dims.size()) {
+                misc_error("make-shared-array", "mapping out of range");
+            }
+            return coords;
         };
 
         bool non_empty = true;
         for (const auto& nd : new_dims) {
             if (nd.ubnd < nd.lbnd) { non_empty = false; break; }
         }
-        std::vector<SCM> zero_idx(new_dims.size());
-        for (size_t d = 0; d < new_dims.size(); ++d) zero_idx[d] = make_integer(new_dims[d].lbnd);
-        int64_t new_off = non_empty ? eval_pos(zero_idx, true, false) : 0;
+        int64_t new_off = 0;
         if (non_empty) {
-            std::vector<SCM> hi_idx(new_dims.size());
-            for (size_t d = 0; d < new_dims.size(); ++d) hi_idx[d] = make_integer(new_dims[d].ubnd);
-            (void)eval_pos(hi_idx, false, true);
-        }
-        for (size_t d = 0; d < new_dims.size(); ++d) {
-            if (non_empty && new_dims[d].ubnd > new_dims[d].lbnd) {
-                auto probe = zero_idx;
-                probe[d] = make_integer(new_dims[d].lbnd + 1);
-                new_dims[d].inc = eval_pos(probe, false, true) - new_off;
-            } else {
-                new_dims[d].inc = 0;
+            std::vector<SCM> zero_idx(new_dims.size());
+            for (size_t d = 0; d < new_dims.size(); ++d) zero_idx[d] = make_integer(new_dims[d].lbnd);
+            auto orig = eval_coords(zero_idx);
+            for (size_t j = 0; j < old_dims.size(); ++j) {
+                if (orig[j] < old_dims[j].lbnd || orig[j] > old_dims[j].ubnd) {
+                    out_of_range("make-shared-array", make_integer(orig[j]));
+                }
             }
+            new_off = old_off;
+            for (size_t j = 0; j < old_dims.size(); ++j) {
+                new_off += (orig[j] - old_dims[j].lbnd) * old_dims[j].inc;
+            }
+            std::vector<int64_t> min_c = orig;
+            std::vector<int64_t> max_c = orig;
+            for (size_t d = 0; d < new_dims.size(); ++d) {
+                if (new_dims[d].ubnd > new_dims[d].lbnd) {
+                    auto probe = zero_idx;
+                    probe[d] = make_integer(new_dims[d].lbnd + 1);
+                    auto pcoords = eval_coords(probe);
+                    int64_t span = new_dims[d].ubnd - new_dims[d].lbnd;
+                    int64_t inc = 0;
+                    for (size_t j = 0; j < old_dims.size(); ++j) {
+                        int64_t delta = pcoords[j] - orig[j];
+                        inc += delta * old_dims[j].inc;
+                        if (delta < 0) min_c[j] += span * delta;
+                        else           max_c[j] += span * delta;
+                    }
+                    new_dims[d].inc = inc;
+                } else {
+                    new_dims[d].inc = 0;
+                }
+            }
+            for (size_t j = 0; j < old_dims.size(); ++j) {
+                if (min_c[j] < old_dims[j].lbnd || max_c[j] > old_dims[j].ubnd) {
+                    misc_error("make-shared-array", "mapping out of range");
+                }
+            }
+        } else {
+            for (auto& nd : new_dims) nd.inc = 0;
         }
         auto* ar = heap_.alloc<ArrayObj>();
         ar->base_vec = base;
@@ -887,10 +999,12 @@ void VM::init_arrays() {
         return SCM::from_obj(ar);
     });
 
-    define_proc("shared-array-root", 1, 0, false, [](const SCM* a, size_t) -> SCM {
+    define_proc("shared-array-root", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_any_array(a[0])) wrong_type_arg("shared-array-root", 1, a[0], "array");
         return is_array(a[0]) ? as_obj<ArrayObj>(a[0])->base_vec : a[0];
     });
     define_proc("shared-array-offset", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_any_array(a[0])) wrong_type_arg("shared-array-offset", 1, a[0], "array");
         return make_integer(is_array(a[0]) ? as_obj<ArrayObj>(a[0])->base_offset : 0);
     });
     define_proc("shared-array-increments", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
@@ -908,16 +1022,33 @@ void VM::init_arrays() {
         int64_t max_d = -1;
         while (is_pair(args)) {
             int64_t p = scm_to_int64(car(args), "transpose-array", 2);
+            if (p < 0) out_of_range("transpose-array", car(args));
             perm.push_back(p);
             if (p > max_d) max_d = p;
             args = cdr(args);
         }
+        if (perm.size() != dims.size()) {
+            misc_error("transpose-array", "wrong number of dimensions");
+        }
         std::vector<ArrayDim> ndims(static_cast<size_t>(max_d + 1));
         std::vector<bool> seen(ndims.size(), false);
-        for (size_t i = 0; i < perm.size() && i < dims.size(); ++i) {
+        for (size_t i = 0; i < perm.size(); ++i) {
             size_t t = static_cast<size_t>(perm[i]);
-            if (!seen[t]) { ndims[t] = dims[i]; seen[t] = true; }
-            else { ndims[t].inc += dims[i].inc; }
+            if (!seen[t]) {
+                ndims[t] = dims[i];
+                seen[t] = true;
+            } else {
+                int64_t new_lb = std::max(ndims[t].lbnd, dims[i].lbnd);
+                int64_t new_ub = std::min(ndims[t].ubnd, dims[i].ubnd);
+                if (new_lb > ndims[t].lbnd) off += (new_lb - ndims[t].lbnd) * ndims[t].inc;
+                if (new_lb > dims[i].lbnd)  off += (new_lb - dims[i].lbnd)  * dims[i].inc;
+                ndims[t].lbnd = new_lb;
+                ndims[t].ubnd = new_ub;
+                ndims[t].inc += dims[i].inc;
+            }
+        }
+        for (size_t t = 0; t < seen.size(); ++t) {
+            if (!seen[t]) misc_error("transpose-array", "bad dimension index");
         }
         auto* ar = heap_.alloc<ArrayObj>();
         ar->base_vec = base;

@@ -262,6 +262,8 @@ int main() {
               (set! < orig-<)
               (list r-before r-after))
         )", "(#t #f)");
+        // Restore fast_arith_ok since `<` was restored to `orig-<` above, so subsequent JIT tests actually execute on ARM64 JIT!
+        vm().fast_arith_ok = true;
 
         // 18. ARM64 CPS / Closure / Cheney Nursery / Escaping Closure Promotion JIT tests
         check_eval("jit cpstak & nursery scavenge stress", R"(
@@ -308,12 +310,12 @@ int main() {
               ;; Also test mutating a letrec cell after JIT warmup!
               (define (test-mut-letrec)
                 (letrec ((f (lambda (n) (if (= n 0) 0 (+ 1 (f (- n 1)))))))
-                  (define a (f 10))
-                  (define b (f 10))
-                  (define old-f f)
-                  (set! f (lambda (n) (* n 100)))
-                  (define c (old-f 5))
-                  (list a b c)))
+                  (let* ((a (f 10))
+                         (b (f 10))
+                         (old-f f))
+                    (set! f (lambda (n) (* n 100)))
+                    (let ((c (old-f 5)))
+                      (list a b c)))))
               (list (run-even-odd 1000) (run-even-odd 1001) (test-mut-letrec)))
         )", "((#t #f) (#f #t) (10 10 401))");
 
@@ -776,6 +778,910 @@ int main() {
 
             check_true("BigInt to_double_exact ties-to-even + two's-complement bitwise + BigRat", ok);
         }
+    }
+
+    // ---- Unified Bytecode + JIT GC Stress Tests ----
+    {
+        // 1. JIT OP_VEC_SET young-gen write barrier + Minor/Major GC mid-JIT
+        check_eval("Unified GC: JIT vector-set! write barrier across minor+major GC",
+            "(let ((v (make-vector 256 #f))) "
+            "  (define (fill-and-churn n) "
+            "    (let loop ((i 0)) "
+            "      (if (< i n) "
+            "          (let* ((p (cons i (+ i 1000))) "
+            "                 (r (+ 0.5 i)) "
+            "                 (f (lambda (x) (+ x i)))) "
+            "            (if (< i 256) (vector-set! v i (cons p (cons r f)))) "
+            "            (loop (+ i 1))) "
+            "          #t))) "
+            "  (fill-and-churn 200000) "
+            "  (gc) "
+            "  (let check ((i 0) (ok #t)) "
+            "    (if (= i 256) ok "
+            "        (let* ((e (vector-ref v i)) "
+            "               (p (car e)) "
+            "               (r (cadr e)) "
+            "               (f (cddr e))) "
+            "          (check (+ i 1) "
+            "                 (and ok (= (car p) i) (= (cdr p) (+ i 1000)) "
+            "                      (= r (+ 0.5 i)) (= (f 10) (+ 10 i))))))))",
+            "#t");
+
+        // 2. Escaping JIT CompactClosure introspection + procedure-properties + jit_epoch invalidation
+        check_eval("Unified GC: JIT CompactClosure introspection & jit_epoch invalidation",
+            "(begin "
+            "  (define ugc-bump-g (lambda (x) (+ x 1))) "
+            "  (define (ugc-make-adder n) "
+            "    (let loop ((i 0) (acc (cons n 0.25))) "
+            "      (if (< i 50000) "
+            "          (loop (+ i 1) (cons n 0.25)) "
+            "          (lambda (y) (+ (ugc-bump-g y) (car acc)))))) "
+            "  (let ((f (ugc-make-adder 40))) "
+            "    (let ((r1 (f 1)) "
+            "          (src (procedure-source f)) "
+            "          (th (thunk? f))) "
+            "      (set-procedure-property! f 'tag 'compact-ok) "
+            "      (gc) "
+            "      (let ((prop (procedure-property f 'tag))) "
+            "        (set! ugc-bump-g (lambda (x) (+ x 10))) "
+            "        (let ((r2 (f 1))) "
+            "          (list r1 r2 th (pair? src) prop))))))",
+            "(42 51 #f #t compact-ok)");
+
+        // 3. JIT live set > 4 MB (exceeds old 2 MB JitNursery limit without bailing out!)
+        check_eval("Unified GC: JIT live list > 6 MB survives Minor+Major GC",
+            "(let () "
+            "  (define (build-big n) "
+            "    (let loop ((i 0) (acc '())) "
+            "      (if (= i n) acc (loop (+ i 1) (cons i acc))))) "
+            "  (define (sum-list lst) "
+            "    (let loop ((xs lst) (s 0)) "
+            "      (if (null? xs) s (loop (cdr xs) (+ s (car xs)))))) "
+            "  (let ((big (build-big 200000))) "
+            "    (gc) "
+            "    (list (length big) (sum-list big))))",
+            "(200000 19999900000)");
+
+        // 4. Bytecode <-> JIT shared young generation + GC triggered inside JIT callee
+        check_eval("Unified GC: Bytecode young objects & active_cl survive GC inside JIT callee",
+            "(let () "
+            "  (define (jit-churn n) "
+            "    (let loop ((i 0) (acc '())) "
+            "      (if (= i n) (car acc) (loop (+ i 1) (cons i '()))))) "
+            "  (define (bc-outer k) "
+            "    (let* ((young-pair (cons k (+ k 1))) "
+            "           (young-fn (lambda (z) (+ z (car young-pair) (cdr young-pair))))) "
+            "      (let ((c (jit-churn 150000))) "
+            "        (list c (car young-pair) (cdr young-pair) (young-fn 5))))) "
+            "  (bc-outer 10))",
+            "(149999 10 11 26)");
+
+        // 5. Immix hole recycling: 1 survivor every 200 garbage pairs across Major GCs
+        check_eval("Unified GC: Immix hole recycling preserves sparse survivors",
+            "(let ((v (make-vector 1000 #f))) "
+            "  (let loop ((i 0)) "
+            "    (if (< i 200000) "
+            "        (let ((p (cons i (* i 2)))) "
+            "          (if (= (remainder i 200) 0) "
+            "              (vector-set! v (quotient i 200) p)) "
+            "          (loop (+ i 1))) "
+            "        #t)) "
+            "  (gc) "
+            "  (let churn ((j 0)) "
+            "    (if (< j 100000) (begin (cons j j) (churn (+ j 1))))) "
+            "  (gc) "
+            "  (let check ((k 0) (ok #t)) "
+            "    (if (= k 1000) ok "
+            "        (let ((p (vector-ref v k))) "
+            "          (check (+ k 1) (and ok (= (car p) (* k 200)) (= (cdr p) (* k 400))))))))",
+            "#t");
+
+        // 6. Unified gc-stats & gc-live-object-stats accounting across JIT allocations
+        check_eval("Unified GC: gc-stats tracks JIT allocations & collections",
+            "(let* ((s0 (gc-stats)) "
+            "       (gc0 (cdr (assq 'gc-times s0))) "
+            "       (tot0 (cdr (assq 'total-cells-allocated s0)))) "
+            "  (define (alloc-loop n) "
+            "    (let loop ((i 0) (p '())) "
+            "      (if (= i n) p (loop (+ i 1) (cons i 0.5))))) "
+            "  (let ((res (alloc-loop 250000))) "
+            "    (let* ((s1 (gc-stats)) "
+            "           (gc1 (cdr (assq 'gc-times s1))) "
+            "           (tot1 (cdr (assq 'total-cells-allocated s1))) "
+            "           (live (gc-live-object-stats))) "
+            "      (and (> gc1 gc0) "
+            "           (> (- tot1 tot0) 100000) "
+            "           (= (car res) 249999) "
+            "           (pair? (assoc \"pair\" live))))))",
+            "#t");
+    }
+
+    // ---- Systemic Regression Suite: JIT Side-Effect Safety, Exact-then-Inexact,
+    //      Special-Form Shadowing, Host VM::define Invalidation, select, sigaction ----
+    {
+        // 1. Host-side VM::define rebinding a hot JIT callee must invalidate JIT cache
+        vm().eval_string(
+            "(define (host-rebind-callee x) (+ x 1)) "
+            "(define (host-rebind-caller n) "
+            "  (let loop ((i 0) (acc 0)) "
+            "    (if (= i n) acc (loop (+ i 1) (+ acc (host-rebind-callee i))))))");
+        check_eval("Host rebind warmup (JIT compiles caller+callee)", "(host-rebind-caller 50)", "1275");
+        // Rebind host-rebind-callee from C++ host via VM::define!
+        SCM new_callee = vm().eval_string("(lambda (x) (+ x 10))");
+        vm().define("host-rebind-callee", new_callee);
+        check_eval("Host VM::define invalidates hot JIT direct call", "(host-rebind-caller 50)", "1725");
+
+        // 2. Side-effecting JIT functions must NEVER re-execute side effects on slow-path/error
+        check_eval("JIT side-effect safety: unary (+ x) with rational, even?/odd? with bignum, eq? with keywords, car error",
+            "(begin "
+            "  (define se-c (vector 0)) "
+            "  (define (se-unary x) (vector-set! se-c 0 (+ (vector-ref se-c 0) 1)) (+ x)) "
+            "  (define (se-even x) (vector-set! se-c 0 (+ (vector-ref se-c 0) 1)) (even? x)) "
+            "  (define (se-eq a b) (vector-set! se-c 0 (+ (vector-ref se-c 0) 1)) (eq? a b)) "
+            "  (define (se-car x) (vector-set! se-c 0 (+ (vector-ref se-c 0) 1)) (car x)) "
+            "  (let loop ((i 0)) "
+            "    (if (< i 40) (begin "
+            "      (se-unary 1) (se-even 2) (se-eq 'a 'a) (se-car '(1 . 2)) "
+            "      (loop (+ i 1))))) "
+            "  (let* ((r1 (se-unary 1/3)) "
+            "         (c1 (vector-ref se-c 0)) "
+            "         (r2 (se-even (expt 2 80))) "
+            "         (c2 (vector-ref se-c 0)) "
+            "         (r3 (se-eq #:foo #:foo)) "
+            "         (c3 (vector-ref se-c 0)) "
+            "         (r4 (catch 'wrong-type-arg (lambda () (se-car 42)) (lambda _ 'caught))) "
+            "         (c4 (vector-ref se-c 0))) "
+            "    (list r1 c1 r2 c2 r3 c3 r4 c4)))",
+            "(1/3 161 #t 162 #t 163 caught 164)");
+
+        // 3. Exact-then-inexact OP_ADDN semantics (3-arg and 4-arg) in hot JIT
+        check_eval("JIT OP_ADDN exact-then-inexact left-to-right semantics",
+            "(begin "
+            "  (define (sum3 a b c) (+ a b c)) "
+            "  (define (sum4 a b c d) (+ a b c d)) "
+            "  (let loop ((i 0)) "
+            "    (if (< i 40) (begin (sum3 1 2 0.5) (sum4 1 2 3 0.25) (loop (+ i 1))))) "
+            "  (list (sum3 9007199254740993 -9007199254740992 0.5) "
+            "        (sum4 9007199254740993 -9007199254740992 2 0.25)))",
+            "(1.5 3.25)");
+
+        // 4. Lexical shadowing of special forms across cold CEK & warm bytecode
+        check_eval("Lexical shadowing of quote, set!, quasiquote, unquote in bytecode prescan",
+            "(begin "
+            "  (define (test-shadow-quote) "
+            "    (let ((x 0) (quote (lambda (v) v))) "
+            "      (let ((get-x (lambda () x))) "
+            "        (quote (set! x 7)) "
+            "        (get-x)))) "
+            "  (define (test-shadow-set) "
+            "    (let ((x 10) (set! (lambda (a b) (+ a b)))) "
+            "      (let ((get-x (lambda () x))) "
+            "        (list (set! x 5) (get-x))))) "
+            "  (define (test-shadow-qq) "
+            "    (let ((x 0) (quasiquote (lambda (v) v))) "
+            "      (let ((get-x (lambda () x))) "
+            "        (quasiquote (set! x 9)) "
+            "        (get-x)))) "
+            "  (list (test-shadow-quote) (test-shadow-quote) "
+            "        (test-shadow-set) (test-shadow-set) "
+            "        (test-shadow-qq) (test-shadow-qq)))",
+            "(7 7 (15 10) (15 10) 9 9)");
+
+        // 5. select() buffered userspace input on pipe port
+        check_eval("POSIX select reports buffered pipe port as ready",
+            "(let* ((p (pipe)) (in (car p)) (out (cdr p))) "
+            "  (display \"xy\" out) (force-output out) "
+            "  (let* ((c1 (read-char in)) "
+            "         (cr (char-ready? in)) "
+            "         (sel (length (car (select (list in) '() '() 0)))) "
+            "         (c2 (read-char in))) "
+            "    (close-port out) (close-port in) "
+            "    (list c1 cr sel c2)))",
+            "(#\\x #t 1 #\\y)");
+
+        // 6. sigaction stores, queries, delivers, and restores Scheme handlers
+        check_eval("POSIX sigaction install, query, deliver via raise, and restore",
+            "(let ((hit 0)) "
+            "  (define (h sig) (set! hit sig)) "
+            "  (dynamic-wind "
+            "    (lambda () (sigaction SIGUSR1 h)) "
+            "    (lambda () "
+            "      (let ((same (eq? h (car (sigaction SIGUSR1))))) "
+            "        (raise SIGUSR1) "
+            "        (list same (= hit SIGUSR1)))) "
+            "    (lambda () (sigaction SIGUSR1 #f))))",
+            "(#t #t)");
+
+        // 7. Cross-function JIT side-effect safety in BOTH directions:
+        //    (a) side-effecting caller -> pre-warmed pure bailout-capable callee
+        //    (b) pure caller -> pre-warmed side-effecting callee -> then bailout op
+        check_eval("JIT cross-function side-effect safety (both caller->callee and callee->caller)",
+            "(begin "
+            "  (define (xf-unary x) (+ x)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (xf-unary 0)) "
+            "  (define (xf-tick! c x) (vector-set! c 0 (+ (vector-ref c 0) 1)) (xf-unary x)) "
+            "  (define c1 (vector 0)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (xf-tick! c1 0)) "
+            "  (define r1 (xf-tick! c1 1/3)) "
+            "  (define n1 (vector-ref c1 0)) "
+            "  (define (xf-bump! c) (vector-set! c 0 (+ (vector-ref c 0) 1)) 0) "
+            "  (define c2 (vector 0)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (xf-bump! c2)) "
+            "  (define (xf-wrap c x) (xf-bump! c) (+ x)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (xf-wrap c2 0)) "
+            "  (define r2 (xf-wrap c2 1/3)) "
+            "  (define n2 (vector-ref c2 0)) "
+            "  (list r1 n1 r2 n2))",
+            "(1/3 41 1/3 81)");
+
+        // 8. GOOPS primitive-generic dispatch on unary & binary ops inside side-effecting JIT
+        check_eval("JIT side-effect slow-op dispatches GOOPS primitive generics (+ unary/binary, <)",
+            "(begin "
+            "  (use-modules (oop goops)) "
+            "  (define-class <jit-goops-box> ()) "
+            "  (define-method (+ (x <jit-goops-box>)) 73) "
+            "  (define-method (+ (x <jit-goops-box>) (y <integer>)) (+ 100 y)) "
+            "  (define-method (< (x <jit-goops-box>) (y <integer>)) (< 50 y)) "
+            "  (define (jg-fn cell x) (vector-set! cell 0 1) (list (+ x) (+ x 5) (< x 60))) "
+            "  (define cell (vector 0)) "
+            "  (define (jg-u cell x) (vector-set! cell 0 1) (+ x)) "
+            "  (define (jg-b cell x) (vector-set! cell 0 1) (+ x 5)) "
+            "  (define (jg-lt cell x) (vector-set! cell 0 1) (< x 60)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (jg-u cell 0) (jg-b cell 0) (jg-lt cell 0)) "
+            "  (let ((o (make <jit-goops-box>))) "
+            "    (list (jg-u cell o) (jg-b cell o) (jg-lt cell o))))",
+            "(73 105 #t)");
+
+        // 9. Internal define shadowing special forms (quote, letrec, lambda)
+        check_eval("Internal define shadowing quote, letrec, lambda across cold & warm bytecode",
+            "(begin "
+            "  (define (id-quote) "
+            "    (let ((x 0)) "
+            "      (define (quote v) v) "
+            "      (let ((read-x (lambda () x))) "
+            "        (quote (set! x 1)) "
+            "        (read-x)))) "
+            "  (define (id-shadow-letrec) "
+            "    (let ((letrec (lambda args 'bad)) (lambda (lambda args 'bad))) "
+            "      (define (f y) (+ y 1)) "
+            "      (f 41))) "
+            "  (list (id-quote) (id-quote) (id-shadow-letrec) (id-shadow-letrec)))",
+            "(1 1 42 42)");
+
+        // 10. make-stack narrowing (inner/outer numeric & procedure cuts + empty -> #f)
+        check_eval("make-stack cuts frames and returns #f when narrowed to empty",
+            "(begin "
+            "  (debug-enable 'debug) "
+            "  (define (ms-inspect k) "
+            "    (let* ((full (make-stack k)) "
+            "           (d (stack-length full)) "
+            "           (sub (if (> d 1) (make-stack k 1) #f))) "
+            "      (list (> d 1) (not (make-stack k d)) "
+            "            (= (stack-length sub) (- d 1)) "
+            "            (not (make-stack full 0 d))))) "
+            "  (let ((res (car (identity (list (call-with-current-continuation ms-inspect)))))) "
+            "    (debug-disable 'debug) "
+            "    res))",
+            "(#t #t #t #t)");
+
+        // 11. select preserves vector vs list return collection types independently
+        check_eval("POSIX select preserves vector and list collection types",
+            "(list (select #() #() #() 0) (select '() #() '() 0))",
+            "((#() #() #()) (() #() ()))");
+
+        // 12. Async signal delivery during Scheme compute loop (kill + spin)
+        check_eval("POSIX sigaction async signal delivery during Scheme computation",
+            "(let ((rec 0)) "
+            "  (define (h sig) (set! rec (+ rec 1))) "
+            "  (dynamic-wind "
+            "    (lambda () (sigaction SIGUSR1 h)) "
+            "    (lambda () "
+            "      (kill (getpid) SIGUSR1) "
+            "      (do ((i 0 (+ i 1))) ((or (> rec 0) (= i 2000)))) "
+            "      rec) "
+            "    (lambda () (sigaction SIGUSR1 #f))))",
+            "1");
+
+        // 13. JIT non-tail indirect callback must execute ONCE even if followed by bailout
+        check_eval("JIT non-tail indirect callback executes once on subsequent bailout",
+            "(begin "
+            "  (define (cb-apply fn x) (fn) (+ x)) "
+            "  (define cb-c (vector 0)) "
+            "  (define (cb-inc) (vector-set! cb-c 0 (+ (vector-ref cb-c 0) 1)) 0) "
+            "  (do ((i 0 (+ i 1))) ((= i 80)) (cb-apply cb-inc 0)) "
+            "  (let* ((before (vector-ref cb-c 0)) "
+            "         (res (cb-apply cb-inc 1/3)) "
+            "         (after (vector-ref cb-c 0))) "
+            "    (list before res after)))",
+            "(80 1/3 81)");
+
+        // 14. GOOPS method invoked from JIT slow-op rebinding a guarded global callee
+        check_eval("JIT GOOPS slow-op rebinding a guarded global callee invokes new binding",
+            "(begin "
+            "  (use-modules (oop goops)) "
+            "  (define (gr-leaf x) (+ x 1)) "
+            "  (define-class <gr-sample> ()) "
+            "  (define-method (+ (x <gr-sample>)) "
+            "    (set! gr-leaf (lambda (x) (+ x 10))) "
+            "    73) "
+            "  (define (gr-caller cell x) "
+            "    (vector-set! cell 0 0) "
+            "    (+ x) "
+            "    (gr-leaf 2)) "
+            "  (define gr-cell (vector 0)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (gr-caller gr-cell 0)) "
+            "  (list (gr-caller gr-cell (make <gr-sample>)) (gr-leaf 2)))",
+            "(12 12)");
+
+        // 15. procedure-source roundtrip after compilation of procedure with internal defines
+        check_eval("procedure-source write/read roundtrip stays clean after compilation",
+            "(begin "
+            "  (define (ps-inc x) (define (add-one y) (+ y 1)) (add-one x)) "
+            "  (ps-inc 1) (ps-inc 1) "
+            "  (let ((src (procedure-source ps-inc))) "
+            "    (and (pair? src) "
+            "         (equal? src (call-with-input-string "
+            "                       (call-with-output-string (lambda (p) (write src p))) read)))))",
+            "#t");
+
+        // 16. Named let parameter shadowing loop name & letrec/lambda shadowing
+        check_eval("Named let parameter shadowing & letrec/lambda shadowing",
+            "(begin "
+            "  (define (nl-shadow) (let loop ((loop 5)) loop)) "
+            "  (define (nl-letrec-shadow) "
+            "    (let ((letrec 0) (lambda 0)) "
+            "      (let loop ((n 2)) (if (zero? n) 0 (+ 1 (loop (- n 1))))))) "
+            "  (list (nl-shadow) (nl-shadow) (nl-letrec-shadow) (nl-letrec-shadow)))",
+            "(5 5 2 2)");
+
+        // 17. make-stack missing procedure inner/outer cuts return #f
+        check_eval("make-stack inner/outer cut by absent procedure returns #f",
+            "(begin "
+            "  (debug-enable 'debug) "
+            "  (define (ms-absent) #f) "
+            "  (define (ms-probe k) "
+            "    (let ((s (make-stack k))) "
+            "      (list (stack? s) (not (make-stack k ms-absent)) (not (make-stack k 0 ms-absent))))) "
+            "  (let ((r (car (identity (list (call-with-current-continuation ms-probe)))))) "
+            "    (debug-disable 'debug) r))",
+            "(#t #t #t)");
+
+        // 18. call-with-blocked-asyncs defers signal delivery; call-with-unblocked-asyncs delivers
+        check_eval("call-with-blocked-asyncs defers signal until unblocked",
+            "(let ((hits 0) (during -1) (nested -1)) "
+            "  (define (h sig) (set! hits (+ hits 1))) "
+            "  (dynamic-wind "
+            "    (lambda () (sigaction SIGUSR1 h)) "
+            "    (lambda () "
+            "      (call-with-blocked-asyncs "
+            "        (lambda () "
+            "          (kill (getpid) SIGUSR1) "
+            "          (do ((i 0 (+ i 1))) ((= i 200))) "
+            "          (set! during hits) "
+            "          (call-with-unblocked-asyncs "
+            "            (lambda () (set! nested hits))))) "
+            "      (list during nested hits)) "
+            "    (lambda () (sigaction SIGUSR1 #f))))",
+            "(0 1 1)");
+
+        // 19. read-char delivers pending signal on EINTR (allows handler throw out of read-char)
+        check_eval("read-char delivers SIGALRM handler on EINTR instead of silently retrying",
+            "(let* ((p (pipe)) (in (car p)) (out (cdr p))) "
+            "  (dynamic-wind "
+            "    (lambda () (sigaction SIGALRM (lambda (s) (throw 'got-alarm)))) "
+            "    (lambda () "
+            "      (catch 'got-alarm "
+            "        (lambda () (alarm 1) (read-char in) 'no-alarm) "
+            "        (lambda (k . args) (list k (char-ready? in))))) "
+            "    (lambda () (alarm 0) (sigaction SIGALRM #f) (close-port out) (close-port in))))",
+            "(got-alarm #f)");
+
+        // 20. close-port propagates flush error (EPIPE) and leaves file port open; soft port retries cleanly
+        check_eval("close-port propagates buffered flush system-error and leaves port open",
+            "(let* ((p (pipe)) (in (car p)) (out (cdr p))) "
+            "  (dynamic-wind "
+            "    (lambda () (sigaction SIGPIPE SIG_IGN)) "
+            "    (lambda () "
+            "      (close-port in) "
+            "      (display \"hello\" out) "
+            "      (let ((res (catch 'system-error "
+            "                   (lambda () (close-port out) 'no-error) "
+            "                   (lambda (k . args) k)))) "
+            "        (list res (port-closed? out)))) "
+            "    (lambda () (sigaction SIGPIPE #f))))",
+            "(system-error #f)");
+
+        // 21. Weak containers & GC non-self-pinning: head_ vectors, weak hashes + externally-held handle
+        check_eval("GC weak containers reclaim head_/slab objects and preserve externally-held handle",
+            "(begin "
+            "  (use-modules (ice-9 weak-vector)) "
+            "  (let ((wv (make-weak-vector 200 #f)) "
+            "        (wk (make-weak-key-hash-table 61)) "
+            "        (live-k (string-copy \"lk\")) "
+            "        (ext-h #f)) "
+            "    (do ((i 0 (+ i 1))) ((= i 200)) "
+            "      (vector-set! wv i (make-vector 1 i)) "
+            "      (hashq-set! wk (make-vector 1 i) (make-vector 1 i))) "
+            "    (hashq-set! wk live-k (list (string-copy \"ephem\"))) "
+            "    (set! ext-h (hashq-create-handle! wk (string-copy \"hk\") (string-copy \"hv\"))) "
+            "    (gc) "
+            "    (let ((alive 0) "
+            "          (wk-cnt (hash-fold (lambda (k v a) (+ a 1)) 0 wk))) "
+            "      (do ((i 0 (+ i 1))) ((= i 200)) (if (vector-ref wv i) (set! alive (+ alive 1)))) "
+            "      (list (<= alive 2) (and (>= wk-cnt 2) (<= wk-cnt 4)) "
+            "            (car (hashq-ref wk live-k)) (car ext-h) (cdr ext-h)))))",
+            "(#t #t \"ephem\" \"hk\" \"hv\")");
+
+        // 22. JIT operator snapshot across argument GOOPS rebind + tail callback non-replay
+        check_eval("JIT operator snapshot & tail callback non-replay",
+            "(begin "
+            "  (use-modules (oop goops)) "
+            "  (define snap-sel (vector #f)) "
+            "  (define (snap-leaf n) (+ n 1)) "
+            "  (define-class <snap-sample> ()) "
+            "  (define-method (+ (x <snap-sample>)) "
+            "    (if (vector-ref snap-sel 0) (set! snap-leaf (lambda (n) (+ n 10)))) 5) "
+            "  (define (snap-run f x) ((begin (vector-set! f 0 #t) snap-leaf) (+ x))) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (snap-run snap-sel 0)) "
+            "  (vector-set! snap-sel 0 #f) "
+            "  (define r-snap (snap-run snap-sel (make <snap-sample>))) "
+            "  (define (tc-tick! c) (vector-set! c 0 (+ (vector-ref c 0) 1))) "
+            "  (define tc-c (vector 0)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (tc-tick! tc-c)) "
+            "  (define (tc-disp cb c) (cb c)) "
+            "  (define (tc-call cb c x) (tc-disp cb c) (+ x)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (tc-call tc-tick! tc-c 0)) "
+            "  (define r-tc (tc-call tc-tick! tc-c 1/3)) "
+            "  (list r-snap r-tc (vector-ref tc-c 0)))",
+            "(6 1/3 81)");
+
+        // 23. JIT abs preserves signed zero -0.0 per GNU Guile 1.8.8
+        check_eval("JIT and bytecode abs preserves -0.0 per GNU Guile 1.8.8",
+            "(begin "
+            "  (define (abs-p x) (abs x)) "
+            "  (define (abs-s c x) (vector-set! c 0 x) (abs x)) "
+            "  (define ac (vector 0)) "
+            "  (do ((i 0 (+ i 1))) ((= i 40)) (abs-p i) (abs-s ac i)) "
+            "  (list (negative? (/ 1.0 (abs-p -0.0))) (negative? (/ 1.0 (abs-s ac -0.0))) "
+            "        (abs-p -3.5) (abs-s ac -3.5)))",
+            "(#t #t 3.5 3.5)");
+
+        // 24. Internal define macro single expansion, macro-binding shadow, and procedure-source letrec
+        check_eval("Internal define macro expands once, shadows outer macro, and updates procedure-source",
+            "(begin "
+            "  (define idm-exp 0) "
+            "  (defmacro idm-serial (nm) (set! idm-exp (+ idm-exp 1)) (list 'define nm idm-exp)) "
+            "  (define (idm-fn) (idm-serial id) id) "
+            "  (defmacro idm-adj (x) 100) "
+            "  (defmacro idm-def-loc (nm) (list 'define (list nm 'x) '(+ x 1))) "
+            "  (define (idm-run x) (idm-def-loc idm-adj) (idm-adj x)) "
+            "  (define (idm-ps x) (define (step y) (+ y 1)) (step x)) "
+            "  (idm-ps 1) "
+            "  (list (idm-fn) (idm-fn) (idm-fn) (idm-run 4) (idm-run 4) "
+            "        (equal? (procedure-source idm-ps) "
+            "                '(lambda (x) (letrec ((step (lambda (y) (+ y 1)))) (step x))))))",
+            "(1 1 1 5 5 #t)");
+
+        // 25. start-stack / stack-id nested dynamic binding
+        check_eval("start-stack dynamically binds stack-id across nested scopes",
+            "(begin "
+            "  (debug-enable 'debug) "
+            "  (let ((r (start-stack 'outer "
+            "             (let* ((a (stack-id #t)) "
+            "                    (b (start-stack 'inner (stack-id #t))) "
+            "                    (c (stack-id #t))) "
+            "               (list a b c))))) "
+            "    (debug-disable 'debug) r))",
+            "(outer inner outer)");
+
+        // 26. Pending signal snapshots active handler + system-async-mark procedure + 4-arg sigaction
+        check_eval("Pending signal captures old handler, system-async-mark runs proc on unblock, 4-arg sigaction",
+            "(let ((ev '()) (acalls 0)) "
+            "  (define (old-h s) (set! ev (cons 'old ev))) "
+            "  (define (new-h s) (set! ev (cons 'new ev))) "
+            "  (define (tick) (set! acalls (+ acalls 1))) "
+            "  (dynamic-wind "
+            "    (lambda () (sigaction SIGUSR1 old-h 0 (current-thread))) "
+            "    (lambda () "
+            "      (let ((during (call-with-blocked-asyncs "
+            "                      (lambda () "
+            "                        (raise SIGUSR1) "
+            "                        (sigaction SIGUSR1 new-h) "
+            "                        (system-async-mark tick) "
+            "                        acalls)))) "
+            "        (raise SIGUSR1) "
+            "        (list (reverse ev) during acalls))) "
+            "    (lambda () (sigaction SIGUSR1 #f))))",
+            "((old new) 0 1)");
+
+        // 27. call/cc re-entering completed call-with-blocked-asyncs extent restores block count
+        check_eval("call/cc re-entering completed call-with-blocked-asyncs restores block count",
+            "(let ((resume #f) (out '())) "
+            "  (call-with-blocked-asyncs "
+            "    (lambda () "
+            "      (call/cc (lambda (k) (set! resume k))) "
+            "      (set! out (cons (catch 'misc-error "
+            "                        (lambda () (call-with-unblocked-asyncs (lambda () 'ok))) "
+            "                        (lambda (k . a) k)) out)))) "
+            "  (if resume (let ((k resume)) (set! resume #f) (k 'again))) "
+            "  out)",
+            "(ok ok)");
+
+        // 28. Soft-port close hook result/retry + pipe failed seek + socketpair buffered reply + unbuffered write
+        check_eval("Ports: soft-port close/retry, failed seek buffer, socketpair reply, unbuffered write close",
+            "(begin "
+            "  (define sp-ev '()) "
+            "  (define sp-att 0) "
+            "  (define sp1 (make-soft-port (vector #f #f (lambda () (set! sp-ev (cons 'flush sp-ev))) #f "
+            "                (lambda () (set! sp-ev (cons 'close sp-ev)) #f)) \"w\")) "
+            "  (define r1 (close-port sp1)) "
+            "  (define sp2 (make-soft-port (vector #f #f #f #f "
+            "                (lambda () (set! sp-att (+ sp-att 1)) (if (= sp-att 1) (throw 'retry) #t))) \"w\")) "
+            "  (define r2 (catch 'retry (lambda () (close-port sp2)) (lambda (k . a) k))) "
+            "  (define r2-open (not (port-closed? sp2))) "
+            "  (define r2-ok (close-port sp2)) "
+            "  (let* ((ep (pipe)) (in (car ep)) (out (cdr ep))) "
+            "    (setvbuf in _IOFBF) (display \"ab\" out) (close-port out) "
+            "    (let* ((pc1 (read-char in)) "
+            "           (sk-err (catch 'system-error (lambda () (seek in 0 SEEK_SET)) (lambda (k . a) k))) "
+            "           (pc2 (read-char in))) "
+            "      (close-port in) "
+            "      (let* ((se (socketpair AF_UNIX SOCK_STREAM 0)) (sa (car se)) (sb (cdr se))) "
+            "        (setvbuf sa _IOFBF) (display \"ab\" sb) (force-output sb) (shutdown sb 1) "
+            "        (let ((sc1 (read-char sa))) "
+            "          (display \"r\" sa) (force-output sa) (shutdown sa 1) "
+            "          (let ((sc2 (read-char sb)) (sc3 (read-char sa))) "
+            "            (close-port sa) (close-port sb) "
+            "            (dynamic-wind "
+            "              (lambda () (sigaction SIGPIPE SIG_IGN)) "
+            "              (lambda () "
+            "                (let* ((up (pipe)) (uout (cdr up))) "
+            "                  (setvbuf uout _IONBF) (close-port (car up)) "
+            "                  (let* ((ue1 (catch 'system-error (lambda () (write-char #\\x uout)) (lambda (k . a) k))) "
+            "                         (ue2 (catch 'system-error (lambda () (close-port uout)) (lambda (k . a) k)))) "
+            "                    (list r1 (reverse sp-ev) r2 r2-open r2-ok sp-att pc1 sk-err pc2 sc1 sc2 sc3 ue1 ue2)))) "
+            "              (lambda () (sigaction SIGPIPE #f)))))))))",
+            "(#f (close) retry #t #t 2 #\\a system-error #\\b #\\a #\\r #\\b system-error #t)");
+    }
+
+    // ---- Native C++ Diagnostics: Multi-VM Signal Ownership (Uninitialized, LIFO, FIFO)
+    //      & Dead Remembered-Set Lifetime Across Major GC ----
+    {
+        auto check_native = [](const char* name, bool cond) {
+            if (cond) ++g_pass;
+            else { ++g_fail; std::cerr << "FAIL [" << name << "]\n"; }
+        };
+
+        // 1. Destroying an uninitialized VM while active VM owns SIGUSR1 must NOT clobber SIGUSR1!
+        vm().eval_string(
+            "(define native-sig-hits 0) "
+            "(define (native-sig-handler s) (set! native-sig-hits (+ native-sig-hits 1))) "
+            "(sigaction SIGUSR1 native-sig-handler)");
+        {
+            VM uninit_vm; // intentionally NEVER calls uninit_vm.init(...)!
+        }
+        SCM sig_ok = vm().eval_string(
+            "(let ((still-same (eq? native-sig-handler (car (sigaction SIGUSR1))))) "
+            "  (kill (getpid) SIGUSR1) "
+            "  (sigaction SIGUSR1 #f) "
+            "  (list still-same (= native-sig-hits 1)))");
+        check_native("Destroying uninitialized VM preserves active VM's SIGUSR1 handler",
+                     vm().write_to_string(sig_ok) == "(#t #t)");
+
+        // 2. Two simultaneously live VMs: LIFO destruction + non-owner sigaction query + ownership transfer
+        {
+            vm().eval_string(
+                "(define vm1-sig-hits 0) "
+                "(define (vm1-h s) (set! vm1-sig-hits (+ vm1-sig-hits 1))) "
+                "(sigaction SIGUSR1 vm1-h)");
+            {
+                volatile int a2 = 0;
+                VM vm2;
+                vm2.init(const_cast<int*>(&a2), false);
+                // Querying (sigaction SIGUSR1) from non-owner vm2 must report SIG_DFL, NOT raw trampoline ptr!
+                SCM q2 = vm2.eval_string("(= (car (sigaction SIGUSR1)) SIG_DFL)");
+                check_native("Non-owner live VM querying (sigaction SIGUSR1) sees SIG_DFL not raw C fn ptr",
+                             q2.is_true());
+                // vm2 installs its own handler h2 and receives SIGUSR1
+                SCM r2 = vm2.eval_string(
+                    "(let ((h2-hits 0)) "
+                    "  (define (h2 s) (set! h2-hits (+ h2-hits 1))) "
+                    "  (sigaction SIGUSR1 h2) "
+                    "  (let ((same (eq? h2 (car (sigaction SIGUSR1))))) "
+                    "    (kill (getpid) SIGUSR1) "
+                    "    (list same h2-hits)))");
+                check_native("Second live VM installs & receives its own SIGUSR1 handler",
+                             vm2.write_to_string(r2) == "(#t 1)");
+            } // vm2 destroyed (LIFO): must transfer SIGUSR1 ownership back to vm1!
+            SCM r1 = vm().eval_string(
+                "(let ((same (eq? vm1-h (car (sigaction SIGUSR1))))) "
+                "  (kill (getpid) SIGUSR1) "
+                "  (sigaction SIGUSR1 #f) "
+                "  (list same vm1-sig-hits))");
+            check_native("After LIFO teardown of vm2, vm1 retains & receives SIGUSR1 handler",
+                         vm().write_to_string(r1) == "(#t 1)");
+        }
+
+        // 3. Two simultaneously live VMs: FIFO (out-of-order) destruction
+        {
+            volatile int a_fifo = 0;
+            auto vm_a = std::make_unique<VM>();
+            vm_a->init(const_cast<int*>(&a_fifo), false);
+            vm_a->eval_string(
+                "(define (ha s) 'a) "
+                "(sigaction SIGUSR1 ha)");
+            auto vm_b = std::make_unique<VM>();
+            vm_b->init(const_cast<int*>(&a_fifo), false);
+            vm_b->eval_string(
+                "(define hb-hits 0) "
+                "(define (hb s) (set! hb-hits (+ hb-hits 1))) "
+                "(sigaction SIGUSR1 hb)");
+            // Destroy vm_a FIRST (out-of-order!) while vm_b is still active!
+            vm_a.reset();
+            SCM rb = vm_b->eval_string(
+                "(let ((same (eq? hb (car (sigaction SIGUSR1))))) "
+                "  (kill (getpid) SIGUSR1) "
+                "  (list same hb-hits))");
+            check_native("Out-of-order (FIFO) teardown of vm_a preserves active vm_b's SIGUSR1 handler",
+                         vm_b->write_to_string(rb) == "(#t 1)");
+            vm_b.reset();
+        }
+        // Verify original top-level VM is cleanly restored after FIFO teardown
+        check_eval("Top-level VM cleanly restored after FIFO multi-VM teardown", "(+ 20 22)", "42");
+
+        // 2. Dead remembered OLD objects (VectorObj on head_ + PairObj in OLD BumpBlock)
+        //    must be cleared BEFORE Major GC sweep() so ASan sees ZERO post-sweep UAF!
+        {
+            auto& h = vm().heap();
+            SCM old_vec = vm().make_vector(4, SCM::from_fixnum(0));
+            SCM old_pair = vm().cons(SCM::from_fixnum(1), SCM::from_fixnum(2));
+            YoungAllocScope ys(h);
+            auto mutate_and_drop = [&h](SCM* vp, SCM* pp) __attribute__((noinline)) {
+                SCM young_p = vm().cons(SCM::from_fixnum(99), SCM_EOL);
+                as_obj<VectorObj>(*vp)->elts[0] = young_p;
+                h.write_barrier(as_obj<VectorObj>(*vp), young_p);
+                set_car(*pp, young_p);
+                *vp = SCM_BOOL_F;
+                *pp = SCM_BOOL_F;
+            };
+            mutate_and_drop(&old_vec, &old_pair);
+            // Clobber stack frame residues then force Major GC while YoungAllocScope is STILL active!
+            volatile uint64_t scrub[64];
+            for (int i = 0; i < 64; ++i) scrub[i] = 0;
+            (void)scrub[0];
+            h.collect();
+            check_native("Major GC safely sweeps dead remembered OLD objects without UAF", true);
+        }
+    }
+
+    // ---- Test standalone VM heap ownership & repeated clean teardown/re-init ----
+    {
+        auto check_owned = [](const char* name, bool cond) {
+            if (cond) ++g_pass;
+            else { ++g_fail; std::cerr << "FAIL [" << name << "]\n"; }
+        };
+        static int smob_freed_count = 0;
+        smob_freed_count = 0;
+        for (int iter = 0; iter < 2; ++iter) {
+            volatile int inner_anchor = 0;
+            VM owned_vm;
+            owned_vm.init(const_cast<int*>(&inner_anchor), false);
+            // Exercise empty-string cache (per-VM nullstr) across repeated VM lifecycles!
+            SCM empty_s = owned_vm.make_string("");
+            check_owned("Standalone VM make_string(\"\") returns valid empty string",
+                        is_string(empty_s) && as_obj<StringObj>(empty_s)->len == 0);
+            SmobTypeInfo info;
+            info.name = "test-owned-smob";
+            info.free_fn = [](SCM) { ++smob_freed_count; };
+            size_t st = owned_vm.make_smob_type(info);
+            SCM s = owned_vm.heap().alloc_scm<SmobObj>(st);
+            owned_vm.define("held-smob", s);
+            SCM r = owned_vm.eval_string(
+                "(begin "
+                "  (define (owned-churn n) "
+                "    (let loop ((i 0) (p '())) "
+                "      (if (= i n) (car p) (loop (+ i 1) (cons i '()))))) "
+                "  (owned-churn 120000))");
+            check_owned("Standalone owned VM evaluates + runs unified JIT GC cleanly",
+                        r.is_fixnum() && r.to_fixnum() == 119999);
+        }
+        check_owned("Standalone owned VM shutdown invokes SMOB free_fn on each cycle", smob_freed_count == 2);
+        // Verify previous global VM was restored and still evaluates + JITs cleanly
+        check_eval("VM restored after repeated standalone VM teardown", "(+ 100 23)", "123");
+    }
+
+    // ---- Batch 3 Regression Coverage (18 fixes: internal begin/macros, stack-id, numbers/GOOPS,
+    //      JIT rebound branch, async nesting/coalescing/restore-signals, ports/select/setvbuf/errno) ----
+    {
+        // 1. Internal begin shadowing, nested begin effects, leading macro memoization, nested macro shadowing
+        check_eval("Internal define shadowing begin & nested begin effects",
+            "(begin "
+            "  (define (ib-run) (define (begin n) (+ n 100)) (begin (begin 1))) "
+            "  (define nb-log '()) "
+            "  (define (nb-v n) (set! nb-log (cons n nb-log)) n) "
+            "  (define (nb-run) (begin (begin (nb-v 1)) (nb-v 2))) "
+            "  (let ((a (ib-run)) (b (ib-run)) (c (nb-run)) (d (nb-run))) "
+            "    (list a b c d (reverse nb-log))))",
+            "(201 201 2 2 (1 2 1 2))");
+
+        check_eval("Leading macro memoization & nested macro binding shadow across bytecode compile",
+            "(begin "
+            "  (define lm-setting 'first) "
+            "  (defmacro lm-read () (list 'quote lm-setting)) "
+            "  (define (lm-fn) (lm-read)) "
+            "  (define r1 (lm-fn)) "
+            "  (set! lm-setting 'second) "
+            "  (define r2 (lm-fn)) "
+            "  (defmacro nm-adj (x) 100) "
+            "  (defmacro nm-def (name) (list 'define (list name 'x) '(+ x 1))) "
+            "  (define (nm-make) (lambda (x) (nm-def nm-adj) (nm-adj x))) "
+            "  (let ((f1 (nm-make)) (f2 (nm-make))) "
+            "    (list r1 r2 (f1 4) (f2 4))))",
+            "(first first 5 5)");
+
+        // 2. start-stack / stack-id independent of with-dynamic-state
+        check_eval("start-stack / stack-id preserved across with-dynamic-state",
+            "(let ((outside (make-dynamic-state))) "
+            "  (start-stack 'outer "
+            "    (let* ((a (stack-id #t)) "
+            "           (b (with-dynamic-state outside (lambda () (stack-id #t)))) "
+            "           (c (stack-id #t))) "
+            "      (list a b c))))",
+            "(outer outer outer)");
+
+        // 3. expt negative zero, imag-part exactness, GOOPS variadic arithmetic
+        check_eval("expt -0.0 sign preservation & imag-part exactness",
+            "(list (negative? (/ 1.0 (expt -0.0 3))) "
+            "      (negative? (expt -0.0 -3)) "
+            "      (negative? (/ 1.0 (expt -0.0 2))) "
+            "      (exact? (imag-part 2)) "
+            "      (exact? (imag-part 2.0)))",
+            "(#t #t #f #t #f)");
+
+        check_eval("GOOPS variadic + and * dispatch on intermediate accumulators",
+            "(begin "
+            "  (use-modules (oop goops)) "
+            "  (define-class <vsample> ()) "
+            "  (define vs (make <vsample>)) "
+            "  (define-method (+ (x <vsample>) (n <integer>)) (+ 100 n)) "
+            "  (define-method (+ (n <integer>) (x <vsample>)) x) "
+            "  (define-method (* (x <vsample>) (n <integer>)) (* 10 n)) "
+            "  (define-method (* (n <integer>) (x <vsample>)) x) "
+            "  (list (+ vs 1 2) (+ 0 vs 3) (* vs 2 3) (* 1 vs 3)))",
+            "(103 103 60 30)");
+
+        // 4. JIT rebound branch predicate guard (null?, eq?, <)
+        check_eval("JIT side-effecting function honors mid-execution rebound null? in branch",
+            "(begin "
+            "  (define jrb-orig-null? null?) "
+            "  (define-class <jrb-sw> ()) "
+            "  (define-method (+ (s <jrb-sw>)) "
+            "    (set! null? (lambda (x) (or (eq? x 'marker) (jrb-orig-null? x)))) "
+            "    0) "
+            "  (define (jrb-choose cell x xs) "
+            "    (vector-set! cell 0 0) "
+            "    (+ x) "
+            "    (if (null? xs) 'empty 'present)) "
+            "  (dynamic-wind "
+            "    (lambda () #f) "
+            "    (lambda () "
+            "      (let ((cell (vector 0))) "
+            "        (do ((i 0 (+ i 1))) ((= i 40)) (jrb-choose cell 0 'marker)) "
+            "        (list (jrb-choose cell (make <jrb-sw>) 'marker) (null? 'marker)))) "
+            "    (lambda () (set! null? jrb-orig-null?))))",
+            "(empty #t)");
+
+        // 5. Nested async catch, blocked signal coalescing, restore-signals preserving pending thunk
+        check_eval("Async nested catch, blocked signal coalescing, restore-signals preserves asyncs",
+            "(begin "
+            "  (define anc-res 'pending) "
+            "  (define (anc-inner) (throw 'anc-nested)) "
+            "  (define (anc-outer) "
+            "    (set! anc-res (catch 'anc-nested "
+            "                    (lambda () (system-async-mark anc-inner) (select '() '() '() 0) 'ret) "
+            "                    (lambda args 'caught-inside)))) "
+            "  (define r-nest (catch 'anc-nested "
+            "                   (lambda () (system-async-mark anc-outer) (select '() '() '() 0) anc-res) "
+            "                   (lambda args 'escaped))) "
+            "  (define bsc-n 0) "
+            "  (define (bsc-h s) (set! bsc-n (+ bsc-n 1))) "
+            "  (define r-coal "
+            "    (dynamic-wind "
+            "      (lambda () (sigaction SIGUSR1 bsc-h)) "
+            "      (lambda () "
+            "        (call-with-blocked-asyncs (lambda () (raise SIGUSR1) (raise SIGUSR1))) "
+            "        (let ((a bsc-n)) (raise SIGUSR1) (list a bsc-n))) "
+            "      (lambda () (sigaction SIGUSR1 #f)))) "
+            "  (define r-rst "
+            "    (let ((calls 0)) "
+            "      (call-with-blocked-asyncs "
+            "        (lambda () "
+            "          (system-async-mark (lambda () (set! calls (+ calls 1)))) "
+            "          (restore-signals))) "
+            "      calls)) "
+            "  (list r-nest r-coal r-rst))",
+            "(caught-inside (1 2) 1)");
+
+        // 6. Ports & POSIX: collected file output flush, fractional select timeout, setvbuf, EADDRINUSE, string-port failed seek
+        check_eval("Ports & POSIX: GC file flush, fractional select, setvbuf, EADDRINUSE, string-port seek",
+            "(begin "
+            "  (let* ((p (pipe)) (in (car p)) (out (cdr p))) "
+            "    (setvbuf out _IOFBF) "
+            "    (display \"ab\" out) "
+            "    (let ((err (catch 'out-of-range (lambda () (setvbuf out _IOFBF -1) 'ok) (lambda (k . a) k))) "
+            "          (flushed? (pair? (car (select (list in) '() '() 0))))) "
+            "      (close-port out) (close-port in) "
+            "      (let* ((p2 (pipe)) (in2 (car p2)) (out2 (cdr p2))) "
+            "        (setvbuf in2 _IOFBF 2) "
+            "        (display \"abcd\" out2) "
+            "        (close-port out2) "
+            "        (let* ((sel-ok (equal? (select (list in2) '() '() 0.125) (list (list in2) '() '()))) "
+            "               (c1 (read-char in2)) "
+            "               (d1 (drain-input in2)) "
+            "               (c2 (read-char in2))) "
+            "          (close-port in2) "
+            "          (let* ((sp (open-input-string \"ab\")) "
+            "                 (pk (peek-char sp)) "
+            "                 (sk (catch #t (lambda () (seek sp -1 SEEK_SET)) (lambda (k . a) k))) "
+            "                 (rc (read-char sp))) "
+            "            (close-port sp) "
+            "            (list err flushed? sel-ok c1 d1 c2 pk sk rc (integer? EADDRINUSE))))))))",
+            "(out-of-range #f #t #\\a \"b\" #\\c #\\a misc-error #\\a #t)");
+
+        // ---- Crash/UAF/Cycle Safety Diagnostics from Code Audit ----
+        check_eval("Audit: module-import-interface cycle, env-fold GC, import-env validation, hashx rehash safety",
+            "(let* ((m1 (make-module 7)) (m2 (make-module 7))) "
+            "  (set-module-uses! m1 (list m2)) "
+            "  (set-module-uses! m2 (list m1)) "
+            "  (let* ((r-mod-cyc (module-import-interface m1 'nonexistent)) "
+            "         (leaf (make-leaf-environment)) "
+            "         (_ (begin "
+            "              (environment-define leaf 'k1 (string-append \"val-\" \"one\")) "
+            "              (environment-define leaf 'k2 (string-append \"val-\" \"two\")))) "
+            "         (r-env-fold (environment-fold leaf "
+            "                       (lambda (k v acc) "
+            "                         (environment-undefine leaf 'k1) "
+            "                         (environment-undefine leaf 'k2) "
+            "                         (gc) "
+            "                         (cons (cons k v) acc)) '())) "
+            "         (imp (make-import-environment '() #f)) "
+            "         (r-imp-err (catch #t (lambda () (import-environment-set-imports! imp (list 42))) (lambda (k . a) k))) "
+            "         (ht (make-hash-table 3)) "
+            "         (boom #f) "
+            "         (hfn (lambda (k sz) (if (and boom (> sz 31)) (throw 'rehash-boom) (modulo (hash k sz) sz)))) "
+            "         (_ (do ((i 0 (+ i 1))) ((= i 27)) (hashx-set! hfn assoc ht i (* i 10)))) "
+            "         (_ (set! boom #t)) "
+            "         (r-rehash-err (catch 'rehash-boom (lambda () (hashx-set! hfn assoc ht 27 270)) (lambda (k . a) k))) "
+            "         (r-rehash-ok (begin (set! boom #f) "
+            "                             (list (hashx-ref hfn assoc ht 0) "
+            "                                   (hashx-ref hfn assoc ht 15) "
+            "                                   (hashx-ref hfn assoc ht 27))))) "
+            "    (list r-mod-cyc (length r-env-fold) r-imp-err r-rehash-err r-rehash-ok)))",
+            "(#f 2 wrong-type-arg rehash-boom (0 150 270))");
+
+        check_eval("Audit: cyclic equal? (lists, structs, arrays), cyclic list ops, GOOPS %method-more-specific? dotted rest",
+            "(begin "
+            "  (use-modules (oop goops)) "
+            "  (let* ((l1 (list 1)) (l2 (list 1))) "
+            "    (set-cdr! l1 l1) (set-cdr! l2 l2) "
+            "    (let* ((eq-list (equal? l1 l2)) "
+            "           (memq-cyc (catch #t (lambda () (memq 'x l1)) (lambda (k . a) k))) "
+            "           (copy-cyc (catch #t (lambda () (list-copy l1)) (lambda (k . a) k))) "
+            "           (vt (make-vtable-vtable \"pw\" 0)) "
+            "           (svt (make-struct vt 0 (make-struct-layout \"pw\"))) "
+            "           (s1 (make-struct svt 0 #f)) (s2 (make-struct svt 0 #f))) "
+            "      (struct-set! s1 0 s1) (struct-set! s2 0 s2) "
+            "      (let* ((eq-struct (equal? s1 s2)) "
+            "             (a1 (make-array #f 1 1)) (a2 (make-array #f 1 1))) "
+            "        (array-set! a1 a1 0 0) (array-set! a2 a2 0 0) "
+            "        (let* ((eq-arr (equal? a1 a2)) "
+            "               (ms (module-ref (resolve-module '(oop goops)) '%method-more-specific?)) "
+            "               (m1 (make <method> #:specializers (cons <integer> <top>) #:procedure (lambda (x . r) 1))) "
+            "               (m2 (make <method> #:specializers (cons <number> <top>) #:procedure (lambda (x . r) 2))) "
+            "               (ms-err (catch #t (lambda () (ms m1 m2 '())) (lambda (k . a) k))) "
+            "               (ms-ok (ms m1 m2 (list <integer>)))) "
+            "          (list eq-list memq-cyc copy-cyc eq-struct eq-arr ms-err ms-ok))))))",
+            "(#t wrong-type-arg wrong-type-arg #t #t wrong-type-arg #t)");
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";

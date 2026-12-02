@@ -1,0 +1,11 @@
+(define ends (pipe))
+(define input (car ends))
+(setvbuf input _IOFBF 4)
+(display "abcdefg" (cdr ends))
+(close-port (cdr ends))
+(write (read-char input)) (newline)
+;; GNU Guile discards the previous read buffer when replacing it.
+(setvbuf input _IONBF)
+(write (drain-input input)) (newline)
+(let ((c (read-char input))) (write (if (eof-object? c) 'eof c)) (newline))
+(close-port input)

@@ -51,11 +51,18 @@ enum FastBuiltinId : uint8_t {
 };
 
 void VM::init_bytecode_builtins() {
+    fast_arith_orig_.clear();
+    fast_core_orig_.clear();
+    fast_callcc_orig_.clear();
     auto reg = [&](const char* name, FastBuiltinId id, uint8_t flag) {
         SCM var = lookup(name);
         if (is_variable(var)) {
-            as_obj<VariableObj>(var)->flags |= flag;
+            auto* vo = as_obj<VariableObj>(var);
+            vo->extra |= flag;
             fast_builtin_vars[var] = static_cast<uint8_t>(id);
+            if (flag == VAR_FLAG_FAST_ARITH) fast_arith_orig_.push_back({vo, vo->value});
+            else if (flag == VAR_FLAG_FAST_CORE) fast_core_orig_.push_back({vo, vo->value});
+            else if (flag == VAR_FLAG_FAST_CALLCC) fast_callcc_orig_.push_back({vo, vo->value});
         }
     };
     reg("+", FB_ADD, VAR_FLAG_FAST_ARITH);
@@ -263,6 +270,11 @@ struct FnCompiler {
             int pl = parent->find_local(sym);
             if (pl >= 0) {
                 const auto& lv = parent->locals[static_cast<size_t>(pl)];
+                if (lv.is_loop) {
+                    // An inlined named-let loop has no closure slot; cannot be captured as an upvalue!
+                    failed = true;
+                    return -1;
+                }
                 UpvalKind k = lv.boxed ? UpvalKind::Box : UpvalKind::Val;
                 int idx = static_cast<int>(upvals.size());
                 upvals.push_back({sym, k, true, lv.slot, lv.check_undef, lv.known_bc});
@@ -333,9 +345,175 @@ struct FnCompiler {
         return static_cast<FastBuiltinId>(it->second);
     }
 
+    BSyn resolve_bsyn_with_scope(SCM head, const std::vector<SCM>& extra_scope) const {
+        if (is_macro(head)) return get_bsyn(head);
+        if (!is_symbol(head)) return BSyn::None;
+        if (vec_has(extra_scope, head) || is_lexically_bound(head)) return BSyn::None;
+        SCM var = vm().sym2var(head, eval_closure, false);
+        if (!is_variable(var)) return BSyn::None;
+        return get_bsyn(as_obj<VariableObj>(var)->value);
+    }
+
+    static void push_formals_to(SCM formals, std::vector<SCM>& scope) {
+        SCM f = formals;
+        while (is_pair(f)) {
+            if (is_symbol(car(f))) scope.push_back(car(f));
+            f = cdr(f);
+        }
+        if (is_symbol(f)) scope.push_back(f);
+    }
+
+    void prescan_qq(SCM x, int qq_depth, bool in_inner_lambda, std::vector<SCM>& scope) {
+        if (!is_pair(x)) return;
+        auto& v = vm();
+        SCM a = car(x);
+        SCM d = cdr(x);
+        if (a == v.sym_quasiquote && !vec_has(scope, a) && !is_lexically_bound(a)) {
+            prescan_qq(d, qq_depth + 1, in_inner_lambda, scope);
+            return;
+        }
+        if ((a == v.sym_unquote || a == v.sym_unquote_splicing) &&
+            !vec_has(scope, a) && !is_lexically_bound(a)) {
+            if (qq_depth == 1) {
+                if (is_pair(d)) prescan(car(d), in_inner_lambda, scope);
+                return;
+            }
+            prescan_qq(d, qq_depth - 1, in_inner_lambda, scope);
+            return;
+        }
+        prescan_qq(a, qq_depth, in_inner_lambda, scope);
+        prescan_qq(d, qq_depth, in_inner_lambda, scope);
+    }
+
+    // Collect all leading internal (define ...) binding names (including flattened unshadowed (begin ...))
+    // using the ENCLOSING `scope` plus already-discovered internal defines (so `(define (begin ...) ...)`
+    // shadows subsequent `(begin ...)`).
+    void collect_internal_define_names(SCM body, const std::vector<SCM>& outer_scope, std::vector<SCM>& out_names) const {
+        SCM cur = body;
+        while (is_pair(cur)) {
+            SCM form = car(cur);
+            if (!is_pair(form)) break;
+            if (is_symbol(car(form)) && vec_has(out_names, car(form))) break;
+            BSyn bs = resolve_bsyn_with_scope(car(form), outer_scope);
+            if (bs == BSyn::Define) {
+                SCM rest = cdr(form);
+                if (is_pair(rest)) {
+                    SCM t = car(rest);
+                    while (is_pair(t)) t = car(t);
+                    if (is_symbol(t)) out_names.push_back(t);
+                }
+                cur = cdr(cur);
+                continue;
+            }
+            if (bs == BSyn::Begin) {
+                collect_internal_define_names(cdr(form), outer_scope, out_names);
+                cur = cdr(cur);
+                continue;
+            }
+            break;
+        }
+    }
+
+    // Prescan a single internal (define ...) form whose head was already validated as BSyn::Define in outer scope.
+    void prescan_define_form(SCM rest, bool in_inner_lambda, std::vector<SCM>& scope) {
+        if (!is_pair(rest)) return;
+        SCM target = car(rest);
+        SCM b = cdr(rest);
+        bool fn_def = is_pair(target);
+        size_t saved = scope.size();
+        if (fn_def) {
+            SCM cur_t = target;
+            while (is_pair(cur_t)) {
+                push_formals_to(cdr(cur_t), scope);
+                cur_t = car(cur_t);
+            }
+            prescan_body(b, true, scope);
+        } else {
+            while (is_pair(b)) { prescan(car(b), in_inner_lambda, scope); b = cdr(b); }
+        }
+        scope.resize(saved);
+    }
+
+    // Prescan a Scheme body sequence (lambda / let / let* / letrec / do / define-fn):
+    // hoists ALL leading internal define bindings (including flattened begin) into `scope` first
+    // so they properly shadow special forms (like quote/set!/let) throughout the entire body (letrec scope)!
+    void prescan_body(SCM body, bool in_inner_lambda, std::vector<SCM>& scope) {
+        std::vector<SCM> def_names;
+        collect_internal_define_names(body, scope, def_names);
+        size_t saved = scope.size();
+        // Record which leading forms are internal defines / begin-defines using OUTER scope BEFORE pushing def_names
+        std::vector<SCM> lead_defines;
+        SCM cur = body;
+        if (!def_names.empty()) {
+            // Advance `cur` past leading define/begin-define forms while collecting them,
+            // stopping once a form's head is shadowed by an already-seen internal define.
+            std::vector<SCM> seen_defs;
+            auto record_def_name = [&](SCM form) {
+                SCM rest = cdr(form);
+                if (is_pair(rest)) {
+                    SCM t = car(rest);
+                    while (is_pair(t)) t = car(t);
+                    if (is_symbol(t)) seen_defs.push_back(t);
+                }
+            };
+            std::function<void(SCM)> collect_lead_unshadowed = [&](SCM seq) {
+                SCM p = seq;
+                while (is_pair(p)) {
+                    SCM form = car(p);
+                    if (!is_pair(form)) break;
+                    if (is_symbol(car(form)) && vec_has(seen_defs, car(form))) break;
+                    BSyn bs = resolve_bsyn_with_scope(car(form), scope);
+                    if (bs == BSyn::Define) {
+                        record_def_name(form);
+                        lead_defines.push_back(form);
+                        p = cdr(p);
+                        continue;
+                    }
+                    if (bs == BSyn::Begin) {
+                        collect_lead_unshadowed(cdr(form));
+                        p = cdr(p);
+                        continue;
+                    }
+                    break;
+                }
+            };
+            while (is_pair(cur)) {
+                SCM form = car(cur);
+                if (!is_pair(form)) break;
+                if (is_symbol(car(form)) && vec_has(seen_defs, car(form))) break;
+                BSyn bs = resolve_bsyn_with_scope(car(form), scope);
+                if (bs == BSyn::Define) {
+                    record_def_name(form);
+                    lead_defines.push_back(form);
+                    cur = cdr(cur);
+                    continue;
+                }
+                if (bs == BSyn::Begin) {
+                    std::vector<SCM> sub_defs;
+                    collect_internal_define_names(cdr(form), scope, sub_defs);
+                    if (!sub_defs.empty()) {
+                        collect_lead_unshadowed(cdr(form));
+                        cur = cdr(cur);
+                        continue;
+                    }
+                }
+                break;
+            }
+            for (SCM nm : def_names) scope.push_back(nm);
+            for (SCM df : lead_defines) {
+                prescan_define_form(cdr(df), in_inner_lambda, scope);
+            }
+        }
+        while (is_pair(cur)) {
+            prescan(car(cur), in_inner_lambda, scope);
+            cur = cdr(cur);
+        }
+        scope.resize(saved);
+    }
+
     // Pre-scan AST to find all mutated symbols and symbols captured by inner lambdas.
-    // Uses direct symbol equality (100% sound over-approximation, zero sym2var calls!).
-    void prescan(SCM expr, bool in_inner_lambda) {
+    // Respects full lexical shadowing of ALL special forms (quote, set!, lambda, let, etc.)!
+    void prescan(SCM expr, bool in_inner_lambda, std::vector<SCM>& scope) {
         if (is_symbol(expr)) {
             if (in_inner_lambda) vec_add(captured_syms, expr);
             return;
@@ -343,71 +521,143 @@ struct FnCompiler {
         if (!is_pair(expr)) return;
         SCM head = car(expr);
         SCM rest = cdr(expr);
-        if (is_symbol(head)) {
-            auto& v = vm();
-            if (head == v.sym_quote) return;
-            if (head == v.sym_set_x && is_pair(rest)) {
+        BSyn bs = resolve_bsyn_with_scope(head, scope);
+        switch (bs) {
+        case BSyn::Quote:
+            return;
+        case BSyn::Quasiquote:
+            if (is_pair(rest)) prescan_qq(car(rest), 1, in_inner_lambda, scope);
+            return;
+        case BSyn::SetX:
+            if (is_pair(rest)) {
                 if (is_symbol(car(rest))) {
                     vec_add(mutated_syms, car(rest));
                     if (in_inner_lambda) vec_add(captured_syms, car(rest));
                 }
-                if (is_pair(cdr(rest))) prescan(car(cdr(rest)), in_inner_lambda);
-                return;
+                if (is_pair(cdr(rest))) prescan(car(cdr(rest)), in_inner_lambda, scope);
             }
-            if (head == v.sym_lambda && is_pair(rest)) {
-                SCM b = cdr(rest);
-                while (is_pair(b)) { prescan(car(b), true); b = cdr(b); }
-                return;
+            return;
+        case BSyn::Lambda:
+            if (is_pair(rest)) {
+                size_t saved = scope.size();
+                push_formals_to(car(rest), scope);
+                prescan_body(cdr(rest), true, scope);
+                scope.resize(saved);
             }
-            if (head == v.sym_define && is_pair(rest)) {
-                SCM target = car(rest);
-                SCM b = cdr(rest);
-                bool fn_def = is_pair(target);
-                while (is_pair(b)) { prescan(car(b), in_inner_lambda || fn_def); b = cdr(b); }
-                return;
-            }
-            if (head == v.sym_delay && is_pair(rest)) {
-                prescan(car(rest), true);
-                return;
-            }
-            if ((head == v.sym_let || head == v.sym_let_star || head == v.sym_letrec) && is_pair(rest)) {
+            return;
+        case BSyn::Define:
+            prescan_define_form(rest, in_inner_lambda, scope);
+            return;
+        case BSyn::Delay:
+            if (is_pair(rest)) prescan(car(rest), true, scope);
+            return;
+        case BSyn::Let:
+        case BSyn::LetStar:
+        case BSyn::Letrec:
+            if (is_pair(rest)) {
                 SCM b = car(rest);
                 SCM body = cdr(rest);
-                if (head == v.sym_let && is_symbol(b) && is_pair(body)) {
+                SCM loop_sym = SCM_BOOL_F;
+                if (bs == BSyn::Let && is_symbol(b) && is_pair(body)) {
+                    loop_sym = b;
                     b = car(body);
                     body = cdr(body);
                 }
-                while (is_pair(b)) {
-                    if (is_pair(car(b)) && is_pair(cdr(car(b)))) {
-                        prescan(car(cdr(car(b))), in_inner_lambda);
+                size_t saved = scope.size();
+                if (bs == BSyn::Letrec) {
+                    SCM p = b;
+                    while (is_pair(p)) {
+                        if (is_pair(car(p)) && is_symbol(car(car(p)))) scope.push_back(car(car(p)));
+                        p = cdr(p);
                     }
-                    b = cdr(b);
                 }
-                while (is_pair(body)) { prescan(car(body), in_inner_lambda); body = cdr(body); }
-                return;
+                std::vector<SCM> let_vars;
+                SCM p = b;
+                while (is_pair(p)) {
+                    SCM entry = car(p);
+                    if (is_pair(entry) && is_pair(cdr(entry))) {
+                        prescan(car(cdr(entry)), in_inner_lambda, scope);
+                        if (is_symbol(car(entry))) {
+                            if (bs == BSyn::LetStar) scope.push_back(car(entry));
+                            else if (bs == BSyn::Let) let_vars.push_back(car(entry));
+                        }
+                    }
+                    p = cdr(p);
+                }
+                if (is_symbol(loop_sym)) scope.push_back(loop_sym);
+                for (SCM lv : let_vars) scope.push_back(lv);
+                prescan_body(body, in_inner_lambda, scope);
+                scope.resize(saved);
             }
+            return;
+        case BSyn::Do:
+            if (is_pair(rest) && is_pair(cdr(rest))) {
+                SCM vars = car(rest);
+                SCM test_clause = car(cdr(rest));
+                SCM cmds = cdr(cdr(rest));
+                size_t saved = scope.size();
+                std::vector<SCM> do_vars;
+                SCM p = vars;
+                while (is_pair(p)) {
+                    SCM spec = car(p);
+                    if (is_pair(spec) && is_symbol(car(spec)) && is_pair(cdr(spec))) {
+                        prescan(car(cdr(spec)), in_inner_lambda, scope);
+                        do_vars.push_back(car(spec));
+                    }
+                    p = cdr(p);
+                }
+                for (SCM dv : do_vars) scope.push_back(dv);
+                p = vars;
+                while (is_pair(p)) {
+                    SCM spec = car(p);
+                    if (is_pair(spec) && is_pair(cdr(spec)) && is_pair(cdr(cdr(spec)))) {
+                        prescan(car(cdr(cdr(spec))), in_inner_lambda, scope);
+                    }
+                    p = cdr(p);
+                }
+                if (is_pair(test_clause)) {
+                    SCM tc = test_clause;
+                    while (is_pair(tc)) { prescan(car(tc), in_inner_lambda, scope); tc = cdr(tc); }
+                }
+                prescan_body(cmds, in_inner_lambda, scope);
+                scope.resize(saved);
+            }
+            return;
+        default:
+            break;
         }
         SCM cur = expr;
         while (is_pair(cur)) {
-            prescan(car(cur), in_inner_lambda);
+            prescan(car(cur), in_inner_lambda, scope);
             cur = cdr(cur);
         }
     }
 
     // Check if a named-let loop variable is ONLY called in tail position (never captured/escaped/non-tail/set!)
-    bool can_inline_named_let(SCM loop_sym, size_t arity, SCM body, bool in_tail) const {
+    bool can_inline_named_let(SCM loop_sym, const std::vector<SCM>& param_names, SCM body, bool in_tail) const {
         if (vec_has(mutated_syms, loop_sym)) return false;
-        // Walk a sequence of body expressions
+        std::vector<SCM> scope(param_names.begin(), param_names.end());
+        return check_loop_seq(loop_sym, param_names.size(), body, in_tail, scope);
+    }
+
+    bool check_loop_seq(SCM loop_sym, size_t arity, SCM body, bool in_tail, std::vector<SCM>& scope) const {
+        std::vector<SCM> def_names;
+        collect_internal_define_names(body, scope, def_names);
+        if (!def_names.empty()) {
+            // Conservative: internal defines inside an inlined named-let body may shadow loop_sym or special forms;
+            // fall back to general letrec/closure if loop_sym is mentioned at all inside body!
+            return !expr_mentions(loop_sym, body);
+        }
         SCM cur = body;
         while (is_pair(cur)) {
             bool is_last = cdr(cur).is_null();
-            if (!check_loop_expr(loop_sym, arity, car(cur), in_tail && is_last)) return false;
+            if (!check_loop_expr(loop_sym, arity, car(cur), in_tail && is_last, scope)) return false;
             cur = cdr(cur);
         }
         return cur.is_null();
     }
 
-    bool check_loop_expr(SCM loop_sym, size_t arity, SCM expr, bool in_tail) const {
+    bool check_loop_expr(SCM loop_sym, size_t arity, SCM expr, bool in_tail, std::vector<SCM>& scope) const {
         if (expr == loop_sym) return false; // escaped as value!
         if (!is_pair(expr)) return true;
         SCM head = car(expr);
@@ -417,33 +667,33 @@ struct FnCompiler {
             size_t cnt = 0;
             SCM a = args;
             while (is_pair(a)) {
-                if (!check_loop_expr(loop_sym, arity, car(a), false)) return false;
+                if (!check_loop_expr(loop_sym, arity, car(a), false, scope)) return false;
                 ++cnt;
                 a = cdr(a);
             }
             return a.is_null() && cnt == arity;
         }
-        if (is_symbol(head)) {
-            BSyn bs = resolve_bsyn(head);
+        BSyn bs = resolve_bsyn_with_scope(head, scope);
+        if (bs != BSyn::None) {
             switch (bs) {
             case BSyn::Quote:
                 return true;
             case BSyn::If: {
                 if (!is_pair(args) || !is_pair(cdr(args))) return false;
-                if (!check_loop_expr(loop_sym, arity, car(args), false)) return false;
-                if (!check_loop_expr(loop_sym, arity, car(cdr(args)), in_tail)) return false;
+                if (!check_loop_expr(loop_sym, arity, car(args), false, scope)) return false;
+                if (!check_loop_expr(loop_sym, arity, car(cdr(args)), in_tail, scope)) return false;
                 SCM r2 = cdr(cdr(args));
-                if (is_pair(r2)) return check_loop_expr(loop_sym, arity, car(r2), in_tail);
+                if (is_pair(r2)) return check_loop_expr(loop_sym, arity, car(r2), in_tail, scope);
                 return r2.is_null();
             }
             case BSyn::Begin:
-                return can_inline_named_let(loop_sym, arity, args, in_tail);
+                return check_loop_seq(loop_sym, arity, args, in_tail, scope);
             case BSyn::And:
             case BSyn::Or: {
                 SCM cur = args;
                 while (is_pair(cur)) {
                     bool is_last = cdr(cur).is_null();
-                    if (!check_loop_expr(loop_sym, arity, car(cur), in_tail && is_last)) return false;
+                    if (!check_loop_expr(loop_sym, arity, car(cur), in_tail && is_last, scope)) return false;
                     cur = cdr(cur);
                 }
                 return cur.is_null();
@@ -454,41 +704,71 @@ struct FnCompiler {
                 if (!is_pair(args) || !is_pair(cdr(args))) return false;
                 SCM b = car(args);
                 SCM body = cdr(args);
+                SCM inner_loop = SCM_BOOL_F;
+                bool named_shadowed = false;
                 if (bs == BSyn::Let && is_symbol(b)) {
-                    if (b == loop_sym) return true; // shadowed!
+                    inner_loop = b;
+                    if (b == loop_sym) named_shadowed = true;
                     if (!is_pair(body) || !is_pair(cdr(body))) return false;
                     b = car(body);
                     body = cdr(body);
                 }
-                bool shadowed = false;
+                size_t saved = scope.size();
+                if (bs == BSyn::Letrec) {
+                    SCM p = b;
+                    while (is_pair(p)) {
+                        if (is_pair(car(p)) && is_symbol(car(car(p)))) scope.push_back(car(car(p)));
+                        p = cdr(p);
+                    }
+                }
+                bool shadowed = named_shadowed;
+                std::vector<SCM> let_vars;
                 while (is_pair(b)) {
                     SCM entry = car(b);
-                    if (!is_pair(entry) || !is_pair(cdr(entry))) return false;
-                    if (bs == BSyn::LetStar && shadowed) {
+                    if (!is_pair(entry) || !is_pair(cdr(entry))) { scope.resize(saved); return false; }
+                    if (bs == BSyn::LetStar && shadowed && !named_shadowed) {
                         // already shadowed for subsequent inits
-                    } else if (!check_loop_expr(loop_sym, arity, car(cdr(entry)), false)) {
+                    } else if (!check_loop_expr(loop_sym, arity, car(cdr(entry)), false, scope)) {
+                        scope.resize(saved);
                         return false;
                     }
-                    if (car(entry) == loop_sym) shadowed = true;
+                    if (is_symbol(car(entry))) {
+                        if (car(entry) == loop_sym) shadowed = true;
+                        if (bs == BSyn::LetStar) scope.push_back(car(entry));
+                        else if (bs == BSyn::Let) let_vars.push_back(car(entry));
+                    }
                     b = cdr(b);
                 }
-                if (shadowed) return true;
-                return can_inline_named_let(loop_sym, arity, body, in_tail);
+                if (shadowed) { scope.resize(saved); return true; }
+                if (is_symbol(inner_loop)) {
+                    // If an inner named let is NOT inlinable, it compiles as a child closure and
+                    // cannot tail-jump directly to the outer inlined loop!
+                    if (expr_mentions(loop_sym, body) && !can_inline_named_let(inner_loop, let_vars, body, in_tail)) {
+                        scope.resize(saved);
+                        return false;
+                    }
+                    scope.push_back(inner_loop);
+                }
+                for (SCM lv : let_vars) scope.push_back(lv);
+                bool ok = check_loop_seq(loop_sym, arity, body, in_tail, scope);
+                scope.resize(saved);
+                return ok;
             }
             case BSyn::Cond: {
                 SCM c = args;
                 while (is_pair(c)) {
                     SCM cl = car(c);
                     if (!is_pair(cl)) return false;
-                    if (car(cl) == vm().sym_else && !is_lexically_bound(vm().sym_else)) {
-                        if (!can_inline_named_let(loop_sym, arity, cdr(cl), in_tail)) return false;
+                    if (car(cl) == vm().sym_else && !vec_has(scope, vm().sym_else) && !is_lexically_bound(vm().sym_else)) {
+                        if (!check_loop_seq(loop_sym, arity, cdr(cl), in_tail, scope)) return false;
                     } else {
-                        if (!check_loop_expr(loop_sym, arity, car(cl), false)) return false;
+                        if (!check_loop_expr(loop_sym, arity, car(cl), false, scope)) return false;
                         SCM cb = cdr(cl);
-                        if (is_pair(cb) && car(cb) == vm().sym_arrow && !is_lexically_bound(vm().sym_arrow)) {
+                        if (is_pair(cb) && car(cb) == vm().sym_arrow &&
+                            !vec_has(scope, vm().sym_arrow) && !is_lexically_bound(vm().sym_arrow)) {
                             return false; // conservative for =>
                         }
-                        if (!can_inline_named_let(loop_sym, arity, cb, in_tail)) return false;
+                        if (!check_loop_seq(loop_sym, arity, cb, in_tail, scope)) return false;
                     }
                     c = cdr(c);
                 }
@@ -503,7 +783,7 @@ struct FnCompiler {
         // General call (not tail for arguments!)
         SCM cur = expr;
         while (is_pair(cur)) {
-            if (!check_loop_expr(loop_sym, arity, car(cur), false)) return false;
+            if (!check_loop_expr(loop_sym, arity, car(cur), false, scope)) return false;
             cur = cdr(cur);
         }
         return cur.is_null();
@@ -519,35 +799,74 @@ struct FnCompiler {
         return e == sym;
     }
 
-    // Check for leading internal defines in a body (if any, bail to CEK if complex, or desugar simple defines to letrec!)
+    // Check for leading internal defines (including macros expanding to define) in a body
     bool compile_body(SCM body, bool tail) {
         if (!is_pair(body)) { failed = true; return false; }
-        // Check if body starts with internal define (or begin containing define)
+        auto lookup_global_val = [&](SCM sym) -> SCM {
+            SCM var = vm().sym2var(sym, eval_closure, false);
+            return is_variable(var) ? as_obj<VariableObj>(var)->value : SCM_UNDEFINED;
+        };
         SCM first = car(body);
+        // If leading expression is an unshadowed user macro, bail on non-memoizing macros or expand once!
+        if (is_pair(first) && is_symbol(car(first)) && !is_lexically_bound(car(first))) {
+            SCM op = lookup_global_val(car(first));
+            if (is_macro(op) && as_obj<MacroObj>(op)->kind != MacroKind::BuiltinMacro &&
+                as_obj<MacroObj>(op)->kind != MacroKind::Syntax) {
+                if (as_obj<MacroObj>(op)->kind != MacroKind::MemoizingMacro) {
+                    failed = true;
+                    return false;
+                }
+                SCM expanded = first;
+                int limit = 16;
+                while (limit-- > 0 && is_pair(expanded) && is_symbol(car(expanded)) && !is_lexically_bound(car(expanded))) {
+                    SCM mop = lookup_global_val(car(expanded));
+                    if (is_macro(mop) && as_obj<MacroObj>(mop)->kind == MacroKind::MemoizingMacro) {
+                        expanded = vm().call2(as_obj<MacroObj>(mop)->transformer, expanded, bc->cached_env);
+                    } else if (is_macro(mop) && as_obj<MacroObj>(mop)->kind != MacroKind::BuiltinMacro &&
+                               as_obj<MacroObj>(mop)->kind != MacroKind::Syntax) {
+                        failed = true;
+                        return false;
+                    } else {
+                        break;
+                    }
+                }
+                if (expanded != first) {
+                    body = vm().cons(expanded, cdr(body));
+                    first = expanded;
+                }
+            }
+        }
         if (is_pair(first) && is_symbol(car(first))) {
             BSyn bs = resolve_bsyn(car(first));
             if (bs == BSyn::Define) {
-                // Desugar leading (define ...) forms into a letrec
+                // Desugar leading (define ...) forms into a letrec (preserving clean printable source_body),
+                // stopping once a form's head is shadowed by an already-seen internal define (e.g. `(define (begin ...) ...)`).
+                std::vector<SCM> defined_names;
                 SCM bindings_rev = SCM_EOL;
+                SCM pbindings_rev = SCM_EOL;
                 SCM cur = body;
                 while (is_pair(cur) && is_pair(car(cur)) && is_symbol(car(car(cur))) &&
+                       !vec_has(defined_names, car(car(cur))) &&
                        resolve_bsyn(car(car(cur))) == BSyn::Define) {
                     SCM form = car(cur);
                     SCM rest = cdr(form);
                     if (!is_pair(rest)) { failed = true; return false; }
                     SCM target = car(rest), dbody = cdr(rest);
-                    SCM nm = SCM_BOOL_F, ex = SCM_BOOL_F;
+                    SCM nm = SCM_BOOL_F, ex = SCM_BOOL_F, pex = SCM_BOOL_F;
                     if (is_symbol(target)) {
                         nm = target;
                         if (dbody.is_null()) ex = SCM_UNSPECIFIED;
                         else if (is_pair(dbody) && cdr(dbody).is_null()) ex = car(dbody);
                         else { failed = true; return false; }
+                        pex = ex;
                     } else if (is_pair(target)) {
                         if (dbody.is_null()) { failed = true; return false; }
-                        ex = vm().cons(vm().sym_lambda, vm().cons(cdr(target), dbody));
+                        ex = vm().cons(vm().builtin_lambda_macro, vm().cons(cdr(target), dbody));
+                        pex = vm().cons(vm().sym_lambda, vm().cons(cdr(target), dbody));
                         target = car(target);
                         while (is_pair(target)) {
-                            ex = vm().list3(vm().sym_lambda, cdr(target), ex);
+                            ex = vm().list3(vm().builtin_lambda_macro, cdr(target), ex);
+                            pex = vm().list3(vm().sym_lambda, cdr(target), pex);
                             target = car(target);
                         }
                         if (!is_symbol(target)) { failed = true; return false; }
@@ -555,18 +874,21 @@ struct FnCompiler {
                     } else {
                         failed = true; return false;
                     }
+                    defined_names.push_back(nm);
                     bindings_rev = vm().cons(vm().list2(nm, ex), bindings_rev);
+                    pbindings_rev = vm().cons(vm().list2(nm, pex), pbindings_rev);
                     cur = cdr(cur);
                 }
                 if (!is_pair(cur)) { failed = true; return false; } // missing body expr -> let CEK throw exact error
-                // Check if remaining body still has a define or begin-define -> fallback to CEK
-                if (is_pair(car(cur)) && is_symbol(car(car(cur))) &&
-                    resolve_bsyn(car(car(cur))) == BSyn::Begin) {
-                    failed = true; return false;
+                // Check if remaining body starts with an UNSHADOWED begin-define -> fallback to CEK
+                if (is_pair(car(cur)) && is_symbol(car(car(cur))) && !vec_has(defined_names, car(car(cur)))) {
+                    BSyn nbs = resolve_bsyn(car(car(cur)));
+                    if (nbs == BSyn::Begin) { failed = true; return false; }
                 }
-                SCM letrec_form = vm().cons(vm().sym_letrec, vm().cons(scm_reverse(bindings_rev), cur));
+                SCM letrec_form = vm().cons(vm().builtin_letrec_macro, vm().cons(scm_reverse(bindings_rev), cur));
                 if (body == bc->source_body) {
-                    bc->source_body = vm().list1(letrec_form);
+                    SCM pletrec = vm().cons(vm().sym_letrec, vm().cons(scm_reverse(pbindings_rev), cur));
+                    bc->source_body = vm().list1(pletrec);
                 }
                 return compile_expr(letrec_form, tail);
             }
@@ -741,7 +1063,7 @@ struct FnCompiler {
                         if (!is_pair(arg_exprs) || !cdr(arg_exprs).is_null()) { failed = true; return false; }
                         auto& v = vm();
                         if (is_lexically_bound(v.sym_unquote) || is_lexically_bound(v.sym_unquote_splicing) ||
-                            is_lexically_bound(v.sym_quasiquote) || !v.fast_core_ok) {
+                            is_lexically_bound(v.sym_quasiquote)) {
                             failed = true; return false;
                         }
                         std::function<bool(SCM)> is_const_qq = [&](SCM x) -> bool {
@@ -776,11 +1098,9 @@ struct FnCompiler {
                                 if (d.is_null()) {
                                     return compile_expr(car(cdr(a)), false);
                                 }
-                                uint16_t app_gi = add_global(v.make_symbol("append"));
-                                emit(enc_u24(OP_GLOBAL_REF, app_gi));
                                 if (!compile_expr(car(cdr(a)), false)) return false;
                                 if (!emit_qq(d)) return false;
-                                emit(enc_u24(OP_CALL, 2));
+                                emit(enc0(OP_PRIM_APPEND2));
                                 return true;
                             }
                             if (is_const_qq(x)) {
@@ -789,8 +1109,7 @@ struct FnCompiler {
                             }
                             if (!emit_qq(a)) return false;
                             if (!emit_qq(d)) return false;
-                            uint16_t cons_gi = add_global(v.make_symbol("cons"));
-                            emit(enc_ab(OP_CONS, 0, cons_gi));
+                            emit(enc0(OP_PRIM_CONS));
                             return true;
                         };
                         if (!emit_qq(car(arg_exprs))) return false;
@@ -1005,8 +1324,36 @@ struct FnCompiler {
                             }
                             if (!b.is_null()) { failed = true; return false; }
 
+                            // If any parameter shadows `loop_sym`, the loop name is unreachable in `body` (R5RS):
+                            // compile directly as a plain non-recursive `let`!
+                            if (vec_has(names, loop_sym)) {
+                                for (SCM init_e : inits) {
+                                    if (!compile_expr(init_e, false)) return false;
+                                }
+                                size_t saved_locals = locals.size();
+                                uint16_t saved_slot = next_slot;
+                                std::vector<uint16_t> pslots;
+                                pslots.reserve(names.size());
+                                for (SCM nm : names) {
+                                    uint16_t sl = alloc_slot();
+                                    pslots.push_back(sl);
+                                    bool boxed = vec_has(mutated_syms, nm);
+                                    locals.push_back({nm, sl, boxed, false, false, -1});
+                                }
+                                for (size_t i = names.size(); i > 0; --i) {
+                                    emit(enc_u24(OP_LOCAL_SET, pslots[i - 1]));
+                                    if (locals[saved_locals + i - 1].boxed) {
+                                        emit(enc_u24(OP_BOX_INIT, pslots[i - 1]));
+                                    }
+                                }
+                                bool ok = compile_body(body, tail);
+                                locals.resize(saved_locals);
+                                next_slot = saved_slot;
+                                return ok;
+                            }
+
                             // Check if we can compile as ZERO-OVERHEAD INLINE LOOP!
-                            if (can_inline_named_let(loop_sym, names.size(), body, true)) {
+                            if (can_inline_named_let(loop_sym, names, body, true)) {
                                 bc->has_loop = true;
                                 // Evaluate all inits in outer scope
                                 for (SCM init_e : inits) {
@@ -1042,10 +1389,10 @@ struct FnCompiler {
                                 return ok;
                             }
 
-                            // General named let: desugar to ((letrec ((loop (lambda names . body))) loop) . inits)
+                            // General named let: desugar using unshadowable builtin macros!
                             SCM formals = vm().list_n(names.data(), names.size());
-                            SCM lam = vm().cons(vm().sym_lambda, vm().cons(formals, body));
-                            SCM lr = vm().list3(vm().sym_letrec, vm().list1(vm().list2(loop_sym, lam)), loop_sym);
+                            SCM lam = vm().cons(vm().builtin_lambda_macro, vm().cons(formals, body));
+                            SCM lr = vm().list3(vm().builtin_letrec_macro, vm().list1(vm().list2(loop_sym, lam)), loop_sym);
                             SCM call_form = vm().cons(lr, vm().list_n(inits.data(), inits.size()));
                             return compile_expr(call_form, tail);
                         }
@@ -1137,9 +1484,12 @@ struct FnCompiler {
                         }
                         if (!b.is_null()) { failed = true; return false; }
                         // Check if all inits are syntactic (lambda ...) forms -> immutable bindings can record known_bc!
+                        // Must respect shadowing if one of `names` itself shadows `lambda`!
                         bool all_lambdas = !names.empty();
                         for (SCM init_e : inits) {
-                            if (!is_pair(init_e) || !is_symbol(car(init_e)) ||
+                            if (!is_pair(init_e) ||
+                                !(is_symbol(car(init_e)) || is_macro(car(init_e))) ||
+                                (is_symbol(car(init_e)) && vec_has(names, car(init_e))) ||
                                 resolve_bsyn(car(init_e)) != BSyn::Lambda ||
                                 !is_pair(cdr(init_e)) || !is_pair(cdr(cdr(init_e)))) {
                                 all_lambdas = false;
@@ -1220,16 +1570,14 @@ struct FnCompiler {
                                 cur = cdr(cur);
                                 continue;
                             }
-                            if (dlen == 1 && (is_symbol(car(datums)) || is_keyword(car(datums)) || !car(datums).is_heap()) && v.fast_core_ok) {
+                            if (dlen == 1 && (is_symbol(car(datums)) || !car(datums).is_heap())) {
                                 emit(enc_u24(OP_LOCAL_REF, kslot));
                                 emit(enc_u24(OP_CONST, add_const(car(datums))));
-                                emit(enc_ab(OP_EQ, 0, add_global(v.make_symbol("eq?"))));
+                                emit(enc0(OP_PRIM_EQ));
                             } else {
-                                uint16_t mv_gi = add_global(v.make_symbol("memv"));
-                                emit(enc_u24(OP_GLOBAL_REF, mv_gi));
                                 emit(enc_u24(OP_LOCAL_REF, kslot));
                                 emit(enc_u24(OP_CONST, add_const(datums)));
-                                emit(enc_u24(OP_CALL, 2));
+                                emit(enc0(OP_PRIM_MEMV));
                             }
                             uint32_t jf = emit_jump(OP_JUMP_IF_FALSE);
                             if (!compile_body(cbody, tail)) return false;
@@ -1281,6 +1629,7 @@ struct FnCompiler {
                             vs = cdr(vs);
                         }
                         if (!vs.is_null()) { failed = true; return false; }
+                        bc->has_loop = true;
                         // Evaluate all inits in outer scope
                         for (SCM ie : inits) {
                             if (!compile_expr(ie, false)) return false;
@@ -1348,10 +1697,9 @@ struct FnCompiler {
         }
 
         if (is_symbol(op_expr)) {
-            // Check if calling an inlined named-let loop in tail position!
+            // Check if calling an inlined named-let loop (already proven tail-only by can_inline_named_let!)
             int li = find_local(op_expr);
             if (li >= 0 && locals[static_cast<size_t>(li)].is_loop) {
-                if (!tail) { failed = true; return false; }
                 size_t loop_id = static_cast<size_t>(locals[static_cast<size_t>(li)].loop_id);
                 // Collect args
                 std::vector<SCM> cargs;
@@ -1414,8 +1762,7 @@ struct FnCompiler {
                 if (fb == FB_CALLCC && na == 1) {
                     uint16_t gi = add_global(op_expr);
                     if (!compile_expr(cargs[0], false)) return false;
-                    emit(enc_ab(OP_CALLCC, 0, gi));
-                    if (tail) emit(enc0(OP_RETURN));
+                    emit(enc_ab(OP_CALLCC, tail ? 1 : 0, gi));
                     return true;
                 }
 
@@ -1509,10 +1856,17 @@ struct FnCompiler {
         bc->arity_req = static_cast<uint16_t>(has_rest ? params.size() - 1 : params.size());
         bc->has_rest = has_rest;
 
-        // Prescan body for mutations & captures
+        // Preserve docstring for procedure-documentation / procedure-source, but skip it during
+        // compilation so internal defines right after a docstring compile cleanly (srfi-35)!
+        SCM compile_body_expr = body;
+        if (is_pair(body) && is_string(car(body)) && is_pair(cdr(body))) {
+            compile_body_expr = cdr(body);
+        }
+
+        // Prescan body for mutations & captures (seeded with formal parameters for exact shadowing!)
         {
-            SCM b = body;
-            while (is_pair(b)) { fc.prescan(car(b), false); b = cdr(b); }
+            std::vector<SCM> init_scope(params.begin(), params.end());
+            fc.prescan_body(compile_body_expr, false, init_scope);
         }
 
         // Bind parameter slots
@@ -1523,12 +1877,13 @@ struct FnCompiler {
             if (boxed) fc.emit(enc_u24(OP_BOX_INIT, sl));
         }
 
-        if (!fc.compile_body(body, true) || fc.failed) {
+        if (!fc.compile_body(compile_body_expr, true) || fc.failed) {
             return nullptr;
         }
 
         bc->max_locals = fc.max_slot;
         bc->num_upvals = static_cast<uint16_t>(fc.upvals.size());
+        bc->max_stack = std::max<uint32_t>(64, static_cast<uint32_t>(bc->code.size()) + 16);
         return bc;
     }
 };
@@ -1550,6 +1905,7 @@ struct BytecodeEngine {
     std::vector<VmFrame> frames;
     size_t active_sp = 0;
     size_t active_fp = 0;
+    SCM active_cl = SCM_BOOL_F;
     SCM foreach1_helper = SCM_BOOL_F;
     SCM map1_helper = SCM_BOOL_F;
     SCM dynwind_helper = SCM_BOOL_F;
@@ -1610,6 +1966,12 @@ struct BytecodeEngine {
         SCM form = v.read_from_port(port);
         SCM fn = v.eval(form, root_env);
         if (is_closure(fn) && bytecode_compile_closure(as_obj<ClosureObj>(fn))) {
+            // Snapshot private immutable VariableObj copies so mid-callback user rebinds of
+            // pair?/car/cdr/null?/for-each cannot hijack this internal helper!
+            auto* hbc = as_obj<BytecodeObj>(as_obj<ClosureObj>(fn)->bytecode);
+            for (SCM& gv : hbc->globals) {
+                if (is_variable(gv)) gv = v.heap().alloc_scm<VariableObj>(as_obj<VariableObj>(gv)->value);
+            }
             foreach1_helper = fn;
             return fn;
         }
@@ -1637,6 +1999,12 @@ struct BytecodeEngine {
         SCM form = v.read_from_port(port);
         SCM fn = v.eval(form, root_env);
         if (is_closure(fn) && bytecode_compile_closure(as_obj<ClosureObj>(fn))) {
+            // Snapshot private immutable VariableObj copies so mid-callback user rebinds of
+            // pair?/car/cdr/cons/null?/reverse/map cannot hijack this internal helper!
+            auto* hbc = as_obj<BytecodeObj>(as_obj<ClosureObj>(fn)->bytecode);
+            for (SCM& gv : hbc->globals) {
+                if (is_variable(gv)) gv = v.heap().alloc_scm<VariableObj>(as_obj<VariableObj>(gv)->value);
+            }
             map1_helper = fn;
             return fn;
         }
@@ -1793,6 +2161,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
 
     const size_t entry_sp = eng.active_sp;
     const size_t entry_fp = eng.active_fp;
+    const SCM prev_active_cl = eng.active_cl;
     const int my_vm_depth = ++v.next_bc_inv_id;
     ++v.bc_vm_depth;
     v.active_bc_invs.push_back(my_vm_depth);
@@ -1801,13 +2170,18 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         VM& vm_ref;
         BytecodeEngine& eng_ref;
         size_t esp, efp;
+        SCM prev_cl;
         ~DepthGuard() {
             eng_ref.active_sp = esp;
             eng_ref.active_fp = efp;
+            eng_ref.active_cl = prev_cl;
             vm_ref.active_bc_invs.pop_back();
             --vm_ref.bc_vm_depth;
         }
-    } dguard{v, eng, entry_sp, entry_fp};
+    } dguard{v, eng, entry_sp, entry_fp, prev_active_cl};
+
+    // Unified generational young allocation scope shared seamlessly with ARM64 JIT!
+    YoungAllocScope young_scope(v.heap());
 
     // Active registers
     ClosureObj* cl = nullptr;
@@ -1821,22 +2195,28 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
     auto sync_gc = [&]() noexcept {
         eng.active_sp = sp_idx;
         eng.active_fp = fp_idx;
+        eng.active_cl = cl ? SCM::from_obj(cl) : SCM_BOOL_F;
     };
 
     auto load_frame_regs = [&](ClosureObj* new_cl, BytecodeObj* new_bc) noexcept {
         cl = new_cl;
         bc = new_bc;
-        upvals_ptr = cl->inline_upval_cnt > 0
-            ? cl->inline_upvals
-            : (is_vector(cl->upvals) ? as_obj<VectorObj>(cl->upvals)->elts.data() : nullptr);
+        uint8_t icnt = cl->get_inline_upval_cnt();
+        if (icnt > 0) {
+            upvals_ptr = cl->inline_upvals;
+        } else {
+            SCM uv = cl->get_upvals_vec();
+            upvals_ptr = is_vector(uv) ? as_obj<VectorObj>(uv)->elts.data() : nullptr;
+        }
     };
 
     auto setup_closure_args = [&](ClosureObj* target_cl, BytecodeObj* target_bc,
                                   uint32_t target_base, const SCM* a, size_t na) {
         size_t req = target_bc->arity_req;
+        size_t need = static_cast<size_t>(target_base) + target_bc->max_locals + target_bc->max_stack;
         if (!target_bc->has_rest) {
             if (na != req) { sync_gc(); v.wrong_num_args(nullptr, SCM::from_obj(target_cl)); }
-            eng.ensure_stack(target_base + target_bc->max_locals + 64);
+            eng.ensure_stack(need);
             SCM* dst = eng.stack.data() + target_base;
             for (size_t i = 0; i < na; ++i) dst[i] = a[i];
             for (size_t i = na; i < target_bc->max_locals; ++i) dst[i] = SCM_UNSPECIFIED;
@@ -1844,11 +2224,37 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             if (na < req) { sync_gc(); v.wrong_num_args(nullptr, SCM::from_obj(target_cl)); }
             sync_gc();
             SCM rest_lst = v.list_n(a + req, na - req);
-            eng.ensure_stack(target_base + target_bc->max_locals + 64);
+            eng.ensure_stack(need);
             SCM* dst = eng.stack.data() + target_base;
             for (size_t i = 0; i < req; ++i) dst[i] = a[i];
             dst[req] = rest_lst;
             for (size_t i = req + 1; i < target_bc->max_locals; ++i) dst[i] = SCM_UNSPECIFIED;
+        }
+    };
+
+    auto setup_closure_args_from_stack = [&](ClosureObj* target_cl, BytecodeObj* target_bc,
+                                             uint32_t target_base, size_t arg_off, size_t na) {
+        size_t req = target_bc->arity_req;
+        size_t need = static_cast<size_t>(target_base) + target_bc->max_locals + target_bc->max_stack;
+        if (!target_bc->has_rest) {
+            if (na != req) { sync_gc(); v.wrong_num_args(nullptr, SCM::from_obj(target_cl)); }
+            eng.ensure_stack(need);
+            SCM* base_p = eng.stack.data();
+            if (target_base != arg_off) {
+                std::memmove(base_p + target_base, base_p + arg_off, na * sizeof(SCM));
+            }
+            for (size_t i = na; i < target_bc->max_locals; ++i) base_p[target_base + i] = SCM_UNSPECIFIED;
+        } else {
+            if (na < req) { sync_gc(); v.wrong_num_args(nullptr, SCM::from_obj(target_cl)); }
+            sync_gc();
+            SCM rest_lst = v.list_n(eng.stack.data() + arg_off + req, na - req);
+            eng.ensure_stack(need);
+            SCM* base_p = eng.stack.data();
+            if (target_base != arg_off && req > 0) {
+                std::memmove(base_p + target_base, base_p + arg_off, req * sizeof(SCM));
+            }
+            base_p[target_base + req] = rest_lst;
+            for (size_t i = req + 1; i < target_bc->max_locals; ++i) base_p[target_base + i] = SCM_UNSPECIFIED;
         }
     };
 
@@ -1858,10 +2264,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         if (fn == 0) {
             return resume_val;
         }
-        eng.ensure_stack(entry_sp + sn + 64);
+        const VmFrameSnap* fd = resume_k->snap_frames_data();
+        uint32_t top_max_stk = as_obj<BytecodeObj>(fd[fn - 1].bytecode)->max_stack;
+        eng.ensure_stack(entry_sp + sn + top_max_stk);
         eng.ensure_frames(entry_fp + fn + 16);
         std::memcpy(eng.stack.data() + entry_sp, resume_k->snap_stack_data(), sn * sizeof(SCM));
-        const VmFrameSnap* fd = resume_k->snap_frames_data();
         for (size_t i = 0; i < fn; ++i) {
             const auto& sf = fd[i];
             auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
@@ -1903,10 +2310,12 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         &&L_HASHV_REF, &&L_HASHV_SET, &&L_HASHQ_REF, &&L_HASHQ_SET, &&L_CALLCC,
         &&L_LOCAL_ADD_IMM, &&L_LOCAL_LT_IMM_JF, &&L_LOCAL_EQ_IMM_JF, &&L_CLEAR_LOCALS,
         &&L_DYNWIND_PUSH, &&L_DYNWIND_POP,
+        &&L_PRIM_CONS, &&L_PRIM_APPEND2, &&L_PRIM_EQ, &&L_PRIM_MEMV,
     };
 
     auto slow_global_call = [&](uint16_t gi, const SCM* args_p, size_t na) -> SCM {
         sync_gc();
+        OldAllocScope old_scope(v.heap());
         return bc_slow_global_call(v, bc, gi,
                                    na > 0 ? args_p[0] : SCM_UNSPECIFIED,
                                    na > 1 ? args_p[1] : SCM_UNSPECIFIED,
@@ -2006,9 +2415,13 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             DISPATCH();
         }
 
-        L_BOX_SET:
-            as_obj<BoxObj>(stk[base_off + dec_u24(insn)])->val = stk[--sp_idx];
+        L_BOX_SET: {
+            SCM val = stk[--sp_idx];
+            auto* bx = as_obj<BoxObj>(stk[base_off + dec_u24(insn)]);
+            bx->val = val;
+            v.heap().write_barrier(bx, val);
             DISPATCH();
+        }
 
         L_UPVAL_REF:
             stk[sp_idx++] = upvals_ptr[dec_u24(insn)];
@@ -2028,25 +2441,37 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             DISPATCH();
         }
 
-        L_UPVAL_BOX_SET:
-            as_obj<BoxObj>(upvals_ptr[dec_u24(insn)])->val = stk[--sp_idx];
+        L_UPVAL_BOX_SET: {
+            SCM val = stk[--sp_idx];
+            auto* bx = as_obj<BoxObj>(upvals_ptr[dec_u24(insn)]);
+            bx->val = val;
+            v.heap().write_barrier(bx, val);
             DISPATCH();
+        }
 
         L_CELL_CAR_REF:
             stk[sp_idx++] = car(upvals_ptr[dec_u24(insn)]);
             DISPATCH();
 
-        L_CELL_CAR_SET:
-            set_car(upvals_ptr[dec_u24(insn)], stk[--sp_idx]);
+        L_CELL_CAR_SET: {
+            SCM val = stk[--sp_idx];
+            SCM cell = upvals_ptr[dec_u24(insn)];
+            set_car(cell, val);
+            v.heap().write_barrier(cell.to_obj(), val);
             DISPATCH();
+        }
 
         L_CELL_CDR_REF:
             stk[sp_idx++] = cdr(upvals_ptr[dec_u24(insn)]);
             DISPATCH();
 
-        L_CELL_CDR_SET:
-            set_cdr(upvals_ptr[dec_u24(insn)], stk[--sp_idx]);
+        L_CELL_CDR_SET: {
+            SCM val = stk[--sp_idx];
+            SCM cell = upvals_ptr[dec_u24(insn)];
+            set_cdr(cell, val);
+            v.heap().write_barrier(cell.to_obj(), val);
             DISPATCH();
+        }
 
         L_GLOBAL_REF: {
             uint32_t gi = dec_u24(insn);
@@ -2059,7 +2484,10 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             }
             sync_gc();
-            gv = v.sym2var(bc->global_syms[gi], bc->eval_closure, false);
+            {
+                OldAllocScope old_scope(v.heap());
+                gv = v.sym2var(bc->global_syms[gi], bc->eval_closure, false);
+            }
             if (!is_variable(gv) || as_obj<VariableObj>(gv)->value.is_undefined()) {
                 v.error(v.sym_unbound_variable, nullptr, "Unbound variable: ~S", v.list1(bc->global_syms[gi]), SCM_BOOL_F);
             }
@@ -2074,21 +2502,33 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             SCM gv = bc->globals[gi];
             if (!is_variable(gv)) {
                 sync_gc();
-                gv = v.sym2var(bc->global_syms[gi], bc->eval_closure, false);
+                {
+                    OldAllocScope old_scope(v.heap());
+                    gv = v.sym2var(bc->global_syms[gi], bc->eval_closure, false);
+                }
                 if (!is_variable(gv)) {
                     v.error(v.sym_unbound_variable, "set!", "Unbound variable: ~S", v.list1(bc->global_syms[gi]));
                 }
                 bc->globals[gi] = gv;
             }
             auto* vo = as_obj<VariableObj>(gv);
-            vo->value = val;
-            v.notify_var_mutated(vo);
+            v.set_variable_value(vo, val);
             DISPATCH();
         }
 
-        L_JUMP:
-            pc += dec_s16(insn);
+        L_JUMP: {
+            int16_t delta = dec_s16(insn);
+            pc += delta;
+            if (delta < 0 && g_any_sig_pending && v.async_block_count == 0) [[unlikely]] {
+                sync_gc();
+                {
+                    OldAllocScope old_scope(v.heap());
+                    v.deliver_pending_signals();
+                }
+                RELOAD_STK();
+            }
             DISPATCH();
+        }
 
         L_JUMP_IF_FALSE:
             if (stk[--sp_idx].is_false()) pc += dec_s16(insn);
@@ -2112,9 +2552,25 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             sync_gc();
             SCM proto_scm = bc->consts[dec_u24(insn)];
             auto* proto = as_obj<BytecodeObj>(proto_scm);
+            uint16_t nuv = proto->num_upvals;
+            if (nuv <= ClosureObj::INLINE_UPVAL_CAP && !proto->has_rest && proto->arity_req <= 6) [[likely]] {
+                bool jit_fast = (proto->jit_code_int != nullptr && proto->jit_epoch == v.jit_epoch &&
+                                 !proto->jit_has_hints &&
+                                 v.jit_enabled && v.fast_arith_ok && v.fast_core_ok && !v.debug_opts.debug);
+                void* jcode = jit_fast ? proto->jit_code_int : nullptr;
+                auto* ncl = v.heap().alloc_compact_closure(proto_scm, static_cast<uint8_t>(proto->arity_req),
+                                                           static_cast<uint8_t>(nuv), jcode, jit_fast);
+                for (uint16_t i = 0; i < nuv; ++i) {
+                    uint32_t desc = proto->upval_descs[i];
+                    uint32_t kind = desc >> 16;
+                    uint32_t idx = desc & 0xFFFFu;
+                    ncl->inline_upvals[i] = (kind == 1) ? stk[base_off + idx] : upvals_ptr[idx];
+                }
+                stk[sp_idx++] = SCM::from_obj(ncl);
+                DISPATCH();
+            }
             auto* ncl = v.heap().alloc<ClosureObj>(proto->source_formals, proto->source_body, proto->cached_env);
             ncl->bytecode = proto_scm;
-            uint16_t nuv = proto->num_upvals;
             if (nuv > 0) {
                 if (nuv <= ClosureObj::INLINE_UPVAL_CAP) [[likely]] {
                     ncl->inline_upval_cnt = static_cast<uint8_t>(nuv);
@@ -2160,7 +2616,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                 }
                             } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 16 || tbc->has_loop)) {
                                 sync_gc();
-                                bool compiled = jit_try_compile(tcl, tbc);
+                                bool compiled;
+                                {
+                                    OldAllocScope old_scope(v.heap());
+                                    compiled = jit_try_compile(tcl, tbc);
+                                }
                                 RELOAD_STK();
                                 if (compiled) {
                                     uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
@@ -2176,7 +2636,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                         eng.ensure_frames(fp_idx + 2);
                         eng.frames[fp_idx++] = {SCM::from_obj(cl), SCM::from_obj(bc), pc, base_off, static_cast<uint32_t>(fn_slot)};
                         uint32_t new_base = static_cast<uint32_t>(fn_slot + 1);
-                        eng.ensure_stack(new_base + tbc->max_locals + 64);
+                        eng.ensure_stack(new_base + tbc->max_locals + tbc->max_stack);
                         RELOAD_STK();
                         for (size_t i = nargs; i < tbc->max_locals; ++i) stk[new_base + i] = SCM_UNSPECIFIED;
                         load_frame_regs(tcl, tbc);
@@ -2188,7 +2648,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     eng.ensure_frames(fp_idx + 2);
                     eng.frames[fp_idx++] = {SCM::from_obj(cl), SCM::from_obj(bc), pc, base_off, static_cast<uint32_t>(fn_slot)};
                     uint32_t new_base = static_cast<uint32_t>(fn_slot + 1);
-                    setup_closure_args(tcl, tbc, new_base, stk + fn_slot + 1, nargs);
+                    setup_closure_args_from_stack(tcl, tbc, new_base, fn_slot + 1, nargs);
                     RELOAD_STK();
                     load_frame_regs(tcl, tbc);
                     base_off = new_base;
@@ -2198,12 +2658,18 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
                 if (tcl->bytecode.is_false() && bytecode_should_compile(tcl)) {
                     sync_gc();
-                    if (bytecode_compile_closure(tcl)) {
+                    bool compiled;
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        compiled = bytecode_compile_closure(tcl);
+                    }
+                    RELOAD_STK();
+                    if (compiled) {
                         auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
                         eng.ensure_frames(fp_idx + 2);
                         eng.frames[fp_idx++] = {SCM::from_obj(cl), SCM::from_obj(bc), pc, base_off, static_cast<uint32_t>(fn_slot)};
                         uint32_t new_base = static_cast<uint32_t>(fn_slot + 1);
-                        setup_closure_args(tcl, tbc, new_base, stk + fn_slot + 1, nargs);
+                        setup_closure_args_from_stack(tcl, tbc, new_base, fn_slot + 1, nargs);
                         RELOAD_STK();
                         load_frame_regs(tcl, tbc);
                         base_off = new_base;
@@ -2214,13 +2680,17 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             } else if (is_subr(callee)) {
                 auto* sb = as_obj<SubrObj>(callee);
-                if (sb->special == SpecialSubr::None) {
+                if (sb->special == SpecialSubr::None && !v.debug_opts.debug) {
                     int req = sb->req, opt = sb->opt;
                     if (static_cast<int>(nargs) >= req && (sb->rst || static_cast<int>(nargs) <= req + opt)) {
                         sync_gc();
-                        SCM r = (sb->raw_varargs || (!sb->rst && static_cast<int>(nargs) == req + opt))
-                            ? (sb->raw_fn ? sb->raw_fn(stk + fn_slot + 1, nargs) : sb->fn(stk + fn_slot + 1, nargs))
-                            : call_subr_padded(v, sb, stk + fn_slot + 1, nargs);
+                        SCM r;
+                        {
+                            OldAllocScope old_scope(v.heap());
+                            r = (sb->raw_varargs || (!sb->rst && static_cast<int>(nargs) == req + opt))
+                                ? (sb->raw_fn ? sb->raw_fn(stk + fn_slot + 1, nargs) : sb->fn(stk + fn_slot + 1, nargs))
+                                : call_subr_padded(v, sb, stk + fn_slot + 1, nargs);
+                        }
                         RELOAD_STK();
                         stk[fn_slot] = r;
                         sp_idx = fn_slot + 1;
@@ -2231,6 +2701,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     SCM proc = stk[fn_slot + 1];
                     sync_gc();
                     auto* k = v.heap().alloc<ContinuationObj>(v.current_cont, v.current_dynwind, v.trampoline_depth);
+                    k->stack_id = v.current_stack_id;
                     k->vm_depth = my_vm_depth;
                     k->has_vm_snap = true;
                     k->set_stack_snap(stk + entry_sp, fn_slot - entry_sp);
@@ -2260,8 +2731,15 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     goto L_CALL;
                 } else if (sb->special == SpecialSubr::DynamicWind) {
                     if (nargs != 3) { sync_gc(); v.wrong_num_args("dynamic-wind", callee); }
+                    if (!v.is_procedure(stk[fn_slot + 1])) { sync_gc(); v.wrong_type_arg("dynamic-wind", 1, stk[fn_slot + 1], "procedure"); }
+                    if (!v.is_procedure(stk[fn_slot + 2])) { sync_gc(); v.wrong_type_arg("dynamic-wind", 2, stk[fn_slot + 2], "procedure"); }
+                    if (!v.is_procedure(stk[fn_slot + 3])) { sync_gc(); v.wrong_type_arg("dynamic-wind", 3, stk[fn_slot + 3], "procedure"); }
                     sync_gc();
-                    SCM h = eng.get_dynwind_helper();
+                    SCM h;
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        h = eng.get_dynwind_helper();
+                    }
                     RELOAD_STK();
                     stk[fn_slot] = h;
                     goto L_CALL;
@@ -2273,7 +2751,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     if (llen < 0) { sync_gc(); v.wrong_type_arg("apply", static_cast<int>(nargs), last, "proper list"); }
                     size_t fixed = nargs - 2;
                     size_t total = fixed + static_cast<size_t>(llen);
-                    eng.ensure_stack(fn_slot + 1 + total + 64);
+                    eng.ensure_stack(fn_slot + 1 + total + bc->max_stack);
                     RELOAD_STK();
                     stk[fn_slot] = target;
                     if (fixed > 0) std::memmove(stk + fn_slot + 1, stk + fn_slot + 2, fixed * sizeof(SCM));
@@ -2282,32 +2760,40 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     sp_idx = pos;
                     insn = enc_u24(OP_CALL, static_cast<uint32_t>(total));
                     goto L_CALL;
-                } else if (sb->special == SpecialSubr::ForEach && nargs == 2 && v.fast_core_ok) {
+                } else if (sb->special == SpecialSubr::ForEach && nargs == 2 && v.fast_core_ok && v.is_procedure(stk[fn_slot + 1])) {
                     SCM lst = stk[fn_slot + 2];
                     if (lst.is_null()) {
                         stk[fn_slot] = SCM_UNSPECIFIED;
                         sp_idx = fn_slot + 1;
                         DISPATCH();
                     }
-                    if (is_pair(lst)) {
+                    if (is_pair(lst) && scm_ilength(lst) >= 0) {
                         sync_gc();
-                        SCM h = eng.get_foreach1_helper();
+                        SCM h;
+                        {
+                            OldAllocScope old_scope(v.heap());
+                            h = eng.get_foreach1_helper();
+                        }
                         RELOAD_STK();
                         if (is_closure(h)) {
                             stk[fn_slot] = h;
                             goto L_CALL;
                         }
                     }
-                } else if (sb->special == SpecialSubr::Map && nargs == 2 && v.fast_core_ok) {
+                } else if (sb->special == SpecialSubr::Map && nargs == 2 && v.fast_core_ok && v.is_procedure(stk[fn_slot + 1])) {
                     SCM lst = stk[fn_slot + 2];
                     if (lst.is_null()) {
                         stk[fn_slot] = SCM_EOL;
                         sp_idx = fn_slot + 1;
                         DISPATCH();
                     }
-                    if (is_pair(lst)) {
+                    if (is_pair(lst) && scm_ilength(lst) >= 0) {
                         sync_gc();
-                        SCM h = eng.get_map1_helper();
+                        SCM h;
+                        {
+                            OldAllocScope old_scope(v.heap());
+                            h = eng.get_map1_helper();
+                        }
                         RELOAD_STK();
                         if (is_closure(h)) {
                             stk[fn_slot] = h;
@@ -2335,23 +2821,46 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                         }
                     }
                 }
+                if ((gso->vtable_flags & CLASSF_PURE_GENERIC) ||
+                    (is_struct(gso->vtable) && (as_obj<StructObj>(gso->vtable)->vtable_flags & CLASSF_PURE_GENERIC))) {
+                    sync_gc();
+                    bool is_clo = false;
+                    SCM resolved;
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        resolved = goops_resolve_generic(callee, stk + fn_slot + 1, nargs, is_clo);
+                    }
+                    RELOAD_STK();
+                    if (is_clo) {
+                        stk[fn_slot] = resolved;
+                        goto L_CALL;
+                    }
+                    stk[fn_slot] = resolved;
+                    sp_idx = fn_slot + 1;
+                    DISPATCH();
+                }
             } else if (is_continuation(callee)) {
                 auto* k = as_obj<ContinuationObj>(callee);
+                sync_gc();
                 SCM rval = (nargs == 0) ? v.make_values(SCM_EOL)
                          : (nargs == 1 ? stk[fn_slot + 1] : v.make_values(v.list_n(stk + fn_slot + 1, nargs)));
+                RELOAD_STK();
                 if (k->has_vm_snap && k->vm_depth == my_vm_depth) [[likely]] {
-                    sync_gc();
-                    switch_dynwind_pub(k->dynwind_chain);
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        switch_dynwind_pub(k->dynwind_chain);
+                    }
                     size_t sn = k->snap_stack_size();
                     size_t fn = k->snap_frames_size();
                     if (fn == 0) {
                         return rval;
                     }
-                    eng.ensure_stack(entry_sp + sn + 64);
+                    const VmFrameSnap* fd = k->snap_frames_data();
+                    uint32_t top_max_stk = as_obj<BytecodeObj>(fd[fn - 1].bytecode)->max_stack;
+                    eng.ensure_stack(entry_sp + sn + top_max_stk);
                     eng.ensure_frames(entry_fp + fn + 16);
                     RELOAD_STK();
                     std::memcpy(stk + entry_sp, k->snap_stack_data(), sn * sizeof(SCM));
-                    const VmFrameSnap* fd = k->snap_frames_data();
                     for (size_t i = 0; i < fn; ++i) {
                         const auto& sf = fd[i];
                         auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
@@ -2390,9 +2899,13 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             }
             sync_gc();
-            SCM res = is_macro(callee)
-                ? v.eval(v.cons(callee, v.list_n(stk + fn_slot + 1, nargs)), cl->env)
-                : v.apply(callee, stk + fn_slot + 1, nargs);
+            SCM res;
+            {
+                OldAllocScope old_scope(v.heap());
+                res = is_macro(callee)
+                    ? v.eval(v.cons(callee, v.list_n(stk + fn_slot + 1, nargs)), cl->get_env())
+                    : v.apply(callee, stk + fn_slot + 1, nargs);
+            }
             RELOAD_STK();
             stk[fn_slot] = res;
             sp_idx = fn_slot + 1;
@@ -2400,6 +2913,14 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
         }
 
         L_TAIL_CALL: {
+            if (g_any_sig_pending && v.async_block_count == 0) [[unlikely]] {
+                sync_gc();
+                {
+                    OldAllocScope old_scope(v.heap());
+                    v.deliver_pending_signals();
+                }
+                RELOAD_STK();
+            }
             size_t nargs = dec_u24(insn);
             size_t fn_slot = sp_idx - 1 - nargs;
             SCM callee = stk[fn_slot];
@@ -2419,7 +2940,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                 }
                             } else if (tbc->jit_calls != 0xFFFFFFFFu && (++tbc->jit_calls >= 16 || tbc->has_loop)) {
                                 sync_gc();
-                                bool compiled = jit_try_compile(tcl, tbc);
+                                bool compiled;
+                                {
+                                    OldAllocScope old_scope(v.heap());
+                                    compiled = jit_try_compile(tcl, tbc);
+                                }
                                 RELOAD_STK();
                                 if (compiled) {
                                     uint64_t jr = jit_invoke(tcl, tbc, stk + fn_slot + 1, nargs);
@@ -2431,7 +2956,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                 }
                             }
                         }
-                        eng.ensure_stack(base_off + tbc->max_locals + 64);
+                        eng.ensure_stack(base_off + tbc->max_locals + tbc->max_stack);
                         RELOAD_STK();
                         std::memmove(stk + base_off, stk + fn_slot + 1, nargs * sizeof(SCM));
                         for (size_t i = nargs; i < tbc->max_locals; ++i) stk[base_off + i] = SCM_UNSPECIFIED;
@@ -2440,10 +2965,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                         pc = tbc->code.data();
                         DISPATCH();
                     }
-                    {
-                        std::vector<SCM> tmp_args(stk + fn_slot + 1, stk + fn_slot + 1 + nargs);
-                        setup_closure_args(tcl, tbc, base_off, tmp_args.data(), nargs);
-                    }
+                    setup_closure_args_from_stack(tcl, tbc, base_off, fn_slot + 1, nargs);
                     RELOAD_STK();
                     load_frame_regs(tcl, tbc);
                     sp_idx = base_off + tbc->max_locals;
@@ -2452,12 +2974,15 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
                 if (tcl->bytecode.is_false() && bytecode_should_compile(tcl)) {
                     sync_gc();
-                    if (bytecode_compile_closure(tcl)) {
+                    bool compiled;
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        compiled = bytecode_compile_closure(tcl);
+                    }
+                    RELOAD_STK();
+                    if (compiled) {
                         auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
-                        {
-                            std::vector<SCM> tmp_args(stk + fn_slot + 1, stk + fn_slot + 1 + nargs);
-                            setup_closure_args(tcl, tbc, base_off, tmp_args.data(), nargs);
-                        }
+                        setup_closure_args_from_stack(tcl, tbc, base_off, fn_slot + 1, nargs);
                         RELOAD_STK();
                         load_frame_regs(tcl, tbc);
                         sp_idx = base_off + tbc->max_locals;
@@ -2467,15 +2992,18 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             } else if (is_subr(callee)) {
                 auto* sb = as_obj<SubrObj>(callee);
-                if (sb->special == SpecialSubr::None) {
+                if (sb->special == SpecialSubr::None && !v.debug_opts.debug) {
                     int req = sb->req, opt = sb->opt;
                     if (static_cast<int>(nargs) >= req && (sb->rst || static_cast<int>(nargs) <= req + opt)) {
                         sync_gc();
                         SCM res;
-                        if (sb->raw_varargs || (!sb->rst && static_cast<int>(nargs) == req + opt)) {
-                            res = sb->raw_fn ? sb->raw_fn(stk + fn_slot + 1, nargs) : sb->fn(stk + fn_slot + 1, nargs);
-                        } else {
-                            res = call_subr_padded(v, sb, stk + fn_slot + 1, nargs);
+                        {
+                            OldAllocScope old_scope(v.heap());
+                            if (sb->raw_varargs || (!sb->rst && static_cast<int>(nargs) == req + opt)) {
+                                res = sb->raw_fn ? sb->raw_fn(stk + fn_slot + 1, nargs) : sb->fn(stk + fn_slot + 1, nargs);
+                            } else {
+                                res = call_subr_padded(v, sb, stk + fn_slot + 1, nargs);
+                            }
                         }
                         RELOAD_STK();
                         stk[sp_idx++] = res;
@@ -2486,6 +3014,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     SCM proc = stk[fn_slot + 1];
                     sync_gc();
                     auto* k = v.heap().alloc<ContinuationObj>(v.current_cont, v.current_dynwind, v.trampoline_depth);
+                    k->stack_id = v.current_stack_id;
                     k->vm_depth = my_vm_depth;
                     k->has_vm_snap = true;
                     size_t n_frames = fp_idx - entry_fp;
@@ -2513,8 +3042,15 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     goto L_TAIL_CALL;
                 } else if (sb->special == SpecialSubr::DynamicWind) {
                     if (nargs != 3) { sync_gc(); v.wrong_num_args("dynamic-wind", callee); }
+                    if (!v.is_procedure(stk[fn_slot + 1])) { sync_gc(); v.wrong_type_arg("dynamic-wind", 1, stk[fn_slot + 1], "procedure"); }
+                    if (!v.is_procedure(stk[fn_slot + 2])) { sync_gc(); v.wrong_type_arg("dynamic-wind", 2, stk[fn_slot + 2], "procedure"); }
+                    if (!v.is_procedure(stk[fn_slot + 3])) { sync_gc(); v.wrong_type_arg("dynamic-wind", 3, stk[fn_slot + 3], "procedure"); }
                     sync_gc();
-                    SCM h = eng.get_dynwind_helper();
+                    SCM h;
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        h = eng.get_dynwind_helper();
+                    }
                     RELOAD_STK();
                     stk[fn_slot] = h;
                     goto L_TAIL_CALL;
@@ -2526,7 +3062,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     if (llen < 0) { sync_gc(); v.wrong_type_arg("apply", static_cast<int>(nargs), last, "proper list"); }
                     size_t fixed = nargs - 2;
                     size_t total = fixed + static_cast<size_t>(llen);
-                    eng.ensure_stack(fn_slot + 1 + total + 64);
+                    eng.ensure_stack(fn_slot + 1 + total + bc->max_stack);
                     RELOAD_STK();
                     stk[fn_slot] = target;
                     if (fixed > 0) std::memmove(stk + fn_slot + 1, stk + fn_slot + 2, fixed * sizeof(SCM));
@@ -2535,30 +3071,38 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     sp_idx = pos;
                     insn = enc_u24(OP_TAIL_CALL, static_cast<uint32_t>(total));
                     goto L_TAIL_CALL;
-                } else if (sb->special == SpecialSubr::ForEach && nargs == 2 && v.fast_core_ok) {
+                } else if (sb->special == SpecialSubr::ForEach && nargs == 2 && v.fast_core_ok && v.is_procedure(stk[fn_slot + 1])) {
                     SCM lst = stk[fn_slot + 2];
                     if (lst.is_null()) {
                         stk[sp_idx++] = SCM_UNSPECIFIED;
                         goto L_RETURN;
                     }
-                    if (is_pair(lst)) {
+                    if (is_pair(lst) && scm_ilength(lst) >= 0) {
                         sync_gc();
-                        SCM h = eng.get_foreach1_helper();
+                        SCM h;
+                        {
+                            OldAllocScope old_scope(v.heap());
+                            h = eng.get_foreach1_helper();
+                        }
                         RELOAD_STK();
                         if (is_closure(h)) {
                             stk[fn_slot] = h;
                             goto L_TAIL_CALL;
                         }
                     }
-                } else if (sb->special == SpecialSubr::Map && nargs == 2 && v.fast_core_ok) {
+                } else if (sb->special == SpecialSubr::Map && nargs == 2 && v.fast_core_ok && v.is_procedure(stk[fn_slot + 1])) {
                     SCM lst = stk[fn_slot + 2];
                     if (lst.is_null()) {
                         stk[sp_idx++] = SCM_EOL;
                         goto L_RETURN;
                     }
-                    if (is_pair(lst)) {
+                    if (is_pair(lst) && scm_ilength(lst) >= 0) {
                         sync_gc();
-                        SCM h = eng.get_map1_helper();
+                        SCM h;
+                        {
+                            OldAllocScope old_scope(v.heap());
+                            h = eng.get_map1_helper();
+                        }
                         RELOAD_STK();
                         if (is_closure(h)) {
                             stk[fn_slot] = h;
@@ -2586,23 +3130,45 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                         }
                     }
                 }
+                if ((gso->vtable_flags & CLASSF_PURE_GENERIC) ||
+                    (is_struct(gso->vtable) && (as_obj<StructObj>(gso->vtable)->vtable_flags & CLASSF_PURE_GENERIC))) {
+                    sync_gc();
+                    bool is_clo = false;
+                    SCM resolved;
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        resolved = goops_resolve_generic(callee, stk + fn_slot + 1, nargs, is_clo);
+                    }
+                    RELOAD_STK();
+                    if (is_clo) {
+                        stk[fn_slot] = resolved;
+                        goto L_TAIL_CALL;
+                    }
+                    stk[sp_idx++] = resolved;
+                    goto L_RETURN;
+                }
             } else if (is_continuation(callee)) {
                 auto* k = as_obj<ContinuationObj>(callee);
+                sync_gc();
                 SCM rval = (nargs == 0) ? v.make_values(SCM_EOL)
                          : (nargs == 1 ? stk[fn_slot + 1] : v.make_values(v.list_n(stk + fn_slot + 1, nargs)));
+                RELOAD_STK();
                 if (k->has_vm_snap && k->vm_depth == my_vm_depth) [[likely]] {
-                    sync_gc();
-                    switch_dynwind_pub(k->dynwind_chain);
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        switch_dynwind_pub(k->dynwind_chain);
+                    }
                     size_t sn = k->snap_stack_size();
                     size_t fn = k->snap_frames_size();
                     if (fn == 0) {
                         return rval;
                     }
-                    eng.ensure_stack(entry_sp + sn + 64);
+                    const VmFrameSnap* fd = k->snap_frames_data();
+                    uint32_t top_max_stk = as_obj<BytecodeObj>(fd[fn - 1].bytecode)->max_stack;
+                    eng.ensure_stack(entry_sp + sn + top_max_stk);
                     eng.ensure_frames(entry_fp + fn + 16);
                     RELOAD_STK();
                     std::memcpy(stk + entry_sp, k->snap_stack_data(), sn * sizeof(SCM));
-                    const VmFrameSnap* fd = k->snap_frames_data();
                     for (size_t i = 0; i < fn; ++i) {
                         const auto& sf = fd[i];
                         auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
@@ -2641,9 +3207,13 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             }
             sync_gc();
-            SCM res = is_macro(callee)
-                ? v.eval(v.cons(callee, v.list_n(stk + fn_slot + 1, nargs)), cl->env)
-                : v.apply(callee, stk + fn_slot + 1, nargs);
+            SCM res;
+            {
+                OldAllocScope old_scope(v.heap());
+                res = is_macro(callee)
+                    ? v.eval(v.cons(callee, v.list_n(stk + fn_slot + 1, nargs)), cl->get_env())
+                    : v.apply(callee, stk + fn_slot + 1, nargs);
+            }
             RELOAD_STK();
             stk[sp_idx++] = res;
             goto L_RETURN;
@@ -2782,9 +3352,9 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             } else if (is_real_obj(a) && v.fast_arith_ok) {
                 double d = as_obj<RealObj>(a)->val;
-                if (d >= 0.0 && !std::signbit(d)) { DISPATCH(); }
+                if (!(d < 0.0)) { DISPATCH(); }
                 sync_gc();
-                stk[sp_idx - 1] = v.heap().alloc_scm<RealObj>(std::fabs(d));
+                stk[sp_idx - 1] = v.heap().alloc_scm<RealObj>(-d);
                 DISPATCH();
             }
             stk[sp_idx - 1] = slow_global_call(dec_b(insn), &a, 1);
@@ -2818,8 +3388,13 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                                 acc_i = r;
                             }
                         } else if (is_real_obj(x)) {
-                            if (!is_fl) { acc_d = static_cast<double>(acc_i); is_fl = true; }
-                            acc_d += as_obj<RealObj>(x)->val;
+                            if (!is_fl) {
+                                acc_d = (i == 0) ? as_obj<RealObj>(x)->val
+                                                 : (static_cast<double>(acc_i) + as_obj<RealObj>(x)->val);
+                                is_fl = true;
+                            } else {
+                                acc_d += as_obj<RealObj>(x)->val;
+                            }
                         } else {
                             ok = false; break;
                         }
@@ -2837,7 +3412,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             }
             sync_gc();
-            SCM r = bc_slow_global_call_n(v, bc, dec_b(insn), stk + base_a, na);
+            SCM r;
+            {
+                OldAllocScope old_scope(v.heap());
+                r = bc_slow_global_call_n(v, bc, dec_b(insn), stk + base_a, na);
+            }
             RELOAD_STK();
             stk[base_a] = r;
             sp_idx = base_a + 1;
@@ -3076,6 +3655,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 auto* vo = as_obj<VectorObj>(vec);
                 if (k >= 0 && static_cast<size_t>(k) < vo->elts.size()) [[likely]] {
                     vo->elts[static_cast<size_t>(k)] = val;
+                    v.heap().write_barrier(vo, val);
                     stk[sp_idx - 3] = SCM_UNSPECIFIED;
                     sp_idx -= 2;
                     DISPATCH();
@@ -3115,8 +3695,10 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 int64_t k = idx.to_fixnum();
                 auto* so = as_obj<StructObj>(st);
                 if (k >= 0 && static_cast<size_t>(k) < so->slots.size() && !so->has_tail) [[likely]] {
-                    // Check layout slot type is 'p' or 's' (fast check via common GOOPS slots)
-                    stk[sp_idx - 2] = struct_ref(st, static_cast<size_t>(k));
+                    sync_gc();
+                    SCM rv = struct_ref(st, static_cast<size_t>(k));
+                    RELOAD_STK();
+                    stk[sp_idx - 2] = rv;
                     --sp_idx;
                     DISPATCH();
                 }
@@ -3134,7 +3716,10 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 int64_t k = idx.to_fixnum();
                 if (k >= 0 && static_cast<size_t>(k) < as_obj<StructObj>(st)->slots.size()) [[likely]] {
                     sync_gc();
-                    struct_set(st, static_cast<size_t>(k), val);
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        struct_set(st, static_cast<size_t>(k), val);
+                    }
                     stk[sp_idx - 3] = val;
                     sp_idx -= 2;
                     DISPATCH();
@@ -3168,7 +3753,10 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             SCM val = stk[sp_idx - 1], key = stk[sp_idx - 2], ht = stk[sp_idx - 3];
             if (is_hashtable(ht) && v.fast_core_ok) [[likely]] {
                 sync_gc();
-                fast_hash_store(ht, as_obj<HashTableObj>(ht), key, val, false);
+                {
+                    OldAllocScope old_scope(v.heap());
+                    fast_hash_store(ht, as_obj<HashTableObj>(ht), key, val, false);
+                }
                 stk[sp_idx - 3] = val;
                 sp_idx -= 2;
                 DISPATCH();
@@ -3201,7 +3789,10 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             SCM val = stk[sp_idx - 1], key = stk[sp_idx - 2], ht = stk[sp_idx - 3];
             if (is_hashtable(ht) && v.fast_core_ok) [[likely]] {
                 sync_gc();
-                fast_hash_store(ht, as_obj<HashTableObj>(ht), key, val, true);
+                {
+                    OldAllocScope old_scope(v.heap());
+                    fast_hash_store(ht, as_obj<HashTableObj>(ht), key, val, true);
+                }
                 stk[sp_idx - 3] = val;
                 sp_idx -= 2;
                 DISPATCH();
@@ -3225,8 +3816,32 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             }
             sync_gc();
             auto* k = v.heap().alloc<ContinuationObj>(v.current_cont, v.current_dynwind, v.trampoline_depth);
+            k->stack_id = v.current_stack_id;
             k->vm_depth = my_vm_depth;
             k->has_vm_snap = true;
+            if (is_tail) {
+                size_t n_frames = fp_idx - entry_fp;
+                if (n_frames > 0) {
+                    const auto& caller = eng.frames[fp_idx - 1];
+                    k->set_stack_snap(stk + entry_sp, caller.ret_slot - entry_sp);
+                    k->reserve_frames_snap(n_frames);
+                    for (size_t i = 0; i < n_frames; ++i) {
+                        const auto& fr = eng.frames[entry_fp + i];
+                        auto* fbc = as_obj<BytecodeObj>(fr.bytecode);
+                        k->push_frame_snap({
+                            fr.closure, fr.bytecode,
+                            static_cast<uint32_t>(fr.pc - fbc->code.data()),
+                            static_cast<uint32_t>(fr.base_off - entry_sp),
+                            static_cast<uint32_t>(fr.ret_slot - entry_sp)
+                        });
+                    }
+                }
+                SCM k_scm = SCM::from_obj(k);
+                stk[sp_idx - 1] = proc;
+                stk[sp_idx++] = k_scm;
+                insn = enc_u24(OP_TAIL_CALL, 1);
+                goto L_TAIL_CALL;
+            }
             // Snapshot stack below `proc` (caller expects 1 value pushed onto stack at sp_idx - 1!)
             size_t snap_sp = sp_idx - 1;
             k->set_stack_snap(stk + entry_sp, snap_sp - entry_sp);
@@ -3243,7 +3858,6 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                     static_cast<uint32_t>(fr.ret_slot - entry_sp)
                 });
             }
-            // Current frame resumes right after OP_CALLCC (or at OP_RETURN if tail!)
             uint32_t cur_pc_off = static_cast<uint32_t>(pc - bc->code.data());
             k->push_frame_snap({
                 SCM::from_obj(cl), SCM::from_obj(bc),
@@ -3257,7 +3871,14 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             stk[sp_idx++] = k_scm;
             if (is_closure(proc)) [[likely]] {
                 auto* tcl = as_obj<ClosureObj>(proc);
-                if (tcl->bytecode.is_false()) { sync_gc(); bytecode_compile_closure(tcl); }
+                if (tcl->bytecode.is_false()) {
+                    sync_gc();
+                    {
+                        OldAllocScope old_scope(v.heap());
+                        bytecode_compile_closure(tcl);
+                    }
+                    RELOAD_STK();
+                }
                 if (is_bytecode(tcl->bytecode)) [[likely]] {
                     auto* tbc = as_obj<BytecodeObj>(tcl->bytecode);
                     if (!tbc->has_rest && tbc->arity_req == 1) [[likely]] {
@@ -3265,7 +3886,7 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                         eng.ensure_frames(fp_idx + 2);
                         eng.frames[fp_idx++] = {SCM::from_obj(cl), SCM::from_obj(bc), pc, base_off, static_cast<uint32_t>(fn_slot)};
                         uint32_t new_base = static_cast<uint32_t>(fn_slot + 1);
-                        eng.ensure_stack(new_base + tbc->max_locals + 64);
+                        eng.ensure_stack(new_base + tbc->max_locals + tbc->max_stack);
                         RELOAD_STK();
                         stk[new_base] = k_scm;
                         for (size_t i = 1; i < tbc->max_locals; ++i) stk[new_base + i] = SCM_UNSPECIFIED;
@@ -3278,7 +3899,11 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
                 }
             }
             sync_gc();
-            SCM res = v.apply(proc, &k_scm, 1);
+            SCM res;
+            {
+                OldAllocScope old_scope(v.heap());
+                res = v.apply(proc, &k_scm, 1);
+            }
             RELOAD_STK();
             stk[sp_idx - 2] = res;
             sp_idx -= 1;
@@ -3365,21 +3990,66 @@ static SCM run_bytecode_loop(ClosureObj* entry_cl, const SCM* entry_args, size_t
             DISPATCH();
         }
 
+        L_PRIM_CONS: {
+            sync_gc();
+            SCM d = stk[--sp_idx];
+            SCM a = stk[sp_idx - 1];
+            stk[sp_idx - 1] = v.cons(a, d);
+            DISPATCH();
+        }
+
+        L_PRIM_APPEND2: {
+            sync_gc();
+            SCM tail = stk[--sp_idx];
+            SCM spliced = stk[sp_idx - 1];
+            stk[sp_idx - 1] = tail.is_null() ? spliced : scm_append2(spliced, tail);
+            RELOAD_STK();
+            DISPATCH();
+        }
+
+        L_PRIM_EQ: {
+            SCM b = stk[--sp_idx];
+            SCM a = stk[sp_idx - 1];
+            stk[sp_idx - 1] = SCM::from_bool(a == b);
+            DISPATCH();
+        }
+
+        L_PRIM_MEMV: {
+            SCM datums = stk[--sp_idx];
+            SCM key = stk[sp_idx - 1];
+            bool found = false;
+            SCM cur = datums;
+            while (is_pair(cur)) {
+                SCM d = car(cur);
+                if (key == d || scm_eqv(key, d)) {
+                    found = true;
+                    break;
+                }
+                cur = cdr(cur);
+            }
+            stk[sp_idx - 1] = SCM::from_bool(found);
+            DISPATCH();
+        }
+
         } catch (const ContinuationEscape& esc) {
             if (esc.target_vm_depth == my_vm_depth && is_continuation(esc.target_k_obj)) {
                 auto* k = as_obj<ContinuationObj>(esc.target_k_obj);
                 sync_gc();
-                switch_dynwind_pub(k->dynwind_chain);
+                {
+                    OldAllocScope old_scope(v.heap());
+                    switch_dynwind_pub(k->dynwind_chain);
+                }
                 size_t sn = k->snap_stack_size();
                 size_t fn = k->snap_frames_size();
                 if (fn == 0) {
                     return esc.return_val;
                 }
-                eng.ensure_stack(entry_sp + sn + 64);
+                const VmFrameSnap* fd = k->snap_frames_data();
+                uint32_t top_max_stk = as_obj<BytecodeObj>(fd[fn - 1].bytecode)->max_stack;
+                eng.ensure_stack(entry_sp + sn + top_max_stk);
                 eng.ensure_frames(entry_fp + fn + 16);
                 RELOAD_STK();
                 std::memcpy(stk + entry_sp, k->snap_stack_data(), sn * sizeof(SCM));
-                const VmFrameSnap* fd = k->snap_frames_data();
                 for (size_t i = 0; i < fn; ++i) {
                     const auto& sf = fd[i];
                     auto* fbc = as_obj<BytecodeObj>(sf.bytecode);
@@ -3470,6 +4140,7 @@ struct MemoMacroExpander {
     std::vector<SCM> bound; // only SymbolObjs (always rooted in intern table)
     int budget = 512;
     bool ok = true;
+    bool in_conditional = false;
 
     bool is_bound(SCM sym) const noexcept {
         for (SCM s : bound) if (s == sym) return true;
@@ -3519,17 +4190,206 @@ struct MemoMacroExpander {
         return head;
     }
 
+    BSyn resolve_bsyn_macro(SCM op) const {
+        if (is_macro(op)) {
+            auto* m = as_obj<MacroObj>(op);
+            return (m->kind == MacroKind::BuiltinMacro) ? static_cast<BSyn>(m->extra) : BSyn::None;
+        }
+        if (is_symbol(op) && !is_bound(op)) {
+            SCM var = vm().sym2var(op, eval_clo, false);
+            if (is_variable(var) && is_macro(as_obj<VariableObj>(var)->value)) {
+                auto* m = as_obj<MacroObj>(as_obj<VariableObj>(var)->value);
+                if (m->kind == MacroKind::BuiltinMacro) return static_cast<BSyn>(m->extra);
+            }
+        }
+        return BSyn::None;
+    }
+
+    SCM expand_body(SCM body, int depth) {
+        if (!ok || !is_pair(body)) return body;
+        if (depth > 48 || budget <= 0) { ok = false; return body; }
+
+        // Check if body is a proper list; if improper, fall back safely
+        std::vector<SCM> queue;
+        SCM cur_in = body;
+        while (is_pair(cur_in)) {
+            queue.push_back(car(cur_in));
+            cur_in = cdr(cur_in);
+        }
+        if (!cur_in.is_null()) return expand_list(body, depth);
+
+        std::vector<SCM> def_names;
+        auto is_shadowed = [&](SCM sym) -> bool {
+            if (is_bound(sym)) return true;
+            for (SCM s : def_names) if (s == sym) return true;
+            return false;
+        };
+        auto resolve_unshadowed_bsyn = [&](SCM op) -> BSyn {
+            if (is_symbol(op) && is_shadowed(op)) return BSyn::None;
+            return resolve_bsyn_macro(op);
+        };
+        bool changed = false;
+        auto expand_leading_head = [&](SCM form) -> SCM {
+            int limit = 16;
+            while (ok && limit-- > 0 && is_pair(form)) {
+                SCM op = car(form);
+                SCM mac_val = SCM_BOOL_F;
+                if (is_macro(op)) {
+                    mac_val = op;
+                } else if (is_symbol(op) && !is_shadowed(op)) {
+                    SCM var = vm().sym2var(op, eval_clo, false);
+                    if (is_variable(var) && is_macro(as_obj<VariableObj>(var)->value)) {
+                        mac_val = as_obj<VariableObj>(var)->value;
+                    }
+                }
+                if (!is_macro(mac_val)) break;
+                auto* mac = as_obj<MacroObj>(mac_val);
+                if (mac->kind == MacroKind::BuiltinMacro) break;
+                if (mac->kind != MacroKind::MemoizingMacro) {
+                    ok = false;
+                    return form;
+                }
+                if (!bound.empty() || in_conditional) {
+                    // User memoizing macro inside lexical scope or untaken conditional branch: defer to CEK!
+                    ok = false;
+                    return form;
+                }
+                if (budget <= 0) { ok = false; return form; }
+                --budget;
+                SCM expanded = SCM_BOOL_F;
+                try {
+                    expanded = vm().call2(mac->transformer, form, macro_env);
+                } catch (const SchemeThrow&) {
+                    ok = false;
+                    return form;
+                }
+                if (expanded == form) { ok = false; return form; }
+                changed = true;
+                form = expanded;
+            }
+            return form;
+        };
+
+        // Phase 1: Discover all leading internal definitions (including macros expanding to define
+        // and unshadowed begin blocks), expanding each leading macro at most once and honoring
+        // shadowing by already-discovered internal defines!
+        // Skip leading docstring if followed by more body expressions (Guile 1.8 lambda docstring).
+        std::vector<SCM> lead_defines;
+        size_t idx = 0;
+        SCM leading_doc = SCM_UNDEFINED;
+        if (queue.size() >= 2 && is_string(queue[0])) {
+            leading_doc = queue[0];
+            idx = 1;
+        }
+        while (idx < queue.size() && ok) {
+            SCM form = expand_leading_head(queue[idx]);
+            if (!ok) return body;
+            if (is_pair(form) && resolve_unshadowed_bsyn(car(form)) == BSyn::Define) {
+                SCM rest = cdr(form);
+                if (is_pair(rest)) {
+                    SCM t = car(rest);
+                    while (is_pair(t)) t = car(t);
+                    if (is_symbol(t)) def_names.push_back(t);
+                }
+                lead_defines.push_back(form);
+                ++idx;
+            } else if (is_pair(form) && resolve_unshadowed_bsyn(car(form)) == BSyn::Begin) {
+                SCM sub = cdr(form);
+                if (sub.is_null()) {
+                    changed = true;
+                    ++idx;
+                    continue;
+                }
+                std::vector<SCM> spliced;
+                while (is_pair(sub)) { spliced.push_back(car(sub)); sub = cdr(sub); }
+                if (!sub.is_null()) {
+                    queue[idx] = form;
+                    break;
+                }
+                SCM first_sub = expand_leading_head(spliced[0]);
+                if (!ok) return body;
+                if (is_pair(first_sub) &&
+                    (resolve_unshadowed_bsyn(car(first_sub)) == BSyn::Define ||
+                     resolve_unshadowed_bsyn(car(first_sub)) == BSyn::Begin)) {
+                    spliced[0] = first_sub;
+                    queue.erase(queue.begin() + static_cast<ptrdiff_t>(idx));
+                    queue.insert(queue.begin() + static_cast<ptrdiff_t>(idx), spliced.begin(), spliced.end());
+                    changed = true;
+                    continue;
+                }
+                spliced[0] = first_sub;
+                SCM rebuilt = SCM_EOL;
+                for (size_t i = spliced.size(); i > 0; --i) rebuilt = vm().cons(spliced[i - 1], rebuilt);
+                queue[idx] = vm().cons(car(form), rebuilt);
+                break;
+            } else {
+                queue[idx] = form;
+                break;
+            }
+        }
+        if (!ok) return body;
+
+        // Phase 2: Push all discovered internal define names into `bound`, then recursively expand
+        // each leading define's RHS/body and all remaining body expressions under full letrec shadowing!
+        size_t saved = bound.size();
+        for (SCM nm : def_names) bound.push_back(nm);
+
+        std::vector<SCM> out_forms;
+        out_forms.reserve((leading_doc.is_undefined() ? 0 : 1) + lead_defines.size() + (queue.size() - idx));
+        if (!leading_doc.is_undefined()) out_forms.push_back(leading_doc);
+
+        for (SCM e : lead_defines) {
+            SCM ne = e;
+            SCM args = cdr(e);
+            if (is_pair(args)) {
+                SCM target = car(args);
+                SCM dbody = cdr(args);
+                if (is_pair(target)) {
+                    size_t s2 = bound.size();
+                    SCM t = target;
+                    while (is_pair(t)) { push_formals(cdr(t)); t = car(t); }
+                    if (is_symbol(t)) bound.push_back(t);
+                    SCM ndbody = expand_body(dbody, depth + 1);
+                    bound.resize(s2);
+                    if (!ok) { bound.resize(saved); return body; }
+                    if (ndbody != dbody) { ne = vm().cons(car(e), vm().cons(target, ndbody)); changed = true; }
+                } else if (is_symbol(target)) {
+                    SCM ndbody = expand_list(dbody, depth + 1);
+                    if (!ok) { bound.resize(saved); return body; }
+                    if (ndbody != dbody) { ne = vm().cons(car(e), vm().cons(target, ndbody)); changed = true; }
+                }
+            }
+            out_forms.push_back(ne);
+        }
+
+        for (size_t k = idx; k < queue.size(); ++k) {
+            SCM e = queue[k];
+            SCM ne = expand_expr(e, depth);
+            if (!ok) { bound.resize(saved); return body; }
+            if (ne != e) changed = true;
+            out_forms.push_back(ne);
+        }
+
+        bound.resize(saved);
+        if (!changed) return body;
+        SCM res = SCM_EOL;
+        for (size_t i = out_forms.size(); i > 0; --i) {
+            res = vm().cons(out_forms[i - 1], res);
+        }
+        return res;
+    }
+
     SCM expand_qq(SCM x, int qq_depth, int depth) {
         if (!is_pair(x) || !ok) return x;
         if (depth > 64) { ok = false; return x; }
         auto& v = vm();
         SCM a = car(x);
         SCM d = cdr(x);
-        if (a == v.sym_quasiquote) {
+        if (a == v.sym_quasiquote && !is_bound(a)) {
             SCM nd = expand_qq(d, qq_depth + 1, depth + 1);
             return (nd == d) ? x : v.cons(a, nd);
         }
-        if (a == v.sym_unquote || a == v.sym_unquote_splicing) {
+        if ((a == v.sym_unquote || a == v.sym_unquote_splicing) && !is_bound(a)) {
             if (qq_depth == 1) {
                 if (is_pair(d) && cdr(d).is_null()) {
                     SCM ne = expand_expr(car(d), depth + 1);
@@ -3564,6 +4424,11 @@ struct MemoMacroExpander {
         if (is_macro(mac_val)) {
             auto* mac = as_obj<MacroObj>(mac_val);
             if (mac->kind == MacroKind::MemoizingMacro) {
+                if (!bound.empty() || in_conditional) {
+                    // User memoizing macro inside lexical scope or untaken conditional branch: defer to CEK!
+                    ok = false;
+                    return expr;
+                }
                 --budget;
                 SCM expanded = SCM_BOOL_F;
                 try {
@@ -3597,9 +4462,12 @@ struct MemoMacroExpander {
                 SCM formals = car(args);
                 SCM body = cdr(args);
                 size_t saved = bound.size();
+                bool prev_cond = in_conditional;
+                in_conditional = true;
                 push_formals(formals);
-                SCM nbody = expand_list(body, depth + 1);
+                SCM nbody = expand_body(body, depth + 1);
                 bound.resize(saved);
+                in_conditional = prev_cond;
                 return (nbody == body) ? expr : vm().cons(op, vm().cons(formals, nbody));
             }
             case BSyn::Let: {
@@ -3649,7 +4517,7 @@ struct MemoMacroExpander {
                 SCM nbindings = b_changed ? nb_head : bindings;
                 if (is_symbol(loop_sym)) bound.push_back(loop_sym);
                 for (SCM s : new_vars) bound.push_back(s);
-                SCM nbody = expand_list(body, depth + 1);
+                SCM nbody = expand_body(body, depth + 1);
                 bound.resize(saved);
                 if (!b_changed && nbody == body) return expr;
                 if (is_symbol(loop_sym)) return vm().cons(op, vm().cons(loop_sym, vm().cons(nbindings, nbody)));
@@ -3690,7 +4558,7 @@ struct MemoMacroExpander {
                     b = cdr(b);
                 }
                 SCM nbindings = b_changed ? nb_head : bindings;
-                SCM nbody = expand_list(body, depth + 1);
+                SCM nbody = expand_body(body, depth + 1);
                 bound.resize(saved);
                 if (!b_changed && nbody == body) return expr;
                 return vm().cons(op, vm().cons(nbindings, nbody));
@@ -3734,7 +4602,7 @@ struct MemoMacroExpander {
                     b = cdr(b);
                 }
                 SCM nbindings = b_changed ? nb_head : bindings;
-                SCM nbody = expand_list(body, depth + 1);
+                SCM nbody = expand_body(body, depth + 1);
                 bound.resize(saved);
                 if (!b_changed && nbody == body) return expr;
                 return vm().cons(op, vm().cons(nbindings, nbody));
@@ -3743,14 +4611,18 @@ struct MemoMacroExpander {
                 SCM head = SCM_EOL, tail = SCM_EOL;
                 bool changed = false;
                 SCM cur = args;
+                bool first_clause = true;
+                bool prev_cond = in_conditional;
                 while (is_pair(cur)) {
                     SCM cl = car(cur);
                     SCM ncl = cl;
                     if (is_pair(cl)) {
                         SCM t = car(cl);
                         SCM cb = cdr(cl);
+                        if (!first_clause) in_conditional = true;
                         SCM nt = (t == vm().sym_else && !is_bound(t)) ? t : expand_expr(t, depth + 1);
-                        if (!ok) return expr;
+                        if (!ok) { in_conditional = prev_cond; return expr; }
+                        in_conditional = true;
                         SCM ncb = cb;
                         if (is_pair(cb) && car(cb) == vm().sym_arrow && !is_bound(vm().sym_arrow) && is_pair(cdr(cb))) {
                             SCM nr = expand_list(cdr(cb), depth + 1);
@@ -3758,9 +4630,10 @@ struct MemoMacroExpander {
                         } else {
                             ncb = expand_list(cb, depth + 1);
                         }
-                        if (!ok) return expr;
+                        if (!ok) { in_conditional = prev_cond; return expr; }
                         if (nt != t || ncb != cb) ncl = vm().cons(nt, ncb);
                     }
+                    first_clause = false;
                     if (!changed && ncl != cl) {
                         changed = true;
                         SCM p = args;
@@ -3778,6 +4651,7 @@ struct MemoMacroExpander {
                     }
                     cur = cdr(cur);
                 }
+                in_conditional = prev_cond;
                 return changed ? vm().cons(op, head) : expr;
             }
             case BSyn::Case: {
@@ -3786,6 +4660,8 @@ struct MemoMacroExpander {
                 SCM clauses = cdr(args);
                 SCM nkey = expand_expr(key, depth + 1);
                 if (!ok) return expr;
+                bool prev_cond = in_conditional;
+                in_conditional = true;
                 SCM head = SCM_EOL, tail = SCM_EOL;
                 bool changed = false;
                 SCM cur = clauses;
@@ -3794,7 +4670,7 @@ struct MemoMacroExpander {
                     SCM ncl = cl;
                     if (is_pair(cl)) {
                         SCM ncb = expand_list(cdr(cl), depth + 1);
-                        if (!ok) return expr;
+                        if (!ok) { in_conditional = prev_cond; return expr; }
                         if (ncb != cdr(cl)) ncl = vm().cons(car(cl), ncb);
                     }
                     if (!changed && ncl != cl) {
@@ -3814,6 +4690,7 @@ struct MemoMacroExpander {
                     }
                     cur = cdr(cur);
                 }
+                in_conditional = prev_cond;
                 if (!changed && nkey == key) return expr;
                 return vm().cons(op, vm().cons(nkey, changed ? head : clauses));
             }
@@ -3872,7 +4749,7 @@ struct MemoMacroExpander {
                 }
                 for (SCM nm : names) bound.push_back(nm);
                 SCM ntest = expand_list(test_clause, depth + 1);
-                SCM nbody = expand_list(body, depth + 1);
+                SCM nbody = expand_body(body, depth + 1);
                 bound.resize(saved);
                 if (!ok) return expr;
                 if (!v_changed && ntest == test_clause && nbody == body) return expr;
@@ -3881,9 +4758,43 @@ struct MemoMacroExpander {
             case BSyn::SetX: {
                 if (!is_pair(args) || !is_pair(cdr(args))) return expr;
                 SCM target = car(args);
+                if (is_pair(target)) {
+                    SCM th = car(target);
+                    if (is_macro(th)) { ok = false; return expr; }
+                    if (is_symbol(th) && !is_bound(th)) {
+                        SCM tv = vm().sym2var(th, eval_clo, false);
+                        if (is_variable(tv) && is_macro(as_obj<VariableObj>(tv)->value)) {
+                            ok = false;
+                            return expr;
+                        }
+                    }
+                }
                 SCM nrest = expand_list(cdr(args), depth + 1);
                 if (!ok) return expr;
                 return (nrest == cdr(args)) ? expr : vm().cons(op, vm().cons(target, nrest));
+            }
+            case BSyn::If:
+            case BSyn::And:
+            case BSyn::Or: {
+                if (!is_pair(args)) return expr;
+                SCM first_a = car(args);
+                SCM rest_a = cdr(args);
+                SCM nfirst = expand_expr(first_a, depth + 1);
+                if (!ok) return expr;
+                bool prev_cond = in_conditional;
+                in_conditional = true;
+                SCM nrest = expand_list(rest_a, depth + 1);
+                in_conditional = prev_cond;
+                if (!ok) return expr;
+                if (nfirst == first_a && nrest == rest_a) return expr;
+                return vm().cons(op, vm().cons(nfirst, nrest));
+            }
+            case BSyn::Delay: {
+                bool prev_cond = in_conditional;
+                in_conditional = true;
+                SCM nargs = expand_list(args, depth + 1);
+                in_conditional = prev_cond;
+                return (nargs == args) ? expr : vm().cons(op, nargs);
             }
             case BSyn::Define: {
                 if (!is_pair(args)) return expr;
@@ -3897,7 +4808,7 @@ struct MemoMacroExpander {
                         t = car(t);
                     }
                     if (is_symbol(t)) bound.push_back(t);
-                    SCM ndbody = expand_list(dbody, depth + 1);
+                    SCM ndbody = expand_body(dbody, depth + 1);
                     bound.resize(saved);
                     if (!ok) return expr;
                     return (ndbody == dbody) ? expr : vm().cons(op, vm().cons(target, ndbody));
@@ -3944,7 +4855,7 @@ bool bytecode_compile_closure(ClosureObj* cl) {
             exp.push_formals(car(frame));
             ee = cdr(ee);
         }
-        expanded_body = exp.expand_list(cl->body, 0);
+        expanded_body = exp.expand_body(cl->body, 0);
         if (!exp.ok) {
             return false; // cl->bytecode stays SCM_BOOL_T -> CEK fallback
         }
@@ -3981,8 +4892,13 @@ bool bytecode_compile_closure(ClosureObj* cl) {
         return false;
     }
 
+    if (cl->source_body.is_undefined()) {
+        // If compile_body desugared internal defines into a clean printable letrec in bc->source_body,
+        // keep it; otherwise bc->source_body already equals cl->body.
+    } else {
+        bc->source_body = cl->source_body;
+    }
     cl->bytecode = SCM::from_obj(bc);
-    cl->body = bc->source_body;
     if (bc->num_upvals > 0) {
         if (bc->num_upvals <= ClosureObj::INLINE_UPVAL_CAP) {
             cl->inline_upval_cnt = static_cast<uint8_t>(bc->num_upvals);
@@ -4026,6 +4942,7 @@ SCM bytecode_resume_continuation(ContinuationObj* k, SCM ret_val) {
 
 void bytecode_mark_roots(std::function<void(SCM)>& mark) {
     auto& eng = bc_engine();
+    mark(eng.active_cl);
     mark(eng.foreach1_helper);
     mark(eng.map1_helper);
     mark(eng.dynwind_helper);
@@ -4036,6 +4953,27 @@ void bytecode_mark_roots(std::function<void(SCM)>& mark) {
         mark(eng.frames[i].closure);
         mark(eng.frames[i].bytecode);
     }
+}
+
+void bytecode_scan_roots(void (*fn)(SCM, void*), void* ud) noexcept {
+    auto& eng = bc_engine();
+    fn(eng.active_cl, ud);
+    for (size_t i = 0; i < eng.active_sp; ++i) {
+        fn(eng.stack[i], ud);
+    }
+    for (size_t i = 0; i < eng.active_fp; ++i) {
+        fn(eng.frames[i].closure, ud);
+    }
+}
+
+void bytecode_reset_engine() noexcept {
+    auto& eng = bc_engine();
+    eng.active_sp = 0;
+    eng.active_fp = 0;
+    eng.active_cl = SCM_BOOL_F;
+    eng.foreach1_helper = SCM_BOOL_F;
+    eng.map1_helper = SCM_BOOL_F;
+    eng.dynwind_helper = SCM_BOOL_F;
 }
 
 } // namespace guile

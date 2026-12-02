@@ -6,8 +6,22 @@ namespace guile {
 
 namespace {
 
-void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) {
-    if (depth > 4000) {
+bool active_contains(const std::vector<uint64_t>& active, uint64_t bits) {
+    for (uint64_t b : active) {
+        if (b == bits) return true;
+    }
+    return false;
+}
+
+struct ActiveGuard {
+    std::vector<uint64_t>& v;
+    size_t saved;
+    ActiveGuard(std::vector<uint64_t>& vec) : v(vec), saved(vec.size()) {}
+    ~ActiveGuard() { v.resize(saved); }
+};
+
+void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth, std::vector<uint64_t>& active) {
+    if (depth > 1000) {
         port_puts(p, "...");
         return;
     }
@@ -50,28 +64,32 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
     Obj* o = obj.to_obj();
     switch (o->tag) {
     case ObjTag::Pair: {
+        if (active_contains(active, obj.bits)) {
+            port_puts(p, "#0#");
+            break;
+        }
+        ActiveGuard guard(active);
         port_putc(p, '(');
         SCM cur = obj;
-        SCM slow = obj;
         bool first = true;
         bool cyclic = false;
         int len = 0;
         while (is_pair(cur)) {
-            if (!first) port_putc(p, ' ');
-            first = false;
-            if (++len > 1000000) { port_puts(p, "..."); cyclic = true; break; }
-            print_obj(car(cur), port_scm, p, display_mode, depth + 1);
-            cur = cdr(cur);
-            if ((len & 1) == 0 && is_pair(slow)) slow = cdr(slow);
-            if (len > 1 && cur == slow && is_pair(cur)) {
+            if (!first && active_contains(active, cur.bits)) {
                 port_puts(p, " . #0#");
                 cyclic = true;
                 break;
             }
+            active.push_back(cur.bits);
+            if (!first) port_putc(p, ' ');
+            first = false;
+            if (++len > 1000000) { port_puts(p, "..."); cyclic = true; break; }
+            print_obj(car(cur), port_scm, p, display_mode, depth + 1, active);
+            cur = cdr(cur);
         }
         if (!cur.is_null() && !cyclic) {
             port_puts(p, " . ");
-            print_obj(cur, port_scm, p, display_mode, depth + 1);
+            print_obj(cur, port_scm, p, display_mode, depth + 1, active);
         }
         port_putc(p, ')');
         break;
@@ -82,7 +100,7 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
             port_puts(p, sym->name);
         } else {
             // Check if symbol needs #{...}# escaping
-            bool needs_escape = sym->name.empty();
+            bool needs_escape = sym->name.empty() || sym->name == "." || sym->name[0] == '#';
             for (unsigned char c : sym->name) {
                 if (c <= 32 || c == '(' || c == ')' || c == '"' || c == ';' || c == '\\' || c == '\'' || c == '`' || c == ',') {
                     needs_escape = true;
@@ -128,7 +146,7 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
                 } else if (c == '\t') {
                     port_puts(p, "\\t");
                 } else if (c == '\0') {
-                    port_puts(p, "\\0");
+                    port_puts(p, "\\000");
                 } else {
                     port_putc(p, static_cast<char>(c));
                 }
@@ -138,21 +156,33 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
         break;
     }
     case ObjTag::Vector: {
+        if (active_contains(active, obj.bits)) {
+            port_puts(p, "#0#");
+            break;
+        }
+        ActiveGuard guard(active);
+        active.push_back(obj.bits);
         auto* v = static_cast<VectorObj*>(o);
         port_puts(p, "#(");
         for (size_t i = 0; i < v->elts.size(); ++i) {
             if (i > 0) port_putc(p, ' ');
-            print_obj(v->elts[i], port_scm, p, display_mode, depth + 1);
+            print_obj(v->elts[i], port_scm, p, display_mode, depth + 1, active);
         }
         port_putc(p, ')');
         break;
     }
     case ObjTag::WeakVector: {
+        if (active_contains(active, obj.bits)) {
+            port_puts(p, "#0#");
+            break;
+        }
+        ActiveGuard guard(active);
+        active.push_back(obj.bits);
         auto* v = static_cast<WeakVectorObj*>(o);
         port_puts(p, "#w(");
         for (size_t i = 0; i < v->elts.size(); ++i) {
             if (i > 0) port_putc(p, ' ');
-            print_obj(v->elts[i], port_scm, p, display_mode, depth + 1);
+            print_obj(v->elts[i], port_scm, p, display_mode, depth + 1, active);
         }
         port_putc(p, ')');
         break;
@@ -175,10 +205,10 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
         port_puts(p, "#<procedure ");
         SCM nm = vm().procedure_property(obj, vm().sym_name);
         if (nm.is_true()) {
-            print_obj(nm, port_scm, p, true, depth + 1);
+            print_obj(nm, port_scm, p, true, depth + 1, active);
             port_putc(p, ' ');
         }
-        print_obj(c->formals, port_scm, p, false, depth + 1);
+        print_obj(c->get_formals(), port_scm, p, false, depth + 1, active);
         port_putc(p, '>');
         break;
     }
@@ -191,7 +221,7 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
         else port_puts(p, "builtin-macro!");
         if (m->name.is_true()) {
             port_putc(p, ' ');
-            print_obj(m->name, port_scm, p, true, depth + 1);
+            print_obj(m->name, port_scm, p, true, depth + 1, active);
         }
         port_putc(p, '>');
         break;
@@ -203,7 +233,7 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
         std::snprintf(buf, sizeof(buf), "%lx", static_cast<unsigned long>(obj.bits));
         port_puts(p, buf);
         port_puts(p, " value: ");
-        print_obj(v->value, port_scm, p, false, depth + 1);
+        print_obj(v->value, port_scm, p, false, depth + 1, active);
         port_putc(p, '>');
         break;
     }
@@ -244,7 +274,7 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
             }
             SCM name = struct_vtable_name(vt);
             port_puts(p, "#<");
-            if (name.is_true()) print_obj(name, port_scm, p, true, depth + 1);
+            if (name.is_true()) print_obj(name, port_scm, p, true, depth + 1, active);
             else port_puts(p, "struct");
             char buf[64];
             std::snprintf(buf, sizeof(buf), " %lx:%lx>", static_cast<unsigned long>(vt.bits), static_cast<unsigned long>(obj.bits));
@@ -267,12 +297,18 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
         port_putc(p, '(');
         for (size_t i = 0; i < uv->length; ++i) {
             if (i > 0) port_putc(p, ' ');
-            print_obj(uniform_vector_ref(uv, i), port_scm, p, display_mode, depth + 1);
+            print_obj(uniform_vector_ref(uv, i), port_scm, p, display_mode, depth + 1, active);
         }
         port_putc(p, ')');
         break;
     }
     case ObjTag::Array: {
+        if (active_contains(active, obj.bits)) {
+            port_puts(p, "#0#");
+            break;
+        }
+        ActiveGuard guard(active);
+        active.push_back(obj.bits);
         auto* ar = static_cast<ArrayObj*>(o);
         port_putc(p, '#');
         port_puts(p, std::to_string(ar->dims.size()));
@@ -283,10 +319,35 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
         } else if (is_string(ar->base_vec)) {
             port_putc(p, 'a');
         }
+        bool any_non_zero_lbnd = false;
+        bool any_empty = false;
+        for (const auto& d : ar->dims) {
+            if (d.lbnd != 0) any_non_zero_lbnd = true;
+            if (d.ubnd < d.lbnd) any_empty = true;
+        }
+        if (any_non_zero_lbnd || any_empty) {
+            for (const auto& d : ar->dims) {
+                if (any_non_zero_lbnd) {
+                    port_putc(p, '@');
+                    port_puts(p, std::to_string(d.lbnd));
+                }
+                if (any_empty) {
+                    int64_t len = (d.ubnd < d.lbnd) ? 0 : (d.ubnd - d.lbnd + 1);
+                    port_putc(p, ':');
+                    port_puts(p, std::to_string(len));
+                }
+            }
+        }
         SCM var = vm().lookup("array->list");
         if (is_variable(var) && !as_obj<VariableObj>(var)->value.is_undefined()) {
             SCM lst = vm().call1(as_obj<VariableObj>(var)->value, obj);
-            print_obj(lst, port_scm, p, display_mode, depth + 1);
+            if (ar->dims.empty()) {
+                port_putc(p, '(');
+                print_obj(lst, port_scm, p, display_mode, depth + 1, active);
+                port_putc(p, ')');
+            } else {
+                print_obj(lst, port_scm, p, display_mode, depth + 1, active);
+            }
         } else {
             port_puts(p, "(...)");
         }
@@ -314,7 +375,7 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
     case ObjTag::Values: {
         auto* vl = static_cast<ValuesObj*>(o);
         port_puts(p, "#<values ");
-        print_obj(vl->values, port_scm, p, false, depth + 1);
+        print_obj(vl->values, port_scm, p, false, depth + 1, active);
         port_putc(p, '>');
         break;
     }
@@ -382,7 +443,8 @@ void print_obj(SCM obj, SCM port_scm, PortObj* p, bool display_mode, int depth) 
 
 void VM::write_to_port(SCM obj, SCM port, bool display_mode) {
     if (!is_port(port)) wrong_type_arg(display_mode ? "display" : "write", 2, port, "output port");
-    print_obj(obj, port, as_obj<PortObj>(port), display_mode, 0);
+    std::vector<uint64_t> active;
+    print_obj(obj, port, as_obj<PortObj>(port), display_mode, 0, active);
 }
 
 std::string VM::write_to_string(SCM obj, bool display_mode) {
@@ -434,6 +496,9 @@ void VM::init_print() {
             else if (scm_eqv(k, kw_width)) width = static_cast<int>(scm_to_int64(v, "truncated-print", 2));
             else if (scm_eqv(k, kw_display)) disp = v.is_true();
             rest = cdr(cdr(rest));
+        }
+        if (!is_port(port) || !as_obj<PortObj>(port)->is_output) {
+            wrong_type_arg("truncated-print", 2, port, "output port");
         }
         std::string s = write_to_string(a[0], disp);
         if (width > 3 && static_cast<int>(s.size()) > width) {

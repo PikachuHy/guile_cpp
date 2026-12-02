@@ -98,6 +98,11 @@ enum Op : uint8_t {
     OP_CLEAR_LOCALS,    // A = start_slot, B = count
     OP_DYNWIND_PUSH,    // internal helper op for dynamic-wind
     OP_DYNWIND_POP,     // internal helper op for dynamic-wind
+    // Shadow-proof primitive syntax ops (for quasiquote / case; never dispatch to user globals)
+    OP_PRIM_CONS,       // pop d, pop a; push cons(a, d)
+    OP_PRIM_APPEND2,    // pop tail, pop spliced; push scm_append2(spliced, tail)
+    OP_PRIM_EQ,         // pop b, pop a; push (a == b)
+    OP_PRIM_MEMV,       // pop datums, pop key; push bool (scm_memv(key, datums).is_true())
     OP_NUM_OPS
 };
 

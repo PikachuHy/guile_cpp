@@ -1,0 +1,27 @@
+(use-modules (ice-9 rw))
+(define (observe thunk)
+  (write (catch #t thunk (lambda (key . args) key))) (newline))
+
+(let ((ends (pipe)) (buf (make-string 4 #\_)))
+  (display "ab" (cdr ends))
+  (close-port (cdr ends))
+  (observe (lambda () (read-string!/partial buf (fileno (car ends)) 1 3)))
+  (write buf) (newline)
+  (close-port (car ends)))
+
+;; GNU accepts descriptors and file ports. String ports have no descriptor.
+(let ((in (open-input-string "a")) (out (open-output-string)))
+  (observe (lambda () (read-string!/partial (make-string 1) in)))
+  (observe (lambda () (write-string/partial "b" out)))
+  (close-port in)
+  (close-port out))
+
+(let ((ends (pipe)))
+  (observe (lambda () (write-string/partial "0123" (fileno (cdr ends)) 1 3)))
+  (close-port (cdr ends))
+  (write (let loop ((chars '()))
+           (let ((c (read-char (car ends))))
+             (if (eof-object? c) (list->string (reverse chars))
+                 (loop (cons c chars))))))
+  (newline)
+  (close-port (car ends)))

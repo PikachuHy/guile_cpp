@@ -2,10 +2,14 @@
 
 #include "guile_cpp/scm.hpp"
 #include <algorithm>
+#include <array>
+#include <csignal>
+#include <signal.h>
 #include <new>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <functional>
@@ -13,14 +17,62 @@
 namespace guile {
 
 class VM;
+extern volatile sig_atomic_t g_any_sig_pending;
 
 // ============================================================================
-// Garbage Collector / Heap (Slab Pools + Mark-Sweep)
+// Unified Generational Garbage Collector / Heap
+//   - BumpArena: 64 KB aligned bump blocks shared by Bytecode, C++, & ARM64 JIT
+//     (PairObj, RealObj, CompactClosure) with fast Minor GC + Immix hole recycling
+//   - SlabPools + linked list head_ for other objects, unified under Major GC
 // ============================================================================
 
-inline constexpr uint8_t OBJ_FLAG_FREE = 0x80;
-inline constexpr uint8_t OBJ_FLAG_JIT_CLOSURE = 0x02;
-inline constexpr uint8_t OBJ_FLAG_JIT_NURSERY = 0x04;
+struct alignas(64) BumpBlock {
+    static constexpr size_t BLOCK_SIZE    = 131072;         // 128 KB, 128 KB-aligned
+    static constexpr size_t BLOCK_MASK    = ~(BLOCK_SIZE - 1);
+    static constexpr size_t DATA_OFFSET   = 64;             // 1 cache-line header
+    static constexpr size_t MIN_HOLE_SIZE = 256;            // Minimum recyclable hole
+
+    static constexpr uint8_t GEN_YOUNG = 0;
+    static constexpr uint8_t GEN_OLD   = 1;
+    static constexpr uint8_t GEN_FREE  = 2;
+
+    BumpBlock* next = nullptr;
+    uint8_t*   cursor = nullptr;     // high-water mark of valid object/skip stream
+    uint32_t   live_objs = 0;        // marked live objects during current GC
+    uint32_t   live_bytes = 0;       // live bytes after last Major GC sweep
+    uint8_t    gen = GEN_FREE;
+    uint8_t    has_holes = 0;        // 1 if swept OLD block has recyclable Skip holes
+    uint8_t    age = 0;              // minor GC survival count before tenuring to GEN_OLD
+    uint8_t    has_jit_fast = 0;     // 1 if block may contain OBJ_FLAG_JIT_FAST CompactClosures
+    uint8_t    pad_[4] = {};
+
+    static inline BumpBlock* from_ptr(const void* p) noexcept {
+        return reinterpret_cast<BumpBlock*>(reinterpret_cast<uintptr_t>(p) & BLOCK_MASK);
+    }
+    inline uint8_t* data_start() noexcept {
+        return reinterpret_cast<uint8_t*>(this) + DATA_OFFSET;
+    }
+    inline uint8_t* data_end() noexcept {
+        return reinterpret_cast<uint8_t*>(this) + BLOCK_SIZE;
+    }
+};
+
+static_assert(sizeof(BumpBlock) == BumpBlock::DATA_OFFSET);
+
+struct BumpCursor {
+    uint8_t* ptr = nullptr;
+    uint8_t* end = nullptr;
+};
+
+static_assert(offsetof(BumpCursor, ptr) == 0);
+static_assert(offsetof(BumpCursor, end) == 8);
+
+struct JitGcFrame {
+    const uint64_t* saved_regs = nullptr; // 23 regs: x0..x15, x19..x25
+    uint32_t        live_mask = 0;
+    uintptr_t       caller_fp = 0;
+    uintptr_t       ext_fp = 0;
+};
 
 template <typename T, size_t SlabCount>
 class SlabPool {
@@ -156,58 +208,130 @@ struct GcRootSpan {
 
 class Heap {
 public:
+    static constexpr size_t YOUNG_BLOCK_LIMIT = 28; // 16 fresh (2 MB) + up to 12 aged survivor blocks
+
     Heap() = default;
     ~Heap();
 
     void set_stack_base(void* base) noexcept { stack_base_ = base; }
     void* stack_base() const noexcept { return stack_base_; }
 
+    BumpCursor* bump_cursor() noexcept { return &bump_; }
+    uint8_t alloc_gen() const noexcept { return alloc_gen_; }
+
+    // Unified fast-path bump allocator for CompactClosure (used by Bytecode VM & C++)
+    inline ClosureObj* alloc_compact_closure(SCM bc_scm, uint8_t arity_req, uint8_t nuv,
+                                             void* jit_code, bool jit_fast) {
+        size_t sz = ClosureObj::compact_size_for(nuv);
+        uint8_t* p = bump_.ptr;
+        if (static_cast<size_t>(bump_.end - p) >= sz) [[likely]] {
+            bump_.ptr = p + sz;
+            auto* cl = reinterpret_cast<ClosureObj*>(p);
+            cl->gc_next = reinterpret_cast<Obj*>(jit_code);
+            cl->tag = ObjTag::Closure;
+            cl->gc_mark = 0;
+            cl->flags = ClosureObj::make_compact_flags(arity_req, jit_fast);
+            cl->extra = ClosureObj::make_compact_extra(arity_req, nuv);
+            cl->bytecode = bc_scm;
+            if (jit_fast) {
+                if (cur_block_) cur_block_->has_jit_fast = 1;
+                any_jit_fast_closures_ = true;
+            }
+            return cl;
+        }
+        return alloc_compact_closure_slow(bc_scm, arity_req, nuv, jit_code, jit_fast);
+    }
+
     template <typename T, typename... Args>
     inline T* alloc(Args&&... args) {
-        if (gc_enabled_ && alloc_since_gc_ >= gc_threshold_) [[unlikely]] {
-            collect();
-        }
-        ++live_count_;
-        ++alloc_since_gc_;
-        ++total_allocated_;
         if constexpr (std::is_same_v<T, PairObj>) {
-            return pair_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, ContFrameObj>) {
-            return cont_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, ClosureObj>) {
-            return closure_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, VariableObj>) {
-            return var_pool_.alloc(std::forward<Args>(args)...);
+            uint8_t* p = bump_.ptr;
+            if (static_cast<size_t>(bump_.end - p) >= sizeof(PairObj)) [[likely]] {
+                bump_.ptr = p + sizeof(PairObj);
+                auto* pair = reinterpret_cast<PairObj*>(p);
+                new (pair) PairObj(std::forward<Args>(args)...);
+                pair->flags = OBJ_FLAG_BUMP;
+                return pair;
+            }
+            return alloc_pair_slow(std::forward<Args>(args)...);
         } else if constexpr (std::is_same_v<T, RealObj>) {
-            return real_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, FractionObj>) {
-            return frac_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, BignumObj>) {
-            return bignum_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, BoxObj>) {
-            return box_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, EvalClosureObj>) {
-            return eval_closure_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, DynWindObj>) {
-            return dynwind_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, ContinuationObj>) {
-            return continuation_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, StringObj>) {
-            return string_pool_.alloc(std::forward<Args>(args)...);
-        } else if constexpr (std::is_same_v<T, SymbolObj>) {
-            return symbol_pool_.alloc(std::forward<Args>(args)...);
+            uint8_t* p = bump_.ptr;
+            if (static_cast<size_t>(bump_.end - p) >= sizeof(RealObj)) [[likely]] {
+                bump_.ptr = p + sizeof(RealObj);
+                auto* real = reinterpret_cast<RealObj*>(p);
+                new (real) RealObj(std::forward<Args>(args)...);
+                real->flags = OBJ_FLAG_BUMP;
+                return real;
+            }
+            return alloc_real_slow(std::forward<Args>(args)...);
         } else {
-            T* obj = new T(std::forward<Args>(args)...);
-            obj->gc_next = head_;
-            head_ = obj;
-            if constexpr (std::is_same_v<T, WeakVectorObj> || std::is_same_v<T, EnvironmentObj>) {
-                weak_containers_.push_back(obj);
-            } else if constexpr (std::is_same_v<T, HashTableObj>) {
-                if (obj->weak != WeakKind::None) weak_containers_.push_back(obj);
-            } else if constexpr (std::is_same_v<T, GuardianObj>) {
-                guardians_.push_back(obj);
-            } else if constexpr (std::is_same_v<T, PortObj>) {
-                ports_.push_back(obj);
+            if (gc_enabled_ && !in_gc_ &&
+                (alloc_since_gc_ >= gc_threshold_ || external_bytes_since_gc_ >= external_gc_threshold_)) [[unlikely]] {
+                collect();
+            }
+            ++live_count_;
+            ++alloc_since_gc_;
+            ++total_allocated_;
+            T* obj = nullptr;
+            if constexpr (std::is_same_v<T, ContFrameObj>) {
+                obj = cont_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, ClosureObj>) {
+                obj = closure_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, VariableObj>) {
+                obj = var_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, FractionObj>) {
+                obj = frac_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, BignumObj>) {
+                obj = bignum_pool_.alloc(std::forward<Args>(args)...);
+                external_bytes_since_gc_ += obj->val.size() * sizeof(uint64_t);
+            } else if constexpr (std::is_same_v<T, BoxObj>) {
+                obj = box_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, EvalClosureObj>) {
+                obj = eval_closure_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, DynWindObj>) {
+                obj = dynwind_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, ContinuationObj>) {
+                obj = continuation_pool_.alloc(std::forward<Args>(args)...);
+            } else if constexpr (std::is_same_v<T, StringObj>) {
+                obj = string_pool_.alloc(std::forward<Args>(args)...);
+                if (obj->buf && obj->start == 0 && obj->len == obj->buf->data.size()) {
+                    external_bytes_since_gc_ += obj->buf->data.size();
+                }
+            } else if constexpr (std::is_same_v<T, SymbolObj>) {
+                obj = symbol_pool_.alloc(std::forward<Args>(args)...);
+            } else {
+                obj = new T(std::forward<Args>(args)...);
+                obj->gc_next = head_;
+                head_ = obj;
+                if constexpr (std::is_same_v<T, VectorObj>) {
+                    external_bytes_since_gc_ += obj->elts.size() * sizeof(SCM);
+                } else if constexpr (std::is_same_v<T, UniformVectorObj>) {
+                    external_bytes_since_gc_ += obj->bytes.size();
+                } else if constexpr (std::is_same_v<T, BitVectorObj>) {
+                    external_bytes_since_gc_ += obj->words.size() * sizeof(uint64_t);
+                } else if constexpr (std::is_same_v<T, WeakVectorObj>) {
+                    external_bytes_since_gc_ += obj->elts.size() * sizeof(SCM);
+                    weak_containers_.push_back(obj);
+                } else if constexpr (std::is_same_v<T, EnvironmentObj>) {
+                    weak_containers_.push_back(obj);
+                } else if constexpr (std::is_same_v<T, HashTableObj>) {
+                    if (obj->weak != WeakKind::None) weak_containers_.push_back(obj);
+                } else if constexpr (std::is_same_v<T, GuardianObj>) {
+                    guardians_.push_back(obj);
+                } else if constexpr (std::is_same_v<T, PortObj>) {
+                    ports_.push_back(obj);
+                }
+            }
+            // Auto-remember newly allocated old-gen containers while young generation is active!
+            if constexpr (!std::is_same_v<T, BignumObj> && !std::is_same_v<T, StringObj> &&
+                          !std::is_same_v<T, SymbolObj> && !std::is_same_v<T, ComplexObj> &&
+                          !std::is_same_v<T, RandomStateObj> && !std::is_same_v<T, RegexpObj> &&
+                          !std::is_same_v<T, DirObj> && !std::is_same_v<T, UniformVectorObj> &&
+                          !std::is_same_v<T, BitVectorObj> && !std::is_same_v<T, CharSetObj> &&
+                          !std::is_same_v<T, CondVarObj> && !std::is_same_v<T, DynamicLibObj>) {
+                if (alloc_gen_ == BumpBlock::GEN_YOUNG) {
+                    remember_obj(obj);
+                }
             }
             return obj;
         }
@@ -216,6 +340,44 @@ public:
     template <typename T, typename... Args>
     inline SCM alloc_scm(Args&&... args) {
         return SCM::from_obj(alloc<T>(std::forward<Args>(args)...));
+    }
+
+    // Generational write barrier (records OLD owner pointing to YOUNG bump object)
+    inline void remember_obj(Obj* owner) noexcept {
+        if (!owner || (owner->flags & OBJ_FLAG_REMEMBERED)) return;
+        if ((owner->flags & OBJ_FLAG_BUMP) && BumpBlock::from_ptr(owner)->gen == BumpBlock::GEN_YOUNG) return;
+        owner->flags |= OBJ_FLAG_REMEMBERED;
+        remembered_set_.push_back(owner);
+    }
+    inline void write_barrier(Obj* owner, SCM val) noexcept {
+        if (!val.is_heap()) return;
+        Obj* child = val.to_obj();
+        if ((child->flags & OBJ_FLAG_BUMP) &&
+            BumpBlock::from_ptr(child)->gen == BumpBlock::GEN_YOUNG) {
+            remember_obj(owner);
+        }
+    }
+
+    // Generation scope transitions (zero-copy O(1) tenuring at C++/subr boundaries)
+    uint8_t enter_young_alloc() noexcept;
+    void leave_young_alloc(uint8_t prev_gen) noexcept;
+    void tenure_young_blocks() noexcept;
+
+    // Unified slow-path refill called directly from ARM64 JIT trampoline!
+    void jit_bump_refill(uint8_t* cur_ptr, const uint64_t* saved_regs, uint32_t live_mask,
+                         uintptr_t caller_fp, uintptr_t ext_fp) noexcept;
+
+    // Invalidate OBJ_FLAG_JIT_FAST on all live CompactClosures after jit_epoch change
+    void invalidate_jit_closures() noexcept;
+    inline void mark_jit_fast_closure(Obj* cl) noexcept {
+        if (cl && (cl->flags & OBJ_FLAG_BUMP)) {
+            BumpBlock::from_ptr(cl)->has_jit_fast = 1;
+            any_jit_fast_closures_ = true;
+        }
+    }
+    inline void mark_cur_block_jit_fast() noexcept {
+        if (cur_block_) cur_block_->has_jit_fast = 1;
+        any_jit_fast_closures_ = true;
     }
 
     void add_root(SCM* slot);
@@ -231,12 +393,22 @@ public:
     }
 
     void collect();
+    void shutdown(VM* owner = nullptr);
     void set_enabled(bool e) noexcept { gc_enabled_ = e; }
     bool is_enabled() const noexcept { return gc_enabled_; }
 
-    size_t live_count() const noexcept { return live_count_; }
-    size_t total_allocated() const noexcept { return total_allocated_; }
+    size_t live_count() const noexcept {
+        size_t cur_used = (bump_.ptr && cur_hole_start_ && bump_.ptr > cur_hole_start_)
+                        ? static_cast<size_t>(bump_.ptr - cur_hole_start_) : 0;
+        return live_count_ + live_bump_objs_ + ((bump_bytes_since_gc_ + cur_used) >> 5);
+    }
+    size_t total_allocated() const noexcept {
+        size_t cur_used = (bump_.ptr && cur_hole_start_ && bump_.ptr > cur_hole_start_)
+                        ? static_cast<size_t>(bump_.ptr - cur_hole_start_) : 0;
+        return total_allocated_ + ((total_bump_bytes_ + cur_used) >> 5);
+    }
     size_t gc_times() const noexcept { return gc_times_; }
+    size_t minor_gc_times() const noexcept { return minor_gc_times_; }
     double gc_time_sec() const noexcept { return gc_time_sec_; }
     size_t gc_threshold() const noexcept { return gc_threshold_; }
     void set_min_gc_threshold(size_t n) noexcept {
@@ -247,7 +419,7 @@ public:
         if (gc_times_ == 0 && gc_threshold_ < n) gc_threshold_ = n;
     }
 
-    size_t pair_live() const noexcept { return pair_pool_.live(); }
+    void count_bump_live(size_t& pairs, size_t& closures, size_t& reals) noexcept;
     size_t closure_live() const noexcept { return closure_pool_.live(); }
     size_t var_live() const noexcept { return var_pool_.live(); }
     size_t eval_closure_live() const noexcept { return eval_closure_pool_.live(); }
@@ -261,6 +433,28 @@ public:
     std::function<void()> after_gc_callback;
 
 private:
+    PairObj* alloc_pair_slow(SCM a, SCM d);
+    RealObj* alloc_real_slow(double v);
+    ClosureObj* alloc_compact_closure_slow(SCM bc_scm, uint8_t arity_req, uint8_t nuv,
+                                           void* jit_code, bool jit_fast);
+    BumpBlock* allocate_new_bump_block() noexcept;
+    void free_all_bump_blocks() noexcept;
+    void flush_cur_block(bool keep_if_not_full = false) noexcept;
+    bool find_next_hole(BumpBlock* blk, uint8_t* start, size_t min_bytes,
+                        uint8_t*& out_lo, uint8_t*& out_hi) noexcept;
+    void bump_refill_slow(size_t need_bytes, const JitGcFrame* jit_frame) noexcept;
+
+    BumpBlock* find_bump_block(uintptr_t w) const noexcept;
+    bool blk_contains_exact_obj(BumpBlock* blk, uintptr_t w) const noexcept;
+
+    void collect_minor(const JitGcFrame* jit_frame) noexcept;
+    void collect_minor_impl(const JitGcFrame* jit_frame, const uintptr_t* scan_lo,
+                            const uintptr_t* regs_lo, const uintptr_t* regs_hi) noexcept;
+    void collect_major(const JitGcFrame* jit_frame);
+    void collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan_lo,
+                            const uintptr_t* regs_lo, const uintptr_t* regs_hi);
+    void sweep_bump_arena() noexcept;
+
     void mark_scm(SCM x, std::vector<Obj*>& worklist);
     void trace_obj(Obj* obj, std::vector<Obj*>& worklist);
     void drain_worklist(std::vector<Obj*>& worklist);
@@ -269,12 +463,36 @@ private:
     void sweep();
     static void destroy_obj(Obj* cur);
 
+    // Unified BumpArena state (bump_ accessed directly by JIT via bump_cursor()!)
+    BumpCursor bump_;
+    uint8_t* cur_hole_start_ = nullptr;
+    BumpBlock* cur_block_ = nullptr;
+    BumpBlock* young_blocks_ = nullptr;
+    BumpBlock* old_blocks_ = nullptr;
+    BumpBlock* recyclable_blocks_ = nullptr;
+    BumpBlock* free_blocks_ = nullptr;
+    size_t young_block_count_ = 0;
+    size_t old_block_count_ = 0;
+    size_t recyclable_block_count_ = 0;
+    size_t free_block_count_ = 0;
+    size_t major_block_threshold_ = 64; // 64 * 128 KB = 8 MB old bump blocks before Major GC
+    uint8_t alloc_gen_ = BumpBlock::GEN_OLD;
+
+    uintptr_t min_bump_addr_ = UINTPTR_MAX;
+    uintptr_t max_bump_addr_ = 0;
+    std::vector<uintptr_t> bump_block_bases_; // sorted 64KB-aligned bases of all allocated BumpBlocks
+    std::vector<Obj*> remembered_set_;        // OLD objects potentially referencing YOUNG bump objects
+    std::vector<Obj*> minor_worklist_;
+    std::vector<Obj*> minor_marked_;
+
+    size_t live_bump_objs_ = 0;
+    size_t bump_bytes_since_gc_ = 0;
+    size_t total_bump_bytes_ = 0;
+
     Obj* head_ = nullptr;
-    SlabPool<PairObj, 4096> pair_pool_;
     SlabPool<ContFrameObj, 2048> cont_pool_;
     SlabPool<ClosureObj, 1024> closure_pool_;
     SlabPool<VariableObj, 1024> var_pool_;
-    SlabPool<RealObj, 1024> real_pool_;
     SlabPool<FractionObj, 1024> frac_pool_;
     SlabPool<BignumObj, 1024> bignum_pool_;
     SlabPool<BoxObj, 2048> box_pool_;
@@ -295,13 +513,35 @@ private:
 
     size_t live_count_ = 0;
     size_t alloc_since_gc_ = 0;
+    size_t external_bytes_since_gc_ = 0;
+    size_t external_gc_threshold_ = 32ULL << 20; // 32 MB external payload budget before GC
     size_t total_allocated_ = 0;
     size_t min_gc_threshold_ = 262144;
     size_t gc_threshold_ = 262144;
     size_t gc_times_ = 0;
+    size_t minor_gc_times_ = 0;
     double gc_time_sec_ = 0.0;
     bool gc_enabled_ = true;
     bool in_gc_ = false;
+    bool any_jit_fast_closures_ = false;
+};
+
+struct YoungAllocScope {
+    Heap& heap;
+    uint8_t prev_gen;
+    explicit YoungAllocScope(Heap& h) noexcept : heap(h), prev_gen(h.enter_young_alloc()) {}
+    ~YoungAllocScope() noexcept { heap.leave_young_alloc(prev_gen); }
+};
+
+struct OldAllocScope {
+    Heap& heap;
+    uint8_t prev_gen;
+    explicit OldAllocScope(Heap& h) noexcept : heap(h), prev_gen(h.alloc_gen()) {
+        if (prev_gen == BumpBlock::GEN_YOUNG) heap.tenure_young_blocks();
+    }
+    ~OldAllocScope() noexcept {
+        if (prev_gen == BumpBlock::GEN_YOUNG) (void)heap.enter_young_alloc();
+    }
 };
 
 // RAII guard to root a std::vector<SCM> across GC
@@ -321,8 +561,11 @@ struct ScmRootVec {
     }
     void push_back(SCM x) {
         vec.push_back(x);
-        span.data = vec.data();
-        span.count = vec.size();
+        sync();
+    }
+    void clear() {
+        vec.clear();
+        sync();
     }
     void sync() {
         span.data = vec.data();
@@ -555,7 +798,16 @@ public:
     SCM cur_loadport_fluid = SCM_BOOL_F;
     SCM cur_reader_fluid = SCM_BOOL_F;
     SCM the_last_stack_fluid = SCM_BOOL_F;
+    SCM current_stack_id = SCM_BOOL_T;
+    SCM subr_with_stack_id = SCM_BOOL_F;
     SCM builtin_begin_macro = SCM_BOOL_F;
+    SCM builtin_quote_macro = SCM_BOOL_F;
+    SCM builtin_lambda_macro = SCM_BOOL_F;
+    SCM builtin_letrec_macro = SCM_BOOL_F;
+    SCM subr_setter = SCM_BOOL_F;
+    SCM prim_cons_subr = SCM_BOOL_F;
+    SCM prim_append2_subr = SCM_BOOL_F;
+    SCM prim_list_to_vector_subr = SCM_BOOL_F;
     SCM default_dynamic_state = SCM_BOOL_F;
     SCM current_dyn_state = SCM_BOOL_F;
     size_t next_fluid_id = 0;
@@ -563,8 +815,39 @@ public:
     // CEK active state (per active trampoline)
     SCM current_dynwind = SCM_EOL;
     SCM current_cont = SCM_EOL;
+    SCM debug_throw_cont = SCM_EOL;
     uint64_t next_dw_id = 1;
     int trampoline_depth = 0;
+
+    // Cached empty mutable string (per-VM, GC-rooted!)
+    SCM nullstr = SCM_BOOL_F;
+
+    // POSIX signal handlers & system async queue (per-VM ownership, GC-rooted!)
+    static constexpr size_t MAX_SIGNALS = 64;
+    struct PendingAsync {
+        SCM proc;
+        SCM arg;
+        bool has_arg;
+        uint64_t sig_gen = 0;
+    };
+    std::vector<SCM> sig_handlers;
+    uint64_t sig_handler_gen[MAX_SIGNALS]{};
+    uint64_t next_sig_gen = 1;
+    std::deque<PendingAsync> pending_asyncs;
+    std::vector<std::deque<PendingAsync>> active_async_batches;
+    SCM after_gc_async = SCM_BOOL_F;
+    int async_block_count = 0;
+    void restore_all_signals(bool clear_all_asyncs = true) noexcept;
+    void materialize_pending_signals();
+    void enqueue_system_async(SCM proc_or_async);
+    void enqueue_system_async_deferred(SCM proc_or_async) noexcept;
+    void deliver_pending_signals();
+    inline void check_pending_signals() {
+        if (async_block_count == 0 && (g_any_sig_pending || !pending_asyncs.empty())) [[unlikely]] {
+            deliver_pending_signals();
+        }
+    }
+    static VM* find_live_sig_owner(size_t sig, const VM* excluding) noexcept;
 
     // Tables & hooks
     SCM obj_props_table = SCM_BOOL_F;
@@ -765,14 +1048,53 @@ public:
     }
 
     inline void notify_var_mutated(VariableObj* var) noexcept {
-        if (var->flags & VAR_FLAG_FAST_ARITH)  fast_arith_ok = false;
-        if (var->flags & VAR_FLAG_FAST_CORE)   fast_core_ok = false;
-        if (var->flags & VAR_FLAG_FAST_CALLCC) fast_callcc_ok = false;
-        if (var->flags & VAR_FLAG_JIT_GUARD)   ++jit_epoch;
+        bool inv_jit = false;
+        if (var->extra & VAR_FLAG_FAST_ARITH) {
+            bool ok = true;
+            for (const auto& kv : fast_arith_orig_) {
+                if (kv.first->value != kv.second) { ok = false; break; }
+            }
+            if (fast_arith_ok != ok) { fast_arith_ok = ok; inv_jit = true; }
+            else if (!ok) inv_jit = true;
+        }
+        if (var->extra & VAR_FLAG_FAST_CORE) {
+            bool ok = true;
+            for (const auto& kv : fast_core_orig_) {
+                if (kv.first->value != kv.second) { ok = false; break; }
+            }
+            if (fast_core_ok != ok) { fast_core_ok = ok; inv_jit = true; }
+            else if (!ok) inv_jit = true;
+        }
+        if (var->extra & VAR_FLAG_FAST_CALLCC) {
+            bool ok = true;
+            for (const auto& kv : fast_callcc_orig_) {
+                if (kv.first->value != kv.second) { ok = false; break; }
+            }
+            fast_callcc_ok = ok;
+        }
+        if (var->extra & VAR_FLAG_JIT_GUARD) {
+            var->extra &= ~VAR_FLAG_JIT_GUARD;
+            inv_jit = true;
+        }
+        if (inv_jit) {
+            ++jit_epoch;
+            heap_.invalidate_jit_closures();
+        }
+    }
+
+    // Canonical VariableObj write: always enforces GC write barrier + JIT/fast-op invalidation!
+    inline void set_variable_value(VariableObj* var, SCM val) noexcept {
+        if (var->value == val) return;
+        var->value = val;
+        heap_.write_barrier(var, val);
+        notify_var_mutated(var);
     }
 
     // Fast builtin VariableObj handles (populated after subsystem init)
     std::unordered_map<SCM, uint8_t> fast_builtin_vars; // VariableObj raw bits -> FastOp tag
+    std::vector<std::pair<VariableObj*, SCM>> fast_arith_orig_;
+    std::vector<std::pair<VariableObj*, SCM>> fast_core_orig_;
+    std::vector<std::pair<VariableObj*, SCM>> fast_callcc_orig_;
     std::unordered_map<SCM, SCM> goops_cmethod_closures; // cmethod -> ClosureObj (cleared on GC)
     void init_bytecode_builtins();
 
@@ -818,6 +1140,8 @@ public:
 
 private:
     Heap heap_;
+    VM* prev_vm_ = nullptr;
+    VM* next_vm_ = nullptr;
     bool initialized_ = false;
 };
 
@@ -876,6 +1200,7 @@ SCM scm_logand(SCM a, SCM b);
 SCM scm_logior(SCM a, SCM b);
 SCM scm_logxor(SCM a, SCM b);
 SCM scm_lognot(SCM a);
+bool scm_num_even_p(SCM x, const char* subr);
 
 // Lists (list.cpp)
 int64_t scm_ilength(SCM lst); // -1 if improper or circular
@@ -898,6 +1223,9 @@ inline int port_getc_fast(PortObj* p) {
             if (p->read_pos < p->read_buf.size()) [[likely]] {
                 int c = static_cast<unsigned char>(p->read_buf[p->read_pos++]);
                 if (c == '\n') { ++p->line; p->column = 0; }
+                else if (c == '\r') { p->column = 0; }
+                else if (c == '\a') {}
+                else if (c == '\b') { if (p->column > 0) --p->column; }
                 else if (c == '\t') { p->column = (p->column + 8) & ~7L; }
                 else { ++p->column; }
                 return c;
@@ -906,6 +1234,9 @@ inline int port_getc_fast(PortObj* p) {
             if (p->str_pos < p->str_buf.size()) [[likely]] {
                 int c = static_cast<unsigned char>(p->str_buf[p->str_pos++]);
                 if (c == '\n') { ++p->line; p->column = 0; }
+                else if (c == '\r') { p->column = 0; }
+                else if (c == '\a') {}
+                else if (c == '\b') { if (p->column > 0) --p->column; }
                 else if (c == '\t') { p->column = (p->column + 8) & ~7L; }
                 else { ++p->column; }
                 return c;
@@ -930,7 +1261,7 @@ inline int port_peekc_fast(PortObj* p) {
 }
 inline void port_ungetc_fast(PortObj* p, int c) {
     if (c == EOF || !p) return;
-    if (p->unread_buf.empty() && c != '\n' && c != '\t' && p->column > 0) [[likely]] {
+    if (p->unread_buf.empty() && c != '\n' && c != '\r' && c != '\a' && c != '\b' && c != '\t' && p->column > 0) [[likely]] {
         if (p->kind == PortKind::File && p->read_pos > 0 &&
             static_cast<unsigned char>(p->read_buf[p->read_pos - 1]) == static_cast<unsigned char>(c)) [[likely]] {
             --p->read_pos;
@@ -950,7 +1281,7 @@ void port_ungets(PortObj* p, std::string_view s);
 void port_putc(PortObj* p, char c);
 void port_puts(PortObj* p, std::string_view s);
 void port_flush(PortObj* p);
-void port_close(PortObj* p);
+bool port_close(PortObj* p);
 SCM make_file_port(int fd, std::string_view filename, std::string_view mode, bool owns_fd = true);
 SCM make_input_string_port(std::string s);
 SCM make_output_string_port();
@@ -968,11 +1299,12 @@ SCM make_vtable_vtable_impl(SCM extra_fields, size_t tail_len, SCM init_list);
 SCM struct_vtable_name(SCM vt);
 void set_struct_vtable_name(SCM vt, SCM name);
 SCM struct_create_handle(SCM vt);
-bool struct_equal(SCM a, SCM b);
+bool scm_equal_rec(SCM a, SCM b, int depth);
+bool struct_equal(SCM a, SCM b, int depth = 0);
 
 // Arrays & Uniform Vectors (arrays.cpp)
 bool is_any_array(SCM x);
-bool array_equal(SCM a, SCM b);
+bool array_equal(SCM a, SCM b, int depth = 0);
 SCM uniform_vector_ref(UniformVectorObj* uv, size_t i);
 void uniform_vector_set(UniformVectorObj* uv, size_t i, SCM val);
 const char* uniform_type_tag(UniformType ut);
@@ -987,7 +1319,10 @@ SCM make_shared_substring(SCM str, size_t start, size_t end, bool read_only = fa
 
 // GOOPS (goops.cpp)
 SCM goops_class_of(SCM obj);
+SCM goops_resolve_generic(SCM gf, const SCM* args, size_t nargs, bool& is_closure_out);
 SCM goops_apply_generic(SCM gf, const SCM* args, size_t nargs);
+SCM uniform_vector_ref(UniformVectorObj* uv, size_t i);
+void uniform_vector_set(UniformVectorObj* uv, size_t i, SCM val);
 
 // Eval/Stack helpers (eval.cpp)
 SCM build_stack_from_cont(SCM cont, SCM id = SCM_BOOL_F);
@@ -1001,6 +1336,10 @@ bool bytecode_compile_closure(ClosureObj* cl);
 SCM bytecode_run_closure(ClosureObj* cl, const SCM* args, size_t nargs);
 SCM bytecode_resume_continuation(ContinuationObj* k, SCM ret_val);
 void bytecode_mark_roots(std::function<void(SCM)>& mark);
+void bytecode_scan_roots(void (*fn)(SCM, void*), void* ud) noexcept;
+void bytecode_reset_engine() noexcept;
+void jit_reset_state() noexcept;
+void jit_forget_bytecode(BytecodeObj* bc) noexcept;
 
 // Native ARM64 JIT Compiler (jit_arm64.cpp)
 inline constexpr uint64_t JIT_BAILOUT = 1ULL;

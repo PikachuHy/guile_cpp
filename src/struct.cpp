@@ -264,8 +264,9 @@ void set_struct_vtable_name(SCM vt, SCM name) {
     set_car(cdr(h), name);
 }
 
-bool struct_equal(SCM a, SCM b) {
+bool struct_equal(SCM a, SCM b, int depth) {
     if (a == b) return true;
+    if (depth > 1000) return true;
     auto* sa = as_obj<StructObj>(a);
     auto* sb = as_obj<StructObj>(b);
     if (sa->vtable != sb->vtable) return false;
@@ -284,7 +285,7 @@ bool struct_equal(SCM a, SCM b) {
         } else if (ftype == 's') {
             continue; // self reference
         } else {
-            if (!scm_equal(SCM(sa->slots[i]), SCM(sb->slots[i]))) return false;
+            if (!scm_equal_rec(SCM(sa->slots[i]), SCM(sb->slots[i]), depth + 1)) return false;
         }
     }
     return true;

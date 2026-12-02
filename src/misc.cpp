@@ -93,34 +93,52 @@ void VM::init_misc() {
         return heap_.alloc_scm<AsyncObj>(a[0]);
     });
     define_proc("system-async", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        return heap_.alloc_scm<AsyncObj>(a[0]);
+        if (!is_procedure(a[0])) wrong_type_arg("system-async", 1, a[0], "procedure");
+        return a[0];
     });
     define_proc("async-mark", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_a<AsyncObj>(a[0], ObjTag::Async)) wrong_type_arg("async-mark", 1, a[0], "async");
         as_obj<AsyncObj>(a[0])->marked = true;
         return SCM_UNSPECIFIED;
     });
-    define_proc("system-async-mark", 1, 1, false, [](const SCM* a, size_t) -> SCM {
-        if (is_a<AsyncObj>(a[0], ObjTag::Async)) as_obj<AsyncObj>(a[0])->marked = true;
-        return SCM_UNSPECIFIED;
+    define_proc("system-async-mark", 1, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
+        if (nargs >= 2 && !a[1].is_undefined() && !a[1].is_false() && !is_a<ThreadObj>(a[1], ObjTag::Thread)) {
+            wrong_type_arg("system-async-mark", 2, a[1], "thread");
+        }
+        if (is_a<AsyncObj>(a[0], ObjTag::Async)) {
+            auto* as = as_obj<AsyncObj>(a[0]);
+            as->marked = true;
+            enqueue_system_async(a[0]);
+            return SCM_UNSPECIFIED;
+        }
+        if (is_procedure(a[0])) {
+            enqueue_system_async(a[0]);
+            return SCM_UNSPECIFIED;
+        }
+        wrong_type_arg("system-async-mark", 1, a[0], "procedure or async");
     });
     define_proc("run-asyncs", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        // Walk the live list pair-by-pair (matching Guile 1.8) so mutations to later cells take effect!
         SCM cur = a[0];
         while (is_pair(cur)) {
-            if (is_a<AsyncObj>(car(cur), ObjTag::Async)) {
-                auto* as = as_obj<AsyncObj>(car(cur));
-                if (as->marked) { as->marked = false; call0(as->thunk); }
+            SCM item = car(cur);
+            if (!is_a<AsyncObj>(item, ObjTag::Async)) {
+                wrong_type_arg("run-asyncs", 1, a[0], "list of asyncs");
+            }
+            auto* as = as_obj<AsyncObj>(item);
+            if (as->marked) {
+                as->marked = false;
+                call0(as->thunk);
             }
             cur = cdr(cur);
         }
-        return SCM_UNSPECIFIED;
+        if (!cur.is_null()) {
+            wrong_type_arg("run-asyncs", 1, a[0], "list");
+        }
+        return SCM_BOOL_T;
     });
-    define_proc("call-with-blocked-asyncs", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        return call0(a[0]);
-    });
-    define_proc("call-with-unblocked-asyncs", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        return call0(a[0]);
-    });
+    // Note: call-with-blocked-asyncs and call-with-unblocked-asyncs are registered as SpecialSubr in eval.cpp
+    // so they participate directly in the CEK continuation & dynamic-wind chain (call/cc re-entry safe!).
     define_proc("noop", 0, 0, true, [](const SCM* a, size_t nargs) -> SCM {
         SCM lst = nargs > 0 ? a[0] : SCM_EOL;
         return is_pair(lst) ? car(lst) : SCM_BOOL_F;
@@ -257,6 +275,10 @@ void VM::init_misc() {
     add_doc("rational?", "Return #t if X is a rational number.");
     add_doc("integer?", "Return #t if X is an integer.");
     add_doc("equal?", "Return #t if X and Y are recursively equal.");
+
+    define_proc("object-address", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
+        return make_uinteger(a[0].bits);
+    });
 }
 
 } // namespace guile

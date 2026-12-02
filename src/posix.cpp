@@ -11,6 +11,7 @@
 #include <utime.h>
 #include <dirent.h>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <climits>
@@ -18,6 +19,175 @@
 extern char** environ;
 
 namespace guile {
+
+// Async-signal-safe signal delivery state with explicit per-signal VM ownership
+volatile sig_atomic_t g_any_sig_pending = 0;
+static volatile sig_atomic_t g_sig_pending[VM::MAX_SIGNALS]{};
+static VM* g_sig_owner[VM::MAX_SIGNALS]{};
+static struct sigaction g_process_sig_orig[VM::MAX_SIGNALS]{};
+static bool g_process_sig_saved[VM::MAX_SIGNALS]{};
+
+static void guile_cpp_signal_handler(int signo) {
+    if (signo > 0 && static_cast<size_t>(signo) < VM::MAX_SIGNALS) {
+        g_sig_pending[signo] = 1;
+        g_any_sig_pending = 1;
+    }
+}
+
+void VM::restore_all_signals(bool clear_all_asyncs) noexcept {
+    // Only modify OS signal dispositions owned by THIS VM instance!
+    // Destroying an uninitialized VM or a non-owner VM never disturbs another live VM's handlers.
+    bool touched_any = false;
+    for (size_t s = 1; s < MAX_SIGNALS; ++s) {
+        if (g_sig_owner[s] == this) {
+            touched_any = true;
+            if (VM* fallback = find_live_sig_owner(s, this)) {
+                // Another simultaneously live VM still has a Scheme handler for signal `s`:
+                // transfer ownership and ensure the OS trampoline is installed for it.
+                g_sig_owner[s] = fallback;
+                struct sigaction sa{};
+                sa.sa_handler = guile_cpp_signal_handler;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = 0;
+                ::sigaction(static_cast<int>(s), &sa, nullptr);
+            } else {
+                g_sig_pending[s] = 0;
+                g_sig_owner[s] = nullptr;
+                if (g_process_sig_saved[s]) {
+                    ::sigaction(static_cast<int>(s), &g_process_sig_orig[s], nullptr);
+                    g_process_sig_saved[s] = false;
+                }
+            }
+        }
+    }
+    if (touched_any) {
+        bool still_pending = false;
+        for (size_t s = 1; s < MAX_SIGNALS; ++s) {
+            if (g_sig_pending[s]) { still_pending = true; break; }
+        }
+        if (!still_pending) g_any_sig_pending = 0;
+    }
+    sig_handlers.clear();
+    if (clear_all_asyncs) {
+        pending_asyncs.clear();
+        active_async_batches.clear();
+    }
+    // When called from Scheme `(restore-signals)` (clear_all_asyncs == false),
+    // already-materialized signal handlers and unrelated pending system-async
+    // callbacks remain queued (matching GNU Guile 1.8).
+}
+
+void VM::materialize_pending_signals() {
+    if (!initialized_ || !g_any_sig_pending) return;
+    g_any_sig_pending = 0;
+    bool has_other_vm_pending = false;
+    for (size_t s = 1; s < MAX_SIGNALS; ++s) {
+        if (g_sig_pending[s]) {
+            if (g_sig_owner[s] != this) {
+                if (g_sig_owner[s] == nullptr) g_sig_pending[s] = 0;
+                else has_other_vm_pending = true;
+                continue;
+            }
+            g_sig_pending[s] = 0;
+            if (s < sig_handlers.size() && is_procedure(sig_handlers[s])) {
+                SCM sig_scm = make_integer(static_cast<int64_t>(s));
+                uint64_t gen = sig_handler_gen[s];
+                bool already_queued = false;
+                for (const auto& pa : pending_asyncs) {
+                    if (pa.has_arg && pa.arg == sig_scm && pa.sig_gen == gen) {
+                        already_queued = true;
+                        break;
+                    }
+                }
+                if (!already_queued) {
+                    pending_asyncs.push_back({sig_handlers[s], sig_scm, true, gen});
+                }
+            }
+        }
+    }
+    if (has_other_vm_pending) {
+        g_any_sig_pending = 1;
+    }
+}
+
+void VM::enqueue_system_async_deferred(SCM proc_or_async) noexcept {
+    try {
+        if (is_a<AsyncObj>(proc_or_async, ObjTag::Async)) {
+            for (const auto& pa : pending_asyncs) {
+                if (!pa.has_arg && pa.proc == proc_or_async) {
+                    g_any_sig_pending = 1;
+                    return;
+                }
+            }
+        }
+        pending_asyncs.push_back({proc_or_async, SCM_UNSPECIFIED, false, 0});
+        g_any_sig_pending = 1;
+    } catch (...) {}
+}
+
+void VM::enqueue_system_async(SCM proc_or_async) {
+    if (is_a<AsyncObj>(proc_or_async, ObjTag::Async)) {
+        for (const auto& pa : pending_asyncs) {
+            if (!pa.has_arg && pa.proc == proc_or_async) {
+                check_pending_signals();
+                return;
+            }
+        }
+    }
+    pending_asyncs.push_back({proc_or_async, SCM_UNSPECIFIED, false, 0});
+    check_pending_signals();
+}
+
+void VM::deliver_pending_signals() {
+    if (!initialized_ || async_block_count > 0) return;
+    while (async_block_count == 0) {
+        if (g_any_sig_pending) {
+            materialize_pending_signals();
+        }
+        if (pending_asyncs.empty()) break;
+        // Steal the current FIFO batch into GC-rooted `active_async_batches` so:
+        // 1. Queued callbacks execute strictly in FIFO order (`first` finishes before `second`),
+        // 2. Any newly queued async inside a callback lands in `pending_asyncs` and can
+        //    deliver inside that callback's dynamic extent (e.g. `async-nested-catch`),
+        // 3. Any unrun tail is re-prepended on exception or continuation escape.
+        active_async_batches.emplace_back();
+        active_async_batches.back().swap(pending_asyncs);
+        struct BatchGuard {
+            VM* vm_ptr;
+            int uncaught;
+            ~BatchGuard() {
+                auto& b = vm_ptr->active_async_batches.back();
+                if (std::uncaught_exceptions() == uncaught) {
+                    while (!b.empty()) {
+                        vm_ptr->pending_asyncs.push_front(b.back());
+                        b.pop_back();
+                    }
+                }
+                vm_ptr->active_async_batches.pop_back();
+            }
+        } guard{this, std::uncaught_exceptions()};
+
+        while (!active_async_batches.back().empty() && async_block_count == 0) {
+            PendingAsync pa = active_async_batches.back().front();
+            active_async_batches.back().pop_front();
+            if (pa.has_arg) {
+                call1(pa.proc, pa.arg);
+            } else if (is_a<AsyncObj>(pa.proc, ObjTag::Async)) {
+                auto* as = as_obj<AsyncObj>(pa.proc);
+                if (as->marked) {
+                    as->marked = false;
+                    call0(as->thunk);
+                }
+            } else if (is_procedure(pa.proc)) {
+                call0(pa.proc);
+            }
+        }
+    }
+}
+
+static inline bool port_has_buffered_input(const PortObj* pt) noexcept {
+    return !pt->unread_buf.empty() || pt->read_pos < pt->read_buf.size();
+}
 
 static SCM stat_to_vector(const struct stat& st) {
     // Guile 1.8.8 stat vector has 15 elements:
@@ -74,21 +244,27 @@ void VM::init_posix() {
         if (::lstat(p.c_str(), &st) != 0) syserror("lstat", errno, p);
         return stat_to_vector(st);
     });
-    define_proc("stat:dev",     1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[0]; });
-    define_proc("stat:ino",     1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[1]; });
-    define_proc("stat:mode",    1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[2]; });
-    define_proc("stat:nlink",   1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[3]; });
-    define_proc("stat:uid",     1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[4]; });
-    define_proc("stat:gid",     1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[5]; });
-    define_proc("stat:rdev",    1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[6]; });
-    define_proc("stat:size",    1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[7]; });
-    define_proc("stat:atime",   1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[8]; });
-    define_proc("stat:mtime",   1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[9]; });
-    define_proc("stat:ctime",   1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[10]; });
-    define_proc("stat:blksize", 1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[11]; });
-    define_proc("stat:blocks",  1, 0, false, [](const SCM* a, size_t) -> SCM { return as_obj<VectorObj>(a[0])->elts[12]; });
-    define_proc("stat:type",    1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        mode_t m = static_cast<mode_t>(scm_to_int64(as_obj<VectorObj>(a[0])->elts[2], "stat:type", 1));
+    auto check_stat_vec = [this](SCM v, const char* name) -> VectorObj* {
+        if (!is_vector(v) || as_obj<VectorObj>(v)->elts.size() < 13) {
+            wrong_type_arg(name, 1, v, "stat object");
+        }
+        return as_obj<VectorObj>(v);
+    };
+    define_proc("stat:dev",     1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:dev")->elts[0]; });
+    define_proc("stat:ino",     1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:ino")->elts[1]; });
+    define_proc("stat:mode",    1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:mode")->elts[2]; });
+    define_proc("stat:nlink",   1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:nlink")->elts[3]; });
+    define_proc("stat:uid",     1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:uid")->elts[4]; });
+    define_proc("stat:gid",     1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:gid")->elts[5]; });
+    define_proc("stat:rdev",    1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:rdev")->elts[6]; });
+    define_proc("stat:size",    1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:size")->elts[7]; });
+    define_proc("stat:atime",   1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:atime")->elts[8]; });
+    define_proc("stat:mtime",   1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:mtime")->elts[9]; });
+    define_proc("stat:ctime",   1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:ctime")->elts[10]; });
+    define_proc("stat:blksize", 1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:blksize")->elts[11]; });
+    define_proc("stat:blocks",  1, 0, false, [check_stat_vec](const SCM* a, size_t) -> SCM { return check_stat_vec(a[0], "stat:blocks")->elts[12]; });
+    define_proc("stat:type",    1, 0, false, [this, check_stat_vec](const SCM* a, size_t) -> SCM {
+        mode_t m = static_cast<mode_t>(scm_to_int64(check_stat_vec(a[0], "stat:type")->elts[2], "stat:type", 1));
         if (S_ISREG(m))  return make_symbol("regular");
         if (S_ISDIR(m))  return make_symbol("directory");
         if (S_ISLNK(m))  return make_symbol("symlink");
@@ -98,8 +274,8 @@ void VM::init_posix() {
         if (S_ISSOCK(m)) return make_symbol("socket");
         return make_symbol("unknown");
     });
-    define_proc("stat:perms", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
-        int64_t m = scm_to_int64(as_obj<VectorObj>(a[0])->elts[2], "stat:perms", 1);
+    define_proc("stat:perms", 1, 0, false, [this, check_stat_vec](const SCM* a, size_t) -> SCM {
+        int64_t m = scm_to_int64(check_stat_vec(a[0], "stat:perms")->elts[2], "stat:perms", 1);
         return make_integer(m & 07777);
     });
 
@@ -163,12 +339,16 @@ void VM::init_posix() {
         return SCM_UNSPECIFIED;
     });
     define_proc("link", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_string(a[0])) wrong_type_arg("link", 1, a[0], "string");
+        if (!is_string(a[1])) wrong_type_arg("link", 2, a[1], "string");
         std::string p1 = as_obj<StringObj>(a[0])->to_std_string();
         std::string p2 = as_obj<StringObj>(a[1])->to_std_string();
         if (::link(p1.c_str(), p2.c_str()) != 0) syserror("link", errno, p1);
         return SCM_UNSPECIFIED;
     });
     define_proc("symlink", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_string(a[0])) wrong_type_arg("symlink", 1, a[0], "string");
+        if (!is_string(a[1])) wrong_type_arg("symlink", 2, a[1], "string");
         std::string p1 = as_obj<StringObj>(a[0])->to_std_string();
         std::string p2 = as_obj<StringObj>(a[1])->to_std_string();
         if (::symlink(p1.c_str(), p2.c_str()) != 0) syserror("symlink", errno, p1);
@@ -183,6 +363,8 @@ void VM::init_posix() {
         return make_string(std::string(buf, static_cast<size_t>(n)));
     });
     define_proc("copy-file", 2, 0, false, [this](const SCM* a, size_t) -> SCM {
+        if (!is_string(a[0])) wrong_type_arg("copy-file", 1, a[0], "string");
+        if (!is_string(a[1])) wrong_type_arg("copy-file", 2, a[1], "string");
         std::string src = as_obj<StringObj>(a[0])->to_std_string();
         std::string dst = as_obj<StringObj>(a[1])->to_std_string();
         int in = ::open(src.c_str(), O_RDONLY);
@@ -234,6 +416,9 @@ void VM::init_posix() {
     define_proc("mkstemp!", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         if (!is_string(a[0])) wrong_type_arg("mkstemp!", 1, a[0], "string");
         auto* so = as_obj<StringObj>(a[0]);
+        if (so->read_only || so->buf->read_only) {
+            misc_error("mkstemp!", "string is read-only: ~S", list1(a[0]));
+        }
         std::string tmpl = so->to_std_string();
         std::vector<char> buf(tmpl.begin(), tmpl.end());
         buf.push_back('\0');
@@ -265,9 +450,10 @@ void VM::init_posix() {
         while (end > 1 && sv[end - 1] == '/') --end;
         auto pos = sv.rfind('/', end - 1);
         auto base = (pos == std::string_view::npos) ? sv.substr(0, end) : (end == 1 && sv[0] == '/' ? sv.substr(0, 1) : sv.substr(pos + 1, end - pos - 1));
-        if (nargs >= 2 && !a[1].is_undefined() && is_string(a[1])) {
+        if (nargs >= 2 && !a[1].is_undefined()) {
+            if (!is_string(a[1])) wrong_type_arg("basename", 2, a[1], "string");
             auto suf = as_obj<StringObj>(a[1])->view();
-            if (base.size() >= suf.size() && base.substr(base.size() - suf.size()) == suf) {
+            if (base != "/" && base.size() >= suf.size() && base.substr(base.size() - suf.size()) == suf) {
                 base = base.substr(0, base.size() - suf.size());
             }
         }
@@ -394,15 +580,28 @@ void VM::init_posix() {
     });
     define_proc("environ", 0, 1, false, [this](const SCM* a, size_t nargs) -> SCM {
         if (nargs >= 1 && !a[0].is_undefined()) {
-            // Update environment from list of "KEY=VAL" strings
+            // Validate proper list of strings upfront before clearing process environment
+            std::vector<std::string> entries;
             SCM cur = a[0];
             while (is_pair(cur)) {
-                if (is_string(car(cur))) {
-                    std::string s = as_obj<StringObj>(car(cur))->to_std_string();
-                    auto eq = s.find('=');
-                    if (eq != std::string::npos) ::setenv(s.substr(0, eq).c_str(), s.substr(eq + 1).c_str(), 1);
-                }
+                if (!is_string(car(cur))) wrong_type_arg("environ", 1, a[0], "list of strings");
+                entries.push_back(as_obj<StringObj>(car(cur))->to_std_string());
                 cur = cdr(cur);
+            }
+            if (!cur.is_null()) wrong_type_arg("environ", 1, a[0], "list of strings");
+            // Clear existing environment entries
+            std::vector<std::string> old_keys;
+            if (environ) {
+                for (char** p = environ; *p; ++p) {
+                    const char* eq = std::strchr(*p, '=');
+                    if (eq) old_keys.emplace_back(*p, static_cast<size_t>(eq - *p));
+                    else old_keys.emplace_back(*p);
+                }
+            }
+            for (const auto& k : old_keys) ::unsetenv(k.c_str());
+            for (const auto& s : entries) {
+                auto eq = s.find('=');
+                if (eq != std::string::npos) ::setenv(s.substr(0, eq).c_str(), s.substr(eq + 1).c_str(), 1);
             }
             return SCM_UNSPECIFIED;
         }
@@ -428,7 +627,15 @@ void VM::init_posix() {
         pid_t pid = static_cast<pid_t>(scm_to_int64(a[0], "waitpid", 1));
         int opts = (nargs >= 2 && !a[1].is_undefined()) ? static_cast<int>(scm_to_int64(a[1], "waitpid", 2)) : 0;
         int status = 0;
-        pid_t r = ::waitpid(pid, &status, opts);
+        pid_t r;
+        while (true) {
+            r = ::waitpid(pid, &status, opts);
+            if (r < 0 && errno == EINTR) {
+                check_pending_signals();
+                continue;
+            }
+            break;
+        }
         if (r < 0) syserror("waitpid", errno);
         return cons(make_integer(r), make_integer(status));
     });
@@ -448,6 +655,8 @@ void VM::init_posix() {
         pid_t pid = static_cast<pid_t>(scm_to_int64(a[0], "kill", 1));
         int sig = static_cast<int>(scm_to_int64(a[1], "kill", 2));
         if (::kill(pid, sig) != 0) syserror("kill", errno);
+        materialize_pending_signals();
+        check_pending_signals();
         return SCM_UNSPECIFIED;
     });
     define_proc("getpid", 0, 0, false, [this](const SCM*, size_t) -> SCM { return make_integer(::getpid()); });
@@ -521,11 +730,14 @@ void VM::init_posix() {
     });
     define_proc("sleep", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         unsigned int s = static_cast<unsigned int>(scm_to_uint64(a[0], "sleep", 1));
-        return make_uinteger(::sleep(s));
+        unsigned int rem = ::sleep(s);
+        check_pending_signals();
+        return make_uinteger(rem);
     });
     define_proc("usleep", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         useconds_t us = static_cast<useconds_t>(scm_to_uint64(a[0], "usleep", 1));
         ::usleep(us);
+        check_pending_signals();
         return make_integer(0);
     });
     define_proc("alarm", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
@@ -534,37 +746,119 @@ void VM::init_posix() {
     define_proc("raise", 1, 0, false, [this](const SCM* a, size_t) -> SCM {
         int sig = static_cast<int>(scm_to_int64(a[0], "raise", 1));
         if (::raise(sig) != 0) syserror("raise", errno);
+        materialize_pending_signals();
+        check_pending_signals();
         return SCM_UNSPECIFIED;
     });
-    define_proc("sigaction", 1, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
+    sig_handlers.assign(MAX_SIGNALS, SCM_BOOL_F);
+    define_proc("sigaction", 1, 3, false, [this](const SCM* a, size_t nargs) -> SCM {
         int sig = static_cast<int>(scm_to_int64(a[0], "sigaction", 1));
+        if (nargs >= 4 && !a[3].is_undefined() && !a[3].is_false() && !is_a<ThreadObj>(a[3], ObjTag::Thread)) {
+            wrong_type_arg("sigaction", 4, a[3], "thread");
+        }
         struct sigaction old{};
+        auto prev_handler_scm = [&](const struct sigaction& o) -> SCM {
+            if (sig > 0 && static_cast<size_t>(sig) < MAX_SIGNALS) {
+                size_t usig = static_cast<size_t>(sig);
+                if (o.sa_handler == guile_cpp_signal_handler) {
+                    if (g_sig_owner[usig] == this && usig < sig_handlers.size() && is_procedure(sig_handlers[usig])) {
+                        return sig_handlers[usig];
+                    }
+                    // Trampoline installed by another live VM: report original OS disposition rather than raw C fn ptr
+                    if (g_process_sig_saved[usig]) {
+                        return make_integer(reinterpret_cast<intptr_t>(g_process_sig_orig[usig].sa_handler));
+                    }
+                    return make_integer(reinterpret_cast<intptr_t>(SIG_DFL));
+                }
+            }
+            return make_integer(reinterpret_cast<intptr_t>(o.sa_handler));
+        };
         if (nargs == 1 || a[1].is_undefined()) {
             if (::sigaction(sig, nullptr, &old) != 0) syserror("sigaction", errno);
-            return cons(make_integer(reinterpret_cast<intptr_t>(old.sa_handler)), make_integer(old.sa_flags));
+            return cons(prev_handler_scm(old), make_integer(old.sa_flags));
         }
+        // Snapshot any already-received OS signal with its active handler BEFORE changing disposition!
+        materialize_pending_signals();
         struct sigaction sa{};
+        SCM new_scm_handler = SCM_BOOL_F;
+        bool restoring_orig = false;
         if (is_exact_integer(a[1])) {
             int64_t h = scm_to_int64(a[1], "sigaction", 2);
             if (h != reinterpret_cast<intptr_t>(SIG_DFL) && h != reinterpret_cast<intptr_t>(SIG_IGN)) {
                 out_of_range("sigaction", a[1]);
             }
             sa.sa_handler = reinterpret_cast<void(*)(int)>(static_cast<intptr_t>(h));
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<int>(scm_to_int64(a[2], "sigaction", 3)) : 0;
         } else if (a[1].is_false()) {
-            sa.sa_handler = SIG_DFL;
+            restoring_orig = true;
+            if (sig > 0 && static_cast<size_t>(sig) < MAX_SIGNALS && g_process_sig_saved[static_cast<size_t>(sig)]) {
+                sa = g_process_sig_orig[static_cast<size_t>(sig)];
+            } else {
+                sa.sa_handler = SIG_DFL;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = 0;
+            }
         } else if (is_procedure(a[1])) {
-            sa.sa_handler = SIG_DFL;
+            if (sig <= 0 || static_cast<size_t>(sig) >= MAX_SIGNALS) {
+                out_of_range("sigaction", a[0]);
+            }
+            sa.sa_handler = guile_cpp_signal_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<int>(scm_to_int64(a[2], "sigaction", 3)) : 0;
+            new_scm_handler = a[1];
         } else {
             wrong_type_arg("sigaction", 2, a[1], "procedure or integer");
         }
-        sa.sa_flags = (nargs >= 3 && !a[2].is_undefined()) ? static_cast<int>(scm_to_int64(a[2], "sigaction", 3)) : 0;
-        sigemptyset(&sa.sa_mask);
         if (::sigaction(sig, &sa, &old) != 0) syserror("sigaction", errno);
-        return cons(make_integer(reinterpret_cast<intptr_t>(old.sa_handler)), make_integer(old.sa_flags));
+        SCM prev = prev_handler_scm(old);
+        if (sig > 0 && static_cast<size_t>(sig) < MAX_SIGNALS) {
+            size_t usig = static_cast<size_t>(sig);
+            if (!restoring_orig && !g_process_sig_saved[usig] && old.sa_handler != guile_cpp_signal_handler) {
+                g_process_sig_orig[usig] = old;
+                g_process_sig_saved[usig] = true;
+            }
+            if (sig_handlers.size() < MAX_SIGNALS) sig_handlers.resize(MAX_SIGNALS, SCM_BOOL_F);
+            sig_handlers[usig] = new_scm_handler;
+            sig_handler_gen[usig] = next_sig_gen++;
+            if (is_procedure(new_scm_handler)) {
+                g_sig_owner[usig] = this;
+            } else if (restoring_orig) {
+                g_sig_owner[usig] = nullptr;
+                g_process_sig_saved[usig] = false;
+                g_sig_pending[usig] = 0;
+            } else {
+                // Explicit SIG_DFL / SIG_IGN installed by this VM
+                g_sig_owner[usig] = this;
+                g_sig_pending[usig] = 0;
+            }
+        }
+        return cons(prev, make_integer(old.sa_flags));
     });
-    define_proc("restore-signals", 0, 0, false, [](const SCM*, size_t) -> SCM { return SCM_UNSPECIFIED; });
+    define_proc("restore-signals", 0, 0, false, [this](const SCM*, size_t) -> SCM {
+        // Snapshot any already-arrived signals with their installed handlers BEFORE resetting OS dispositions!
+        materialize_pending_signals();
+        restore_all_signals(false);
+        sig_handlers.assign(MAX_SIGNALS, SCM_BOOL_F);
+        return SCM_UNSPECIFIED;
+    });
 
     // POSIX constants
+#ifdef SA_RESTART
+    define("SA_RESTART", make_integer(SA_RESTART));
+#endif
+#ifdef SA_NOCLDSTOP
+    define("SA_NOCLDSTOP", make_integer(SA_NOCLDSTOP));
+#endif
+#ifdef SA_NOCLDWAIT
+    define("SA_NOCLDWAIT", make_integer(SA_NOCLDWAIT));
+#endif
+#ifdef SA_NODEFER
+    define("SA_NODEFER", make_integer(SA_NODEFER));
+#endif
+#ifdef SA_RESETHAND
+    define("SA_RESETHAND", make_integer(SA_RESETHAND));
+#endif
     define("O_RDONLY", make_integer(O_RDONLY));
     define("O_WRONLY", make_integer(O_WRONLY));
     // exec family: execl, execlp, execle
@@ -702,6 +996,161 @@ void VM::init_posix() {
     define("ENOTEMPTY", make_integer(ENOTEMPTY));
     define("ELOOP", make_integer(ELOOP));
     define("EWOULDBLOCK", make_integer(EWOULDBLOCK));
+#define GUILE_DEF_ERRNO(NAME) define(#NAME, make_integer(NAME))
+#ifdef EADDRINUSE
+    GUILE_DEF_ERRNO(EADDRINUSE);
+#endif
+#ifdef EADDRNOTAVAIL
+    GUILE_DEF_ERRNO(EADDRNOTAVAIL);
+#endif
+#ifdef EAFNOSUPPORT
+    GUILE_DEF_ERRNO(EAFNOSUPPORT);
+#endif
+#ifdef EALREADY
+    GUILE_DEF_ERRNO(EALREADY);
+#endif
+#ifdef EBADMSG
+    GUILE_DEF_ERRNO(EBADMSG);
+#endif
+#ifdef ECANCELED
+    GUILE_DEF_ERRNO(ECANCELED);
+#endif
+#ifdef ECONNABORTED
+    GUILE_DEF_ERRNO(ECONNABORTED);
+#endif
+#ifdef ECONNREFUSED
+    GUILE_DEF_ERRNO(ECONNREFUSED);
+#endif
+#ifdef ECONNRESET
+    GUILE_DEF_ERRNO(ECONNRESET);
+#endif
+#ifdef EDEADLK
+    GUILE_DEF_ERRNO(EDEADLK);
+#endif
+#ifdef EDESTADDRREQ
+    GUILE_DEF_ERRNO(EDESTADDRREQ);
+#endif
+#ifdef EDQUOT
+    GUILE_DEF_ERRNO(EDQUOT);
+#endif
+#ifdef EHOSTDOWN
+    GUILE_DEF_ERRNO(EHOSTDOWN);
+#endif
+#ifdef EHOSTUNREACH
+    GUILE_DEF_ERRNO(EHOSTUNREACH);
+#endif
+#ifdef EIDRM
+    GUILE_DEF_ERRNO(EIDRM);
+#endif
+#ifdef EILSEQ
+    GUILE_DEF_ERRNO(EILSEQ);
+#endif
+#ifdef EINPROGRESS
+    GUILE_DEF_ERRNO(EINPROGRESS);
+#endif
+#ifdef EISCONN
+    GUILE_DEF_ERRNO(EISCONN);
+#endif
+#ifdef EMSGSIZE
+    GUILE_DEF_ERRNO(EMSGSIZE);
+#endif
+#ifdef EMULTIHOP
+    GUILE_DEF_ERRNO(EMULTIHOP);
+#endif
+#ifdef ENETDOWN
+    GUILE_DEF_ERRNO(ENETDOWN);
+#endif
+#ifdef ENETRESET
+    GUILE_DEF_ERRNO(ENETRESET);
+#endif
+#ifdef ENETUNREACH
+    GUILE_DEF_ERRNO(ENETUNREACH);
+#endif
+#ifdef ENOBUFS
+    GUILE_DEF_ERRNO(ENOBUFS);
+#endif
+#ifdef ENODATA
+    GUILE_DEF_ERRNO(ENODATA);
+#endif
+#ifdef ENOLCK
+    GUILE_DEF_ERRNO(ENOLCK);
+#endif
+#ifdef ENOLINK
+    GUILE_DEF_ERRNO(ENOLINK);
+#endif
+#ifdef ENOMSG
+    GUILE_DEF_ERRNO(ENOMSG);
+#endif
+#ifdef ENOPROTOOPT
+    GUILE_DEF_ERRNO(ENOPROTOOPT);
+#endif
+#ifdef ENOSR
+    GUILE_DEF_ERRNO(ENOSR);
+#endif
+#ifdef ENOSTR
+    GUILE_DEF_ERRNO(ENOSTR);
+#endif
+#ifdef ENOTCONN
+    GUILE_DEF_ERRNO(ENOTCONN);
+#endif
+#ifdef ENOTRECOVERABLE
+    GUILE_DEF_ERRNO(ENOTRECOVERABLE);
+#endif
+#ifdef ENOTSOCK
+    GUILE_DEF_ERRNO(ENOTSOCK);
+#endif
+#ifdef ENOTSUP
+    GUILE_DEF_ERRNO(ENOTSUP);
+#endif
+#ifdef EOPNOTSUPP
+    GUILE_DEF_ERRNO(EOPNOTSUPP);
+#endif
+#ifdef EOVERFLOW
+    GUILE_DEF_ERRNO(EOVERFLOW);
+#endif
+#ifdef EOWNERDEAD
+    GUILE_DEF_ERRNO(EOWNERDEAD);
+#endif
+#ifdef EPFNOSUPPORT
+    GUILE_DEF_ERRNO(EPFNOSUPPORT);
+#endif
+#ifdef EPROTO
+    GUILE_DEF_ERRNO(EPROTO);
+#endif
+#ifdef EPROTONOSUPPORT
+    GUILE_DEF_ERRNO(EPROTONOSUPPORT);
+#endif
+#ifdef EPROTOTYPE
+    GUILE_DEF_ERRNO(EPROTOTYPE);
+#endif
+#ifdef EREMOTE
+    GUILE_DEF_ERRNO(EREMOTE);
+#endif
+#ifdef ESHUTDOWN
+    GUILE_DEF_ERRNO(ESHUTDOWN);
+#endif
+#ifdef ESOCKTNOSUPPORT
+    GUILE_DEF_ERRNO(ESOCKTNOSUPPORT);
+#endif
+#ifdef ESTALE
+    GUILE_DEF_ERRNO(ESTALE);
+#endif
+#ifdef ETIME
+    GUILE_DEF_ERRNO(ETIME);
+#endif
+#ifdef ETIMEDOUT
+    GUILE_DEF_ERRNO(ETIMEDOUT);
+#endif
+#ifdef ETOOMANYREFS
+    GUILE_DEF_ERRNO(ETOOMANYREFS);
+#endif
+#ifdef ETXTBSY
+    GUILE_DEF_ERRNO(ETXTBSY);
+#endif
+#ifdef EUSERS
+    GUILE_DEF_ERRNO(EUSERS);
+#endif
+#undef GUILE_DEF_ERRNO
 
     // POSIX select (reads writes excepts [secs [usecs]]) -> (ready-reads ready-writes ready-excepts)
     define_proc("select", 3, 2, false, [this](const SCM* a, size_t nargs) -> SCM {
@@ -720,66 +1169,112 @@ void VM::init_posix() {
             return static_cast<int>(scm_to_int64(x, "select", pos));
         };
 
-        auto fill_set = [&](SCM col, fd_set* fds, int pos) {
+        bool has_buffered_read = false;
+
+        auto fill_set = [&](SCM col, fd_set* fds, int pos, bool check_buffered) {
+            auto handle_item = [&](SCM item) {
+                int fd = item_fd(item, pos);
+                if (check_buffered && is_port(item) && port_has_buffered_input(as_obj<PortObj>(item))) {
+                    has_buffered_read = true;
+                }
+                if (fd >= 0 && fd < FD_SETSIZE) {
+                    FD_SET(fd, fds);
+                    if (fd > max_fd) max_fd = fd;
+                }
+            };
             if (is_vector(col)) {
                 for (SCM item : as_obj<VectorObj>(col)->elts) {
-                    int fd = item_fd(item, pos);
-                    if (fd >= 0 && fd < FD_SETSIZE) {
-                        FD_SET(fd, fds);
-                        if (fd > max_fd) max_fd = fd;
-                    }
+                    handle_item(item);
                 }
             } else {
                 SCM cur = col;
                 while (is_pair(cur)) {
-                    int fd = item_fd(car(cur), pos);
-                    if (fd >= 0 && fd < FD_SETSIZE) {
-                        FD_SET(fd, fds);
-                        if (fd > max_fd) max_fd = fd;
-                    }
+                    handle_item(car(cur));
                     cur = cdr(cur);
                 }
                 if (!cur.is_null()) wrong_type_arg("select", pos, col, "list or vector");
             }
         };
 
-        fill_set(a[0], &rfds, 1);
-        fill_set(a[1], &wfds, 2);
-        fill_set(a[2], &efds, 3);
+        fill_set(a[0], &rfds, 1, true);
+        fill_set(a[1], &wfds, 2, false);
+        fill_set(a[2], &efds, 3, false);
 
         struct timeval tv{};
         struct timeval* tvp = nullptr;
         if (nargs >= 4 && !a[3].is_undefined() && !a[3].is_false()) {
-            tv.tv_sec = static_cast<time_t>(scm_to_int64(a[3], "select", 4));
-            if (nargs >= 5 && !a[4].is_undefined() && !a[4].is_false()) {
-                tv.tv_usec = static_cast<suseconds_t>(scm_to_int64(a[4], "select", 5));
+            bool has_usec = (nargs >= 5 && !a[4].is_undefined() && !a[4].is_false());
+            int64_t sec_i = 0;
+            int64_t usec_i = 0;
+            if (has_usec) {
+                if (!is_exact_integer(a[3])) wrong_type_arg("select", 4, a[3], "integer");
+                sec_i = scm_to_int64(a[3], "select", 4);
+                usec_i = scm_to_int64(a[4], "select", 5);
+                if (sec_i < 0 || usec_i < 0) syserror("select", EINVAL);
+                if (usec_i >= 1000000) { sec_i += usec_i / 1000000; usec_i %= 1000000; }
+            } else {
+                if (!is_real_number(a[3])) wrong_type_arg("select", 4, a[3], "real");
+                if (is_exact_integer(a[3])) {
+                    sec_i = scm_to_int64(a[3], "select", 4);
+                    if (sec_i < 0) syserror("select", EINVAL);
+                } else {
+                    double dsec = scm_to_double(a[3], "select");
+                    if (!std::isfinite(dsec)) out_of_range("select", a[3]);
+                    if (dsec < 0.0) syserror("select", EINVAL);
+                    double whole = std::floor(dsec);
+                    sec_i = static_cast<int64_t>(whole);
+                    usec_i = static_cast<int64_t>(std::llround((dsec - whole) * 1000000.0));
+                    if (usec_i >= 1000000) { sec_i += usec_i / 1000000; usec_i %= 1000000; }
+                }
             }
+            tv.tv_sec = static_cast<time_t>(sec_i);
+            tv.tv_usec = static_cast<suseconds_t>(usec_i);
+            tvp = &tv;
+        }
+        if (has_buffered_read) {
+            // At least one input port already has buffered unread bytes in userspace:
+            // poll OS descriptors non-blockingly so other ready descriptors are included too.
+            tv.tv_sec = 0;
+            tv.tv_usec = 0;
             tvp = &tv;
         }
 
         int rc = ::select(max_fd + 1, &rfds, &wfds, &efds, tvp);
-        if (rc < 0) syserror("select", errno);
+        if (rc < 0) {
+            int saved_errno = errno;
+            check_pending_signals();
+            syserror("select", saved_errno);
+        }
+        check_pending_signals();
 
-        auto collect = [&](SCM col, const fd_set* fds, int pos) -> SCM {
+        auto collect = [&](SCM col, const fd_set* fds, int pos, bool include_buffered) -> SCM {
             std::vector<SCM> out;
+            auto maybe_push = [&](SCM item) {
+                int fd = item_fd(item, pos);
+                bool ready = (fd >= 0 && fd < FD_SETSIZE && FD_ISSET(fd, fds));
+                if (!ready && include_buffered && is_port(item) && port_has_buffered_input(as_obj<PortObj>(item))) {
+                    ready = true;
+                }
+                if (ready) out.push_back(item);
+            };
             if (is_vector(col)) {
                 for (SCM item : as_obj<VectorObj>(col)->elts) {
-                    int fd = item_fd(item, pos);
-                    if (fd >= 0 && fd < FD_SETSIZE && FD_ISSET(fd, fds)) out.push_back(item);
+                    maybe_push(item);
                 }
             } else {
                 SCM cur = col;
                 while (is_pair(cur)) {
-                    SCM item = car(cur);
-                    int fd = item_fd(item, pos);
-                    if (fd >= 0 && fd < FD_SETSIZE && FD_ISSET(fd, fds)) out.push_back(item);
+                    maybe_push(car(cur));
                     cur = cdr(cur);
                 }
+            }
+            if (is_vector(col)) {
+                return heap_.alloc_scm<VectorObj>(std::move(out));
             }
             return list_n(out.data(), out.size());
         };
 
-        return list3(collect(a[0], &rfds, 1), collect(a[1], &wfds, 2), collect(a[2], &efds, 3));
+        return list3(collect(a[0], &rfds, 1, true), collect(a[1], &wfds, 2, false), collect(a[2], &efds, 3, false));
     });
 }
 
