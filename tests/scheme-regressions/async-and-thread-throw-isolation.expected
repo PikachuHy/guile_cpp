@@ -1,0 +1,2 @@
+((thread-throw-isolation #t #f (handled worker-err) #f)
+ (async-contracts (err wrong-type-arg 1) (err wrong-type-arg 1) (err wrong-type-arg 2)))

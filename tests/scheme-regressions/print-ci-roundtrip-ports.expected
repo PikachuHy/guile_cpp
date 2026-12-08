@@ -1,0 +1,3 @@
+((ci-roundtrip "#{MixedCase}#" "#:#{MixedCase}#" #t #t)
+ (revealed-neg out-of-range out-of-range)
+ (soft-print-gc #t #t #t))

@@ -1,0 +1,3 @@
+((empty-begin-once 1)
+ (binder-global-call (8 9 "hi-7" #(7 17)))
+ (dyn-set-macro 42 2 (err syntax-error) 1))

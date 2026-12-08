@@ -1,0 +1,3 @@
+((rdelim-subrs (wrong-type-arg "%read-line") (wrong-type-arg "%read-line") (wrong-type-arg "write-line") (wrong-type-arg "write-line"))
+ (rw-irritants (out-of-range "read-string!/partial" (-1)) (out-of-range "read-string!/partial" (99)) (out-of-range "read-string!/partial" (1)) (out-of-range "write-string/partial" (-1)) (out-of-range "write-string/partial" (99)) (out-of-range "write-string/partial" (1)))
+ (gc-format-rdelim "<ST|ST|42>" ("abc" . #\newline) (#f . 3) "_def_"))

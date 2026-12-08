@@ -1,0 +1,3 @@
+((cmp-validate (err wrong-type-arg "=" 3) (err wrong-type-arg "<" 3) (err wrong-type-arg "<=" 3) (err wrong-type-arg ">" 3) (err wrong-type-arg ">=" 3) (err wrong-type-arg ">=" 2))
+ (arg-pos (err wrong-type-arg "max" 3) (err wrong-type-arg "min" 3) (err wrong-type-arg "make-rectangular" 2) (err wrong-type-arg "make-polar" 2) (err wrong-type-arg "$atan2" 2) (err wrong-type-arg "exact?" 1) (err wrong-type-arg "$expt" 2) (err wrong-type-arg "$atan2" 2))
+ (pws-arity (err wrong-type-arg "string-count") 2))

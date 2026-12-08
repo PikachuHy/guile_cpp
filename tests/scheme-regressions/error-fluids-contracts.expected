@@ -1,0 +1,3 @@
+((fluid-thunk-validation (wrong-type-arg "with-fluid*" outer) (wrong-type-arg "with-fluids*" outer) (wrong-type-arg "with-fluids*" outer) (wrong-type-arg "with-dynamic-state" outer) outer)
+ (dynamic-state-gc changed (a b c) (a b c))
+ (error-gc (wrong-type-arg "car") (out-of-range "vector-ref") (system-error #t) (custom-r16 "r16" #t)))

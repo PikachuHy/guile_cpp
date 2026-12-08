@@ -1,0 +1,3 @@
+((char-io-errors (wrong-type-arg "peek-char") (wrong-type-arg "peek-char") (wrong-type-arg "write-char" 2) (wrong-type-arg "write-char" 2))
+ (soft-port-validation wrong-type-arg wrong-type-arg wrong-type-arg)
+ (soft-and-void-gc #\z #t ("A" "BC" close)))

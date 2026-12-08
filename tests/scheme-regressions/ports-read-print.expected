@@ -1,0 +1,1 @@
+(((vec-dot read-error read-error read-error read-error) (pipe-seek system-error) (rw-partial (#\a 2 #\d "aXYdef")) (rdelim-empty wrong-type-arg wrong-type-arg) (trunc-print out-of-range misc-error)))

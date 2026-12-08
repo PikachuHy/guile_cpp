@@ -1,0 +1,4 @@
+((dot-rules read-error read-error read-error #t (a . b) 99 ... 0.5)
+ (block-comment-fallback 42 (1 2))
+ (octal-escapes read-error read-error 0 255)
+ (improper-array-body read-error))

@@ -1,0 +1,80 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Guile Scheme",
+  "scopeName": "source.scheme.guile",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#characters" },
+    { "include": "#keywords" },
+    { "include": "#booleans" },
+    { "include": "#numbers" },
+    { "include": "#definition" },
+    { "include": "#special-forms" },
+    { "include": "#quote-prefix" }
+  ],
+  "repository": {
+    "block-comment": {
+      "name": "comment.block.guile",
+      "begin": "#\\|",
+      "end": "\\|#",
+      "patterns": [{ "include": "#block-comment" }]
+    },
+    "comments": {
+      "patterns": [
+        { "include": "#block-comment" },
+        {
+          "name": "comment.line.semicolon.guile",
+          "match": ";.*$"
+        },
+        {
+          "name": "comment.block.shebang.guile",
+          "begin": "#!",
+          "end": "!#"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.guile",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.guile",
+          "match": "\\\\([\\\\\"nrt0abf]|x[0-9a-fA-F]+;|u[0-9a-fA-F]{4})"
+        }
+      ]
+    },
+    "characters": {
+      "name": "constant.character.guile",
+      "match": "#\\\\([A-Za-z0-9_-]+|.)"
+    },
+    "keywords": {
+      "name": "entity.other.attribute-name.keyword.guile",
+      "match": "#:[^\\s\\(\\)\\[\\]\"';`,]+"
+    },
+    "booleans": {
+      "name": "constant.language.boolean.guile",
+      "match": "(?<=[\\s\\(\\)\\[\\]'`,]|^)#(true|false|t|f|nil)(?=[\\s\\(\\)\\[\\]\"';]|$)"
+    },
+    "numbers": {
+      "name": "constant.numeric.guile",
+      "match": "(?<=[\\s\\(\\)\\[\\]'`,]|^)(#[bodxeiBODXEI][0-9a-fA-F_./+-]+|[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eEsSfFdDlL][+-]?[0-9]+)?(/[0-9]+)?([+-]([0-9]+(\\.[0-9]*)?)?[iI])?)(?=[\\s\\(\\)\\[\\]\"';]|$)"
+    },
+    "definition": {
+      "match": "\\(\\s*(define\\*?-public|define\\*|define-once|define-macro|defmacro|define-syntax-rule|define-syntax|define-record-type|define-class|define-method|define-generic|define-module|define)\\s+\\(?([^\\s\\(\\)\\[\\]\"';`,]+)",
+      "captures": {
+        "1": { "name": "keyword.control.definition.guile" },
+        "2": { "name": "entity.name.function.guile" }
+      }
+    },
+    "special-forms": {
+      "name": "keyword.control.guile",
+      "match": "(?<=\\(|\\[)\\s*(define\\*?-public|define\\*|define-once|define-macro|defmacro|define-syntax-rule|define-syntax|define-record-type|define-class|define-method|define-generic|define-module|define|use-modules|export|re-export|lambda\\*|lambda|case-lambda\\*|case-lambda|let\\*-values|let-values|letrec\\*|letrec|let\\*|let-syntax|letrec-syntax|let-optional\\*|let-optional|let-keywords\\*|let-keywords|and-let\\*|receive|let|if|when|unless|cond|case|and|or|begin|set!|do|while|quote|quasiquote|unquote-splicing|unquote|syntax-rules|syntax-case|match-let\\*|match-let|match-lambda\\*|match-lambda|match|delay|fluid-let|with-fluids\\*|with-fluids|catch|lazy-catch|with-throw-handler|dynamic-wind|eval-when|cond-expand|else|=>)(?=[\\s\\(\\)\\[\\]\"';]|$)"
+    },
+    "quote-prefix": {
+      "name": "keyword.operator.quote.guile",
+      "match": "(,@|,|'|`|#'|#`|#,@|#,)"
+    }
+  }
+}

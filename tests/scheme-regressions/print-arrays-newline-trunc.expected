@@ -1,0 +1,4 @@
+((huge-array-print #t #t #t #t #t #t "#0(42)" "#3:2:0:3(() ())")
+ (newline-errors (wrong-type-arg "newline") (wrong-type-arg "newline"))
+ (trunc-kwargs wrong-type-arg misc-error)
+ (print-gc-roots #t #t wrong-type-arg))

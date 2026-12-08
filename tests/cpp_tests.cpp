@@ -1,5 +1,12 @@
 #include "guile_cpp/vm.hpp"
+#include "guile_cpp/runtime_views.hpp"
+#include "guile_cpp/bytecode_ops.hpp"
+#if defined(__aarch64__) && defined(__APPLE__)
+#include "../src/jit/jit_internal.hpp"
+#include "../src/jit/jit_ir.hpp"
+#endif
 #include <iostream>
+#include <type_traits>
 #include <cassert>
 #include <cmath>
 #include <string>
@@ -30,11 +37,10 @@ static void check_eval(const std::string& name, const std::string& expr, const s
 }
 
 int main() {
-    volatile int stack_anchor = 0;
     auto& v = vm();
 
-    // First test core VM without boot-9
-    v.init(const_cast<int*>(&stack_anchor), false);
+    // First test core VM without boot-9 (use real hardware frame address so ASan fake stack cannot skew bounds)
+    v.init(__builtin_frame_address(0), false);
 
     // 1. Arithmetic & Numeric Tower
     check_eval("fixnum add", "(+ 1 2 3 4)", "10");
@@ -884,14 +890,14 @@ int main() {
             "  (define (alloc-loop n) "
             "    (let loop ((i 0) (p '())) "
             "      (if (= i n) p (loop (+ i 1) (cons i 0.5))))) "
-            "  (let ((res (alloc-loop 250000))) "
+            "  (let ((res (alloc-loop 450000))) "
             "    (let* ((s1 (gc-stats)) "
             "           (gc1 (cdr (assq 'gc-times s1))) "
             "           (tot1 (cdr (assq 'total-cells-allocated s1))) "
             "           (live (gc-live-object-stats))) "
             "      (and (> gc1 gc0) "
             "           (> (- tot1 tot0) 100000) "
-            "           (= (car res) 249999) "
+            "           (= (car res) 449999) "
             "           (pair? (assoc \"pair\" live))))))",
             "#t");
     }
@@ -1434,13 +1440,15 @@ int main() {
         {
             auto& h = vm().heap();
             SCM old_vec = vm().make_vector(4, SCM::from_fixnum(0));
-            SCM old_pair = vm().cons(SCM::from_fixnum(1), SCM::from_fixnum(2));
+            SCM old_pair = vm().cons(imm_fixnum(1), imm_fixnum(2));
             YoungAllocScope ys(h);
             auto mutate_and_drop = [&h](SCM* vp, SCM* pp) __attribute__((noinline)) {
-                SCM young_p = vm().cons(SCM::from_fixnum(99), SCM_EOL);
-                as_obj<VectorObj>(*vp)->elts[0] = young_p;
-                h.write_barrier(as_obj<VectorObj>(*vp), young_p);
-                set_car(*pp, young_p);
+                HandleScope hs(h);
+                Handle h_pp = hs.create(*pp);
+                Handle h_yp = hs.create(vm().cons(imm_fixnum(99), SCM_EOL_R));
+                auto* vo = as_obj<VectorObj>(*vp);
+                vo->elts.set(h, vo, 0, h_yp.get());
+                set_car(h_pp, h_yp);
                 *vp = SCM_BOOL_F;
                 *pp = SCM_BOOL_F;
             };
@@ -1682,6 +1690,1386 @@ int main() {
             "               (ms-ok (ms m1 m2 (list <integer>)))) "
             "          (list eq-list memq-cyc copy-cyc eq-struct eq-arr ms-err ms-ok))))))",
             "(#t wrong-type-arg wrong-type-arg #t #t wrong-type-arg #t)");
+
+        // Architecture tests: ScmRootVec non-LIFO intrusive list, HandleScope, and noexcept GC / throwing smob finalizer
+        {
+            auto check_arch = [](const char* name, bool cond) {
+                if (cond) { ++g_pass; }
+                else { ++g_fail; std::cerr << "FAIL: " << name << "\n"; }
+            };
+            auto& v = vm();
+            auto& h = v.heap();
+
+            // 1. Out-of-order ScmRootVec destruction must not corrupt remaining root spans
+            auto v1 = std::make_unique<ScmRootVec>(h);
+            auto v2 = std::make_unique<ScmRootVec>(h);
+            v1->push_back(v.make_string("root-v1-alive"));
+            v2->push_back(v.make_string("root-v2-alive"));
+            v1.reset(); // Destroy older span FIRST (non-LIFO!)
+            h.collect();
+            for (int i = 0; i < 200; ++i) (void)v.make_string("churn-padding");
+            h.collect();
+            bool v2_ok = false;
+            {
+                NoGcScope no_gc(h);
+                v2_ok = is_string((*v2)[0]) && as_obj<StringObj>((*v2)[0])->view(no_gc) == "root-v2-alive";
+            }
+            v2.reset();
+            check_arch("Arch: ScmRootVec non-LIFO unlink preserves active spans across GC", v2_ok);
+
+            // 2. HandleScope roots SCM values across GC and restores watermark on exit
+            size_t mark0 = h.handle_stack_size();
+            bool hs_ok = false;
+            {
+                HandleScope hs(h);
+                Handle hs1 = hs.create(v.make_string("handle-alive"));
+                h.collect();
+                for (int i = 0; i < 200; ++i) (void)v.make_string("handle-churn");
+                h.collect();
+                {
+                    NoGcScope no_gc(h);
+                    hs_ok = is_string(hs1.get()) && as_obj<StringObj>(hs1.get())->view(no_gc) == "handle-alive";
+                }
+            }
+            check_arch("Arch: HandleScope roots across GC and restores watermark", hs_ok && h.handle_stack_size() == mark0);
+
+            // 3. Smob finalizer throwing an exception runs outside GC and never wedges in_gc_
+            static int fin_called = 0;
+            SmobTypeInfo sinfo;
+            sinfo.name = "test-throw-smob";
+            sinfo.free_fn = [](SCM) {
+                ++fin_called;
+                throw std::runtime_error("smob finalizer error");
+            };
+            size_t smob_t = v.make_smob_type(sinfo);
+            struct SmobAllocHelper {
+                [[gnu::noinline]] static void alloc_one(Heap& heap, size_t t) {
+                    (void)heap.alloc_scm<SmobObj>(t);
+                }
+                [[gnu::noinline]] static uintptr_t scrub_stack() {
+                    volatile uintptr_t buf[512];
+                    for (int i = 0; i < 512; ++i) buf[i] = 0;
+                    return buf[0];
+                }
+            };
+            for (int i = 0; i < 4; ++i) SmobAllocHelper::alloc_one(h, smob_t);
+            (void)SmobAllocHelper::scrub_stack();
+            // Run GC twice (two-phase finalization + subsequent reclamation)
+            size_t gc_before = h.gc_times();
+            h.collect();
+            h.collect();
+            size_t gc_after = h.gc_times();
+            check_arch("Arch: throwing smob finalizer does not wedge in_gc_ or abort GC",
+                       gc_after >= gc_before + 2 && fin_called >= 1);
+
+            // 4. Phase 1 GC safety primitives: GcSlot, VarFlag, PinnedStringView, DisallowGC
+            {
+                // VarFlag typed helpers
+                SCM v_scm = h.alloc_scm<VariableObj>(SCM::from_fixnum(1));
+                auto* vo = as_obj<VariableObj>(v_scm);
+                bool vf_ok = !has_var_flag(vo, VarFlag::JitGuard);
+                set_var_flag(vo, VarFlag::JitGuard);
+                vf_ok = vf_ok && has_var_flag(vo, VarFlag::JitGuard) && !has_var_flag(vo, VarFlag::FastArith);
+                clear_var_flag(vo, VarFlag::JitGuard);
+                vf_ok = vf_ok && !has_var_flag(vo, VarFlag::JitGuard);
+                check_arch("Arch: VarFlag typed helpers set/test/clear cleanly", vf_ok);
+
+                // GcSlot write-barrier enforcement on BoxObj
+                SCM b_scm = h.alloc_scm<BoxObj>(SCM::from_fixnum(10));
+                auto* bx = as_obj<BoxObj>(b_scm);
+                bx->val.set(h, bx, SCM::from_fixnum(42));
+                check_arch("Arch: GcSlot::set updates slot and preserves value",
+                           bx->val.get() == SCM::from_fixnum(42));
+
+                // PinnedStringView pins StringBuf against aggressive compaction
+                SCM s_scm = v.make_string(std::string(512, 'a') + "hello-pinned");
+                PinnedStringView psv(s_scm);
+                SCM sub_scm = h.alloc_scm<StringObj>(psv.buf_handle(), 512, 12, false);
+                s_scm = SCM_BOOL_F; // drop original full string; only slice remains
+                bool pin_ok = false;
+                {
+                    PinnedStringView psv(sub_scm);
+                    const char* ptr_before = psv.data();
+                    h.compact_strings(true); // must NOT reallocate while PinnedStringView holds shared_ptr!
+                    pin_ok = (psv.data() == ptr_before) && (psv.view() == "hello-pinned");
+                }
+                check_arch("Arch: PinnedStringView prevents StringBuf relocation during aggressive compaction", pin_ok);
+
+                // DisallowGC nesting depth
+                uint32_t d0 = h.no_gc_depth();
+                bool d_ok = (d0 == 0);
+                {
+                    DisallowGC ng1(h);
+                    d_ok = d_ok && (h.no_gc_depth() == 1);
+                    {
+                        DisallowGC ng2(h);
+                        d_ok = d_ok && (h.no_gc_depth() == 2);
+                    }
+                    d_ok = d_ok && (h.no_gc_depth() == 1);
+                }
+                d_ok = d_ok && (h.no_gc_depth() == 0);
+                check_arch("Arch: DisallowGC RAII nesting depth", d_ok);
+            }
+
+            // 5. Phase 3 Standalone EscapeAnalysis unit tests
+            {
+                auto eval_cl = v.eval_string("(module-eval-closure (current-module))");
+                auto analyze = [&](const char* fn_name, const char* formals_s, const char* body_s) {
+                    SCM fn_sym = fn_name ? v.make_symbol(fn_name) : SCM_BOOL_F;
+                    SCM formals = v.read_from_string(formals_s);
+                    SCM body = v.read_from_string(body_s);
+                    return bytecode_analyze_escape(fn_sym, formals, body, eval_cl);
+                };
+                auto has_sym = [&](const std::vector<SCM>& vec, const char* nm) {
+                    SCM s = v.make_symbol(nm);
+                    for (SCM x : vec) if (x == s) return true;
+                    return false;
+                };
+
+                // (a) cpstak-style call-only continuation: k is bit 3, has_escaping_lambda == false!
+                auto r_cps = analyze("takl", "(x y z k)",
+                    "((if (not (< y x)) (k z) (takl (- x 1) y z (lambda (v1) (takl (- y 1) z x (lambda (v2) (k v2)))))))");
+                check_arch("EscapeAnalysis: cpstak call-only continuation keeps has_escaping_lambda=false",
+                           r_cps.call_only_arg_mask == (1u << 3) && !r_cps.has_escaping_lambda);
+
+                // (b) Unused parameter (letrec-closure-environment-sharing): must NOT be marked call-only!
+                auto r_unused = analyze("f", "(x k)", "((+ x 1))");
+                check_arch("EscapeAnalysis: unused parameter is NOT call-only (saw_call=false)",
+                           r_unused.call_only_arg_mask == 0);
+
+                // (c) Escaping continuation parameter (returned in a pair): NOT call-only!
+                auto r_esc_param = analyze("f", "(x k)", "((cons k (k x)))");
+                check_arch("EscapeAnalysis: escaping parameter is NOT call-only",
+                           r_esc_param.call_only_arg_mask == 0);
+
+                // (d) Mixed call-only param + genuinely escaping lambda passed to k: has_escaping_lambda == true!
+                auto r_mixed = analyze("f", "(x k)",
+                    "((k (lambda () x)))");
+                check_arch("EscapeAnalysis: mixed escaping lambda sets has_escaping_lambda=true",
+                           r_mixed.call_only_arg_mask == (1u << 1) && r_mixed.has_escaping_lambda &&
+                           has_sym(r_mixed.captured_syms, "x"));
+
+                // (e) Shadowed quote does not hide inner set! mutation!
+                auto r_shadow = analyze(nullptr, "(x)",
+                    "((let ((quote (lambda (v) v))) (quote (set! x 99)) x))");
+                check_arch("EscapeAnalysis: shadowed quote preserves set! mutation tracking",
+                           has_sym(r_shadow.mutated_syms, "x"));
+            }
+
+            // 6. Refactoring 2 & 4 structural invariants: GcSlot, JIT ABI layout, exhaustive OpTraits
+            {
+                static_assert(!std::is_copy_assignable_v<GcSlot>);
+                static_assert(!std::is_assignable_v<GcSlot&, SCM>);
+                static_assert(sizeof(GcSlot) == sizeof(SCM) && alignof(GcSlot) == alignof(SCM));
+                static_assert(std::is_same_v<decltype(PairObj::car), GcSlot>);
+                static_assert(std::is_same_v<decltype(PairObj::cdr), GcSlot>);
+                static_assert(std::is_same_v<decltype(ClosureObj::bytecode), GcSlot>);
+                static_assert(std::is_same_v<decltype(StructObj::vtable), GcSlot>);
+
+                PairObj p_probe(SCM_BOOL_T, SCM_BOOL_F);
+                auto p_base = reinterpret_cast<uintptr_t>(&p_probe);
+                check_arch("JIT ABI: PairObj car@+16, cdr@+24, sizeof==32",
+                           sizeof(PairObj) == 32 &&
+                           (reinterpret_cast<uintptr_t>(&p_probe.car) - p_base) == 16 &&
+                           (reinterpret_cast<uintptr_t>(&p_probe.cdr) - p_base) == 24);
+
+                ClosureObj cl_probe(SCM_EOL, SCM_EOL, SCM_EOL);
+                auto cl_base = reinterpret_cast<uintptr_t>(&cl_probe);
+                check_arch("JIT ABI: ClosureObj bytecode@+16, inline_upvals@+24",
+                           (reinterpret_cast<uintptr_t>(&cl_probe.bytecode) - cl_base) == 16 &&
+                           (reinterpret_cast<uintptr_t>(cl_probe.inline_upvals_ptr()) - cl_base) == 24);
+
+                check_arch("OpMeta (bytecode_ops.def): fixed-width ISA, guards & side-effect flags exact",
+                           OP_NUM_OPS == 100 &&
+                           op_guard_kind(OP_ADD2) == GuardKind::Arith &&
+                           op_guard_kind(OP_CAR) == GuardKind::Core &&
+                           op_guard_kind(OP_PRIM_EQ) == GuardKind::Core &&
+                           op_guard_kind(OP_PRIM_CONS) == GuardKind::None &&
+                           op_is_branch(OP_JUMP) && op_is_branch(OP_JUMP_IF_FALSE) &&
+                           !op_is_branch(OP_ADD2) &&
+                           op_jit_eligible(OP_VEC_SET) && op_has_side_effect(OP_VEC_SET) &&
+                           op_jit_eligible(OP_GLOBAL_SET) && op_has_side_effect(OP_GLOBAL_SET) &&
+                           !op_jit_eligible(OP_DEFINE_GLOBAL) && op_has_side_effect(OP_DEFINE_GLOBAL) &&
+                           op_has_side_effect(OP_NUM_OPS));
+            }
+
+            // 7. ScmRootSpan roots HEAP-allocated SCM arrays across Major GC (not on C stack!)
+            {
+                static_assert(std::is_constructible_v<RootedScm, const Handle&>,
+                              "RootedScm must accept Handle");
+                static_assert(std::is_constructible_v<RootedScm, ImmScm>,
+                              "RootedScm must accept ImmScm");
+                static_assert(!std::is_constructible_v<RootedScm, SCM>,
+                              "RootedScm must forbid bare SCM at compile time");
+                {
+                    NoGcScope no_gc(v.heap());
+                    check_arch("NoGcScope increments Heap::no_gc_depth()", v.heap().no_gc_depth() == 1);
+                }
+                check_arch("NoGcScope restores Heap::no_gc_depth() on exit", v.heap().no_gc_depth() == 0);
+                auto arr = std::make_unique<SCM[]>(3);
+                arr[0] = v.cons(imm_fixnum(11), imm_fixnum(22));
+                arr[1] = v.make_string("rooted-span-str");
+                arr[2] = v.make_vector(2, SCM::from_fixnum(33));
+                ScmRootSpan span(v.heap(), arr.get(), 3);
+                (void)SmobAllocHelper::scrub_stack();
+                v.heap().collect();
+                check_arch("ScmRootSpan preserves heap-allocated SCM array across Major GC",
+                           is_pair(arr[0]) && car(arr[0]).to_fixnum() == 11 &&
+                           is_string(arr[1]) && as_obj<StringObj>(arr[1])->to_std_string() == "rooted-span-str" &&
+                           is_vector(arr[2]) && as_obj<VectorObj>(arr[2])->elts[0].to_fixnum() == 33);
+            }
+
+            // 8. run_pending_finalizers keeps remaining queued SMOBs alive without tracing dead children
+            {
+                static int g_fin_gc_runs = 0;
+                static int g_mark_after_fin_bad = 0;
+                g_fin_gc_runs = 0;
+                g_mark_after_fin_bad = 0;
+                SmobTypeInfo ti;
+                ti.name = "gc-triggering-smob";
+                ti.mark = [](SCM s, std::function<void(SCM)>&) {
+                    auto* sm = as_obj<SmobObj>(s);
+                    if (sm->fin_queued || sm->finalized) ++g_mark_after_fin_bad;
+                };
+                ti.free_fn = [](SCM) {
+                    ++g_fin_gc_runs;
+                    vm().heap().collect();
+                };
+                size_t stype = v.make_smob_type(ti);
+                SmobAllocHelper::alloc_one(v.heap(), stype);
+                SmobAllocHelper::alloc_one(v.heap(), stype);
+                (void)SmobAllocHelper::scrub_stack();
+                v.heap().collect();
+                v.heap().collect();
+                check_arch("run_pending_finalizers finalizes queued SMOBs safely without re-tracing dead children",
+                           g_fin_gc_runs >= 1 && g_mark_after_fin_bad == 0);
+            }
+
+            // 9. Per-VM GOOPS port-class isolation AND Heap::shutdown() never double-finalizes SMOBs
+            {
+                static int g_shutdown_fin_count = 0;
+                g_shutdown_fin_count = 0;
+                bool v2_iso = false;
+                {
+                    VM v2;
+                    v2.init(__builtin_frame_address(0), false);
+                    v2_iso = (v2.goops_port_classes.size() == 4 && v2.goops_hell.empty()) &&
+                             v2.eval_string("((lambda (x) (+ x 1)) 41)").to_fixnum() == 42;
+                    SmobTypeInfo ti;
+                    ti.name = "shutdown-once-smob";
+                    ti.free_fn = [](SCM) {
+                        ++g_shutdown_fin_count;
+                    };
+                    size_t stype = v2.make_smob_type(ti);
+                    SmobAllocHelper::alloc_one(v2.heap(), stype);
+                    (void)SmobAllocHelper::scrub_stack();
+                    v2.heap().collect(); // finalizes SMOB (marks finalized=true, leaves shell on head_ until next GC)
+                    // v2 destructor calls bytecode_reset_engine() & Heap::shutdown(&v2)!
+                }
+                v.heap().collect(); // must not see dangling active_bc/saved_active_bcs from destroyed v2!
+                check_arch("Heap::shutdown does not double-finalize SMOBs and keeps per-VM GOOPS port classes isolated",
+                           v2_iso && g_shutdown_fin_count == 1);
+            }
+
+            // 10. Heap::shutdown() finalizes queued-but-unrun SMOBs exactly once before destroying head_
+            {
+                static int g_queued_fin_count = 0;
+                static bool g_queued_child_alive = false;
+                g_queued_fin_count = 0;
+                g_queued_child_alive = false;
+                {
+                    VM v3;
+                    v3.init(__builtin_frame_address(0), false);
+                    SmobTypeInfo ti;
+                    ti.name = "shutdown-queued-smob";
+                    ti.free_fn = [](SCM s) {
+                        ++g_queued_fin_count;
+                        // Accessing the SMOB's own fields during shutdown Pass 1 must still be valid!
+                        if (as_obj<SmobObj>(s)->tag == ObjTag::Smob) {
+                            g_queued_child_alive = true;
+                        }
+                    };
+                    size_t stype = v3.make_smob_type(ti);
+                    // Allocate live SMOB (never collected prior to shutdown) — shutdown must finalize it once
+                    HandleScope hs(v3.heap());
+                    Handle h_live = hs.create(v3.heap().alloc_scm<SmobObj>(stype));
+                    (void)h_live;
+                }
+                check_arch("Heap::shutdown finalizes unfinalized SMOBs safely in Pass 1 before deleting head_",
+                           g_queued_fin_count == 1 && g_queued_child_alive);
+            }
+
+            // 11. 64-bit Lehmer GCD worst-case Fibonacci & adversarial inputs (zero signed i128 overflow UB under UBSan)
+            {
+                BigInt f0(int64_t{1}), f1(int64_t{1});
+                for (int i = 0; i < 600; ++i) {
+                    BigInt nxt = BigInt::add(f0, f1);
+                    f0 = std::move(f1);
+                    f1 = std::move(nxt);
+                }
+                BigInt g_fib = BigInt::gcd(f1, f0);
+                // Also test large multi-limb GCD with common factor
+                BigInt factor = BigInt::add(BigInt::mul_2exp(BigInt(int64_t{1}), 190), BigInt(int64_t{123456789}));
+                BigInt p1 = BigInt::mul(f1, factor);
+                BigInt p2 = BigInt::mul(f0, factor);
+                BigInt g_scaled = BigInt::gcd(p1, p2);
+                check_arch("BigInt::gcd 64-bit Lehmer worst-case Fibonacci & scaled inputs (UBSan clean)",
+                           BigInt::cmp(g_fib, BigInt(int64_t{1})) == 0 && BigInt::cmp(g_scaled, factor) == 0);
+            }
+
+            // 12. SchemeThrow & std::exception_ptr payloads are automatically GC-rooted across Minor & Major GC (#2)
+            {
+                std::exception_ptr eptr;
+                {
+                    YoungAllocScope ys(h);
+                    HandleScope hs(h);
+                    Handle h_tag = hs.create(v.make_symbol("exc-gc-root"));
+                    Handle h_p = hs.create(v.cons(RootedScm::from_rooted(SCM::from_fixnum(777)),
+                                                  RootedScm::from_rooted(SCM::from_fixnum(888))));
+                    Handle h_args = hs.create(v.list1(h_p));
+                    try {
+                        throw SchemeThrow(h_tag.get(), h_args.get());
+                    } catch (...) {
+                        eptr = std::current_exception();
+                    }
+                }
+                // Force both young allocation pressure & full major GC while payload lives ONLY inside std::exception_ptr!
+                for (int i = 0; i < 500; ++i) {
+                    (void)v.cons(RootedScm::from_rooted(SCM::from_fixnum(i)), SCM_EOL_R);
+                }
+                h.collect();
+                h.collect();
+                bool survived = false;
+                try {
+                    std::rethrow_exception(eptr);
+                } catch (const SchemeThrow& ex) {
+                    survived = is_symbol(ex.key) && is_pair(ex.args) && is_pair(car(ex.args)) &&
+                               car(car(ex.args)) == SCM::from_fixnum(777) &&
+                               cdr(car(ex.args)) == SCM::from_fixnum(888);
+                }
+                check_arch("SchemeThrow payload inside std::exception_ptr survives Minor & Major GC", survived);
+            }
+
+            // 13. ScmRootVec private-encapsulated reserve/assign/alloc_vector under GC (#3)
+            {
+                ScmRootVec rv(h);
+                rv.reserve(64);
+                for (int i = 0; i < 64; ++i) {
+                    rv.push_back(v.cons(RootedScm::from_rooted(SCM::from_fixnum(i)), SCM_EOL_R));
+                }
+                h.collect();
+                SCM vec_scm = h.alloc_vector(rv);
+                bool ok = rv.empty() && is_vector(vec_scm) && as_obj<VectorObj>(vec_scm)->elts.size() == 64 &&
+                          is_pair(as_obj<VectorObj>(vec_scm)->elts[63]) &&
+                          car(as_obj<VectorObj>(vec_scm)->elts[63]) == SCM::from_fixnum(63);
+                check_arch("ScmRootVec safe API + Heap::alloc_vector preserves roots across GC", ok);
+            }
+
+            // 14. BigInt LimbAlloc exception safety & zero-length to_be_bytes (Round 16)
+            {
+                BigInt bi(int64_t{123456789});
+                bool threw_alloc = false;
+                try {
+                    (void)bi.alloc_uninit(BigInt::MAX_LIMBS + 1);
+                } catch (const std::overflow_error&) {
+                    threw_alloc = true;
+                }
+                bool threw_reserve = false;
+                try {
+                    bi.reserve(BigInt::MAX_LIMBS + 1);
+                } catch (const std::overflow_error&) {
+                    threw_reserve = true;
+                }
+                // bi must still be intact, inline, and destroy cleanly without corrupting LimbPool!
+                bool intact = threw_alloc && threw_reserve &&
+                              bi.capacity() == BigInt::INLINE_CAP &&
+                              BigInt::cmp(bi, BigInt(int64_t{123456789})) == 0;
+                // Zero-length to_be_bytes with nullptr must not invoke memset(nullptr, 0, 0) UB!
+                BigInt zero(int64_t{0});
+                bool zero_be_ok = BigInt::to_be_bytes(zero.view(), nullptr, 0);
+                check_arch("BigInt LimbAlloc exception safety & zero-length to_be_bytes(nullptr, 0)",
+                           intact && zero_be_ok);
+            }
+
+            // 15. BigInt::fdiv_qr aliased outputs + BigInt(BigIntView) normalization (H11)
+            {
+                BigInt a = BigInt::neg(BigInt::add_ui(BigInt::ui_pow_ui(10, 60), 12345));
+                BigInt b = BigInt::add_ui(BigInt::ui_pow_ui(10, 48), 6789);
+                BigInt q_ref, r_ref;
+                BigInt::fdiv_qr(a.view(), b.view(), q_ref, r_ref);
+                // Alias r with b (must not UAF when tdiv_qr frees b's heap limbs!)
+                BigInt q_alias, r_alias = b;
+                BigInt::fdiv_qr(a.view(), r_alias.view(), q_alias, r_alias);
+                bool alias_ok = (BigInt::cmp(q_ref, q_alias) == 0) && (BigInt::cmp(r_ref, r_alias) == 0);
+                // Unnormalized BigIntView with trailing zero limbs must normalize on construction
+                uint64_t raw_limbs[4] = {42ULL, 0ULL, 0ULL, 0ULL};
+                BigIntView unnorm{raw_limbs, 4, false};
+                BigInt norm_bi(unnorm);
+                uint64_t zero_limbs[2] = {0ULL, 0ULL};
+                BigInt neg_zero_bi(BigIntView{zero_limbs, 2, true});
+                bool norm_ok = (norm_bi.size() == 1) && norm_bi.fits_i64() && (norm_bi.to_i64() == 42) &&
+                               neg_zero_bi.is_zero() && (neg_zero_bi.sgn() == 0);
+                check_arch("BigInt::fdiv_qr aliased output safety & BigInt(BigIntView) normalization (H11)",
+                           alias_ok && norm_ok);
+            }
+
+            // 16. P0 Regression: ARM64 JIT OP_VECTORP must return #t for WeakVector
+            {
+                SCM r = v.eval_string(
+                    "(let ((wv (make-weak-vector 3)) "
+                    "      (chk (lambda (x) (vector? x)))) "
+                    "  (let loop ((i 0) (acc #t)) "
+                    "    (if (< i 500) (loop (+ i 1) (and acc (chk wv))) acc)))");
+                check_arch("JIT OP_VECTORP returns #t for WeakVector", r == SCM_BOOL_T);
+            }
+
+            // 17. P0 Regression: Cyclic formals inside letrec lambda must error, not hang
+            {
+                SCM r = v.eval_string(
+                    "(catch #t "
+                    "  (lambda () "
+                    "    (let ((fm (list 'a 'b))) "
+                    "      (set-cdr! (cdr fm) fm) "
+                    "      (primitive-eval `(letrec ((f (lambda ,fm 1))) f)) "
+                    "      #f)) "
+                    "  (lambda (key . args) #t))");
+                check_arch("letrec cyclic lambda formals throws error instead of hanging", r == SCM_BOOL_T);
+            }
+
+            // 18. P0 Regression: truncated-print respects char_budget on huge vectors
+            {
+                SCM r = v.eval_string(
+                    "(let ((s (call-with-output-string "
+                    "           (lambda (p) (truncated-print (make-vector 100000 1) #:port p #:width 20))))) "
+                    "  (<= (string-length s) 24))");
+                check_arch("truncated-print respects char_budget on huge vectors", r == SCM_BOOL_T);
+            }
+
+            // 19. P0 Regression: Guardian resurrecting a FluidObj preserves its dynamic-state value
+            //     and never recycles its fluid ID to a subsequent (make-fluid).
+            //     Allocate a small batch of fluids so an unrelated recycled malloc address in
+            //     main()'s large conservative C stack frame cannot pin the lone test fluid.
+            {
+                SCM r = v.eval_string(
+                    "(let ((g (make-guardian))) "
+                    "  (let lp ((i 0)) "
+                    "    (if (< i 16) "
+                    "        (begin "
+                    "          (let ((f (make-fluid))) "
+                    "            (fluid-set! f 'alive-val) "
+                    "            (g f)) "
+                    "          (lp (+ i 1))))) "
+                    "  (let scrub ((n 32)) "
+                    "    (if (> n 0) (begin (equal? (list 1 2 3 4) (list 1 2 3 4)) (scrub (- n 1))) 0)) "
+                    "  (gc) (gc) "
+                    "  (let* ((resurrected (g)) "
+                    "         (fresh (make-fluid))) "
+                    "    (fluid-set! fresh 'fresh-val) "
+                    "    (and (fluid? resurrected) "
+                    "         (eq? (fluid-ref resurrected) 'alive-val) "
+                    "         (eq? (fluid-ref fresh) 'fresh-val))))");
+                check_arch("Guardian-resurrected FluidObj preserves dynamic-state slot after GC", r == SCM_BOOL_T);
+            }
+
+            // 20. H2 Regression: dead pure push with FP arithmetic must pass verify_ir
+            {
+                SCM r = v.eval_string(
+                    "(begin "
+                    "  (define (h2-fn x) "
+                    "    (let loop ((i 0) (acc 0.0)) "
+                    "      (if (< i 500) "
+                    "          (loop (+ i 1) (+ acc (+ (+ x 2.5) (begin #t 3.5)))) "
+                    "          acc))) "
+                    "  (list (h2-fn 1.5) h2-fn))");
+                bool val_ok = is_pair(r) && car(r).is_heap() && as_obj<Obj>(car(r))->tag == ObjTag::Real &&
+                              std::fabs(as_obj<RealObj>(car(r))->val - 3750.0) < 1e-9;
+                bool ir_ok = true;
+#if defined(__aarch64__) && defined(__APPLE__)
+                SCM fn_scm = car(cdr(r));
+                if (is_closure(fn_scm) && is_bytecode(as_obj<ClosureObj>(fn_scm)->bytecode)) {
+                    ClosureObj* cl = as_obj<ClosureObj>(fn_scm);
+                    BytecodeObj* bc = as_obj<BytecodeObj>(cl->bytecode);
+                    std::unordered_map<BytecodeObj*, int> cmap;
+                    cmap[bc] = 0;
+                    jit::PrepassInfo info;
+                    ir_ok = jit::run_prepass(cl, bc, 0, cmap, {}, info);
+                    if (ir_ok) {
+                        jit::IrFunc ir;
+                        ir_ok = jit::build_ir(bc, info, bc->max_locals, bc->max_locals, ir);
+                        if (ir_ok) {
+                            jit::IrOptConfig cfg{};
+                            cfg.opt_type = true;
+                            cfg.opt_licm = true;
+                            cfg.opt_dce = true;
+                            cfg.verify_ir = true;
+                            std::string err;
+                            ir_ok = jit::optimize_ir(ir, cfg) && jit::verify_ir(ir, &err);
+                        }
+                    }
+                } else {
+                    ir_ok = false;
+                }
+#endif
+                check_arch("H2: dead pure push with live unboxed FP D-reg passes verify_ir & computes 3750.0",
+                           val_ok && ir_ok);
+            }
+
+            // 21. M10 & #6 Negative Unit Tests: verify_ir must REJECT corrupted IR annotations
+            {
+                bool neg_ok = true;
+#if defined(__aarch64__) && defined(__APPLE__)
+                SCM fn_scm = v.eval_string(
+                    "(begin "
+                    "  (define (vneg-fn a b) "
+                    "    (let loop ((i 0) (s 0)) "
+                    "      (if (< i a) (loop (+ i 1) (+ s b)) s))) "
+                    "  (vneg-fn 5 3) "
+                    "  vneg-fn)");
+                if (is_closure(fn_scm) && is_bytecode(as_obj<ClosureObj>(fn_scm)->bytecode)) {
+                    ClosureObj* cl = as_obj<ClosureObj>(fn_scm);
+                    BytecodeObj* bc = as_obj<BytecodeObj>(cl->bytecode);
+                    std::unordered_map<BytecodeObj*, int> cmap;
+                    cmap[bc] = 0;
+                    jit::PrepassInfo info;
+                    jit::IrFunc base_ir;
+                    jit::IrOptConfig cfg{};
+                    cfg.opt_type = true;
+                    cfg.opt_licm = true;
+                    cfg.opt_dce = true;
+                    cfg.verify_ir = false;
+                    std::string err;
+                    bool built = jit::run_prepass(cl, bc, 0, cmap, {}, info) &&
+                                 jit::build_ir(bc, info, bc->max_locals, bc->max_locals, base_ir) &&
+                                 jit::optimize_ir(base_ir, cfg) &&
+                                 jit::verify_ir(base_ir, &err);
+                    neg_ok = built;
+
+                    // (a) elide_cluster_guard set on a non-global/non-call instruction (e.g. OP_LOCAL_REF)
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (inst.op == OP_LOCAL_REF && !inst.dead && !inst.skip_op) {
+                                    inst.elide_cluster_guard = true;
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+
+                    // (b) const_fold_valid carrying an unrooted heap SCM
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (inst.op == OP_LOCAL_REF && !inst.dead && !inst.skip_op) {
+                                    inst.const_fold_valid = true;
+                                    inst.const_fold_bits = SCM::from_obj(bc).bits;
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+
+                    // (c) Unbalanced dead=true on a single pure push without paired dead OP_POP
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (jit::is_pure_producer_for_dce(inst.op) && !inst.dead && !inst.skip_op &&
+                                    inst.sd_after != inst.sd_before) {
+                                    inst.dead = true;
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+
+                    // (d) Orphan preheader_hoists attached to block 0 with non-existent loop_header_bb
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        jit::IrHoistItem hi{};
+                        hi.kind = jit::IrHoistKind::GuardClusterValid;
+                        hi.loop_header_bb = 9999;
+                        mut.blocks[0].preheader_hoists.push_back(hi);
+                        neg_ok = !jit::verify_ir(mut, &err);
+                    }
+
+                    // (e) Bogus skip_op=true on an instruction not marked in prepass->skip_op_at
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (!inst.skip_op) {
+                                    inst.skip_op = true;
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+
+                    // (f) Out-of-range licm_hoist_slot on OP_GLOBAL_REF
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (!inst.dead && !inst.skip_op) {
+                                    inst.op = OP_GLOBAL_REF;
+                                    inst.licm_hoist_slot = mut.num_licm_slots + 3;
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+
+                    // (g) const_fold_valid carrying an unrooted heap SCM pointer
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (!inst.dead && !inst.skip_op) {
+                                    inst.op = OP_LOCAL_REF;
+                                    inst.const_fold_valid = true;
+                                    inst.const_fold_bits = SCM::from_obj(bc).bits;
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+
+                    // (h) Out-of-range GlobalIdx on OP_GLOBAL_REF
+                    if (neg_ok) {
+                        jit::IrFunc mut = base_ir;
+                        bool mutated = false;
+                        for (auto& blk : mut.blocks) {
+                            for (auto& inst : blk.insts) {
+                                if (!inst.dead && !inst.skip_op) {
+                                    inst.op = OP_GLOBAL_REF;
+                                    inst.word0 = enc_u24(OP_GLOBAL_REF, static_cast<uint32_t>(bc->globals.size() + 7));
+                                    mutated = true;
+                                    break;
+                                }
+                            }
+                            if (mutated) break;
+                        }
+                        neg_ok = mutated && !jit::verify_ir(mut, &err);
+                    }
+                } else {
+                    neg_ok = false;
+                }
+#endif
+                check_arch("M10/#6/JIT-H4: verify_ir rejects corrupted guards, heap const_fold, unbalanced dead, orphan hoist, bogus skip_op, bad unbox & OOB global",
+                           neg_ok);
+            }
+
+            // 22. H3 Regression: ReadDepthGuard must not leak g_read_depth on repeated caught deep-read / stack-overflow
+            {
+                SCM r = v.eval_string(
+                    "(let ((deep (string-append (make-string 2200 #\\() \"1\" (make-string 2200 #\\)))) "
+                    "      (errs 0)) "
+                    "  (do ((i 0 (+ i 1))) ((= i 12)) "
+                    "    (catch #t "
+                    "      (lambda () (read (open-input-string deep))) "
+                    "      (lambda (k . a) (set! errs (+ errs 1))))) "
+                    "  (and (= errs 12) "
+                    "       (equal? (read (open-input-string \"((1 2) (3 4))\")) '((1 2) (3 4)))))");
+                check_arch("H3: ReadDepthGuard recovers cleanly after repeated deep read errors", r == SCM_BOOL_T);
+            }
+
+            // 23. H4 Regression: nested eval/apply callout restores active_base cleanly for make-stack
+            {
+                SCM r = v.eval_string(
+                    "(begin "
+                    "  (debug-enable 'debug) "
+                    "  (define (h4-outer x) "
+                    "    (let ((v (eval `(+ ,x 10) (interaction-environment)))) "
+                    "      (let ((st (make-stack #t))) "
+                    "        (list v (stack? st) (> (stack-length st) 0))))) "
+                    "  (let ((res (h4-outer 32))) "
+                    "    (debug-disable 'debug) "
+                    "    (equal? res '(42 #t #t))))");
+                check_arch("H4: nested eval callout restores active_base cleanly for make-stack", r == SCM_BOOL_T);
+            }
+
+            // 24. M5 Regression: named-let HOF lambda matcher rejects duplicate formals (throws error) and runs normal HOFs
+            {
+                SCM r = v.eval_string(
+                    "(begin "
+                    "  (use-modules (srfi srfi-1)) "
+                    "  (let ((r1 (catch #t "
+                    "              (lambda () "
+                    "                (primitive-eval "
+                    "                  '(let loop ((n 3)) "
+                    "                     (if (= n 0) "
+                    "                         (fold (lambda (x x) x) 0 '(1 2 3)) "
+                    "                         (loop (- n 1)))))) "
+                    "              (lambda (k . a) 'caught-dup-formal))) "
+                    "        (r2 (let loop ((n 3)) "
+                    "              (if (= n 0) "
+                    "                  (map (lambda (x) (+ x 10)) '(1 2 3)) "
+                    "                  (loop (- n 1)))))) "
+                    "    (and (eq? r1 'caught-dup-formal) (equal? r2 '(11 12 13)))))");
+                check_arch("M5: named-let HOF lambda matcher rejects duplicate formals and runs normal HOFs", r == SCM_BOOL_T);
+            }
+
+            // 25. R2 Regression: BigInt::gcd on extreme multi-limb worst-case Fibonacci Lehmer inputs
+            {
+                auto make_fib_pair = [](int steps) -> std::pair<BigInt, BigInt> {
+                    BigInt a(int64_t{1}), b(int64_t{1});
+                    for (int i = 0; i < steps; ++i) {
+                        BigInt c = BigInt::add(a.view(), b.view());
+                        a = std::move(b);
+                        b = std::move(c);
+                    }
+                    return {std::move(a), std::move(b)};
+                };
+                // 70+ limbs (~6500 Fib steps), 140+ limbs (~13000 Fib steps) -> exercises lehmer_step64,
+                // lehmer_step64_raw (with 2^62 clamp), and lehmer_step_auto!
+                auto [f1, f2] = make_fib_pair(6500);
+                auto [g1, g2] = make_fib_pair(13000);
+                BigInt d = BigInt::add_ui(BigInt::ui_pow_ui(3, 1800), 7);
+                BigInt df1 = BigInt::mul(d.view(), f1.view());
+                BigInt df2 = BigInt::mul(d.view(), f2.view());
+                BigInt gcd_f = BigInt::gcd(f1.view(), f2.view());
+                BigInt gcd_g = BigInt::gcd(g1.view(), g2.view());
+                BigInt gcd_df = BigInt::gcd(df1.view(), df2.view());
+                bool ok = (f2.size() >= 70) && (g2.size() >= 140) &&
+                          (BigInt::cmp(gcd_f, BigInt(int64_t{1})) == 0) &&
+                          (BigInt::cmp(gcd_g, BigInt(int64_t{1})) == 0) &&
+                          (BigInt::cmp(gcd_df, d) == 0);
+                check_arch("R2: BigInt::gcd handles 70..140+ limb worst-case Fibonacci Lehmer inputs", ok);
+            }
+
+            // 26. A3 Regression: exact-capacity (4096-byte) display into buffered pipe must not flush/throw inside NoGcScope
+            {
+                SCM r = v.eval_string(
+                    "(dynamic-wind "
+                    "  (lambda () (sigaction SIGPIPE SIG_IGN)) "
+                    "  (lambda () "
+                    "    (let* ((p (pipe)) (in (car p)) (out (cdr p)) "
+                    "           (s (make-string 4096 #\\a))) "
+                    "      (setvbuf out _IOFBF 4096) "
+                    "      (close-port in) "
+                    "      (let* ((e1 (catch 'system-error "
+                    "                   (lambda () (display s out) (force-output out) 'no-err) "
+                    "                   (lambda (k . a) k))) "
+                    "             (e2 (catch 'system-error (lambda () (close-port out)) (lambda (k . a) k)))) "
+                    "        (eq? e1 'system-error)))) "
+                    "  (lambda () (sigaction SIGPIPE #f)))");
+                check_arch("A3: exact write_buf capacity display on broken pipe throws system-error outside NoGcScope",
+                           r == SCM_BOOL_T);
+            }
+
+            // 27. A2 Regression: DynWindTxn rolls back current-module on compile/syntax error inside (eval expr mod)
+            {
+                SCM r = v.eval_string(
+                    "(let ((orig (current-module)) "
+                    "      (tmp (make-module 31))) "
+                    "  (let ((err (catch #t "
+                    "               (lambda () (eval '(if) tmp)) "
+                    "               (lambda (k . a) 'caught)))) "
+                    "    (and (eq? err 'caught) (eq? (current-module) orig))))");
+                check_arch("A2: DynWindTxn restores current-module when eval fails to compile in target module",
+                           r == SCM_BOOL_T);
+            }
+
+            // 28. B1 Regression: unified named-let inlining with case/cond/let* + outer local mutation across VM & JIT
+            {
+                SCM r = v.eval_string(
+                    "(begin "
+                    "  (define (b1-fn n) "
+                    "    (let ((acc 0)) "
+                    "      (let loop ((i n) (k 0)) "
+                    "        (cond "
+                    "          ((<= i 0) (+ acc k)) "
+                    "          (else "
+                    "            (let* ((m (modulo i 3))) "
+                    "              (case m "
+                    "                ((0) (set! acc (+ acc 2)) (loop (- i 1) (+ k 1))) "
+                    "                ((1) (set! acc (+ acc 3)) (loop (- i 1) (+ k 2))) "
+                    "                (else (loop (- i 1) (+ k 5)))))))))) "
+                    "  (let ((first (b1-fn 12)) (last 0)) "
+                    "    (do ((t 0 (+ t 1))) ((= t 50)) (set! last (b1-fn 12))) "
+                    "    (and (= first 52) (= last 52))))");
+                check_arch("B1: unified named-let with case/cond/let* and outer set! matches across VM and JIT",
+                           r == SCM_BOOL_T);
+            }
+
+            // 29. B2 Regression: 2-list SRFI-1 map raises wrong-type-arg on mid-loop set-cdr! improper tail even if map is rebound
+            {
+                SCM r = v.eval_string(
+                    "(begin "
+                    "  (use-modules (srfi srfi-1)) "
+                    "  (let ((orig-map map)) "
+                    "    (dynamic-wind "
+                    "      (lambda () #f) "
+                    "      (lambda () "
+                    "        (let ((l1 (list 1 2)) (l2 (list 10 20))) "
+                    "          (catch 'wrong-type-arg "
+                    "            (lambda () "
+                    "              (map (lambda (x y) "
+                    "                     (if (= x 1) "
+                    "                         (begin (set-cdr! (cdr l1) 'bad) "
+                    "                                (set! map (lambda args 'rebound-wrong)))) "
+                    "                     (+ x y)) "
+                    "                   l1 l2)) "
+                    "            (lambda (k . a) 'caught-wta)))) "
+                    "      (lambda () (set! map orig-map)))))");
+                check_arch("B2: 2-list SRFI-1 map raises wrong-type-arg on mid-loop improper tail without dropping acc",
+                           r == v.make_symbol("caught-wta"));
+            }
+
+            // 30. B4 Regression: decode_struct_slot bounds-checks malformed/shortened vtable layouts without OOB read
+            {
+                v.eval_string(
+                    "(define b4-vt (make-vtable-vtable \"pw\" 0)) "
+                    "(define b4-my-vt (make-struct b4-vt 0 (make-struct-layout \"pwpwuw\") (lambda (s p) #f))) "
+                    "(define b4-inst (make-struct b4-my-vt 0 'a 'b 99))");
+                SCM vt_scm = v.eval_string("b4-my-vt");
+                SCM short_lay = v.eval_string("(make-struct-layout \"pw\")");
+                auto* vto = as_obj<StructObj>(vt_scm);
+                vto->slots.set_scm(v.heap(), vto, 0, short_lay);
+                struct_notify_slot_mutated(vto, 0, short_lay);
+                SCM r = v.eval_string(
+                    "(let ((e1 (catch #t (lambda () (struct-ref b4-inst 1)) (lambda (k . a) 'err-ref))) "
+                    "      (e2 (catch #t (lambda () (struct-set! b4-inst 1 'z)) (lambda (k . a) 'err-set)))) "
+                    "  (and (eq? (struct-ref b4-inst 0) 'a) (eq? e1 'err-ref) (eq? e2 'err-set)))");
+                auto* inst_obj = as_obj<StructObj>(v.eval_string("b4-inst"));
+                auto d_oob = decode_struct_slot(inst_obj, "pw", 1);
+                auto d_odd = decode_struct_slot(inst_obj, "p", 0);
+                auto d_ok = decode_struct_slot(inst_obj, "pw", 0);
+                bool ok = (r == SCM_BOOL_T) && !d_oob.has_value() && !d_odd.has_value() &&
+                          d_ok.has_value() && d_ok->type == 'p' && d_ok->prot == 'w';
+                check_arch("B4: decode_struct_slot safely bounds-checks mutated/malformed vtable layout without OOB read",
+                           ok);
+            }
+
+            // 31. B5 Regression: unread-char at offset 0 on r+ file port + reentrant truncated-print depth cap
+            {
+                SCM r = v.eval_string(
+                    "(let* ((path (string-append \"/tmp/guile_cpp_b5_\" (number->string (getpid)) \".txt\")) "
+                    "       (w (open-file path \"w\"))) "
+                    "  (display \"hello\" w) (close-port w) "
+                    "  (let ((p (open-file path \"r+\"))) "
+                    "    (unread-char #\\Z p) "
+                    "    (write-char #\\X p) "
+                    "    (force-output p) "
+                    "    (close-port p)) "
+                    "  (let* ((rd (open-file path \"r\")) "
+                    "         (line (read-char rd))) "
+                    "    (close-port rd) "
+                    "    (delete-file path) "
+                    "    (let* ((vt (make-vtable-vtable \"pw\" 0)) "
+                    "           (rec-vt (make-struct vt 0 (make-struct-layout \"pw\") "
+                    "                     (lambda (s port) (truncated-print s #:port port #:width 20)))) "
+                    "           (rec-inst (make-struct rec-vt 0 1)) "
+                    "           (out (call-with-output-string "
+                    "                  (lambda (port) (truncated-print rec-inst #:port port #:width 20))))) "
+                    "      (and (char=? line #\\X) (string? out) (> (string-length out) 0)))))");
+                check_arch("B5: unread-char on r+ port rewinds cleanly and truncated-print caps reentrant depth",
+                           r == SCM_BOOL_T);
+            }
+
+            // 32. JIT-H1 Regression: non-looping sibling helper called in hot pure loop obeys global redefinition
+            {
+                SCM r = v.eval_string(
+                    "(begin "
+                    "  (define (h1-leaf x) (+ x 1)) "
+                    "  (define (h1-step x) (h1-leaf x)) "
+                    "  (define (h1-loop n acc) "
+                    "    (if (= n 0) acc (h1-loop (- n 1) (+ acc (h1-step n))))) "
+                    "  (let ((r1 0)) "
+                    "    (do ((k 0 (+ k 1))) ((= k 30)) (set! r1 (h1-loop 20 0))) "
+                    "    (set! h1-leaf (lambda (x) (+ x 10))) "
+                    "    (let ((r2 (h1-loop 20 0))) "
+                    "      (and (= r1 230) (= r2 410)))))");
+                check_arch("JIT-H1: non-looping cluster sibling observes global rebind via member_has_loop()",
+                           r == SCM_BOOL_T);
+            }
+
+            // 33. Campaign 3 W1 (R4/R9): Non-LIFO ScopedSkipStackRange unlink & SafeArgSpan(nullptr, n) normalization
+            {
+                ScopedSkipStackRange s1;
+                ScopedSkipStackRange s2;
+                int dummy1 = 0, dummy2 = 0;
+                s1.activate(v.heap(), reinterpret_cast<uintptr_t>(&dummy1), reinterpret_cast<uintptr_t>(&dummy1 + 1));
+                s2.activate(v.heap(), reinterpret_cast<uintptr_t>(&dummy2), reinterpret_cast<uintptr_t>(&dummy2 + 1));
+                // Deactivate out of LIFO order: s1 before s2!
+                s1.deactivate();
+                bool only_s2 = (v.heap().top_skip_stack_range() == &s2.range && s2.range.next == nullptr);
+                s2.deactivate();
+                bool none_left = (v.heap().top_skip_stack_range() == nullptr);
+                SafeArgSpan null_span(v.heap(), nullptr, 5);
+                null_span.materialize();
+                bool span_ok = (null_span.size() == 0);
+                check_arch("C3-W1: Non-LIFO ScopedSkipStackRange unlinks cleanly and SafeArgSpan(nullptr, n) normalizes to 0",
+                           only_s2 && none_left && span_ok);
+            }
+
+            // 34. Campaign 3 W1 (R5/R7): recycle_dead_fluids compacts dyn_states_ even when fluids_ is empty (no UAF)
+            {
+                int stack_anchor = 0;
+                VM mini;
+                mini.init(&stack_anchor, false);
+                // Allocate & drop a DynamicStateObj while fluids_ is empty, then Major GC
+                {
+                    volatile SCM tmp = mini.heap().alloc_scm<DynamicStateObj>();
+                    (void)tmp;
+                }
+                mini.heap().collect();
+                // Now allocate a FluidObj (making fluids_ non-empty) and run Major GC again -> would UAF before fix!
+                {
+                    HandleScope hs(mini.heap());
+                    Handle h_f = hs.create(mini.make_fluid(SCM::from_fixnum(7)));
+                    mini.heap().collect();
+                    (void)h_f;
+                }
+                check_arch("C3-W1: recycle_dead_fluids compacts dyn_states_ cleanly when fluids_ is empty", true);
+            }
+
+            // 35. Campaign 3 W1 (R7/R17): cyclic weak bucket preserves live count, bumps structural_epoch,
+            //     and pre-boot the-root-module has fast_all_pw_set=false
+            {
+                HandleScope hs(v.heap());
+                Handle h_wt = hs.create(v.make_hashtable(7, WeakKind::KeyAlist));
+                auto* ht = as_obj<HashTableObj>(h_wt.get());
+                auto fx = [](int64_t n) { return RootedScm::from_rooted(SCM::from_fixnum(n)); };
+                Handle h_live_k = hs.create(v.cons(fx(1), fx(2)));
+                hash_set(h_wt.get(), h_live_k.get(), SCM::from_fixnum(100), HashMode::Eq);
+                // Insert a 2-node cyclic dead chain into an empty bucket inside a noinline frame
+                // so ASan's conservative stack scanner does not pin the dead keys on main()'s stack.
+                auto attach_dead_cycle = [&]() __attribute__((noinline)) {
+                    HandleScope hs_dead(v.heap());
+                    Handle h_dk1 = hs_dead.create(v.cons(fx(9), fx(9)));
+                    Handle h_dk2 = hs_dead.create(v.cons(fx(8), fx(8)));
+                    Handle h_e1 = hs_dead.create(v.cons(h_dk1, fx(1)));
+                    Handle h_e2 = hs_dead.create(v.cons(h_dk2, fx(2)));
+                    Handle h_p2 = hs_dead.create(v.cons(h_e2, SCM_EOL_R));
+                    Handle h_p1 = hs_dead.create(v.cons(h_e1, h_p2));
+                    set_cdr(h_p2, h_p1); // cycle!
+                    auto* ht_inner = as_obj<HashTableObj>(h_wt.get());
+                    size_t bi = is_pair(ht_inner->buckets[0]) ? 1 : 0;
+                    ht_inner->buckets.set(v.heap(), ht_inner, bi, h_p1.get());
+                    ht_inner->count += 2;
+                };
+                attach_dead_cycle();
+                auto scrub_stack = []() __attribute__((noinline)) {
+                    volatile uint64_t zeros[128]{};
+                    (void)zeros[0];
+                };
+                scrub_stack();
+                uint32_t ep_before = as_obj<HashTableObj>(h_wt.get())->structural_epoch;
+                v.heap().collect();
+                ht = as_obj<HashTableObj>(h_wt.get());
+                bool count_ok = (ht->count == 1);
+                bool ep_ok = (ht->structural_epoch > ep_before);
+                bool live_ok = (hash_ref(h_wt.get(), h_live_k.get(), SCM_BOOL_F, HashMode::Eq) == SCM::from_fixnum(100));
+                SCM root_mod = as_obj<VariableObj>(v.the_root_module_var)->value;
+                bool root_mod_ok = is_struct(root_mod) && ModuleView::try_from(v, root_mod).has_value();
+                check_arch("C3-W1: cyclic weak bucket preserves count & bumps structural_epoch; the-root-module validated",
+                           count_ok && ep_ok && live_ok && root_mod_ok);
+            }
+
+            // 36. Campaign 3 W6 (R118/R119): BigInt::powm & BigInt::to_string Release-mode runtime guards
+            {
+                auto throws_inv = [](auto fn) -> bool {
+                    try { fn(); return false; } catch (const std::invalid_argument&) { return true; }
+                };
+                BigInt b2(int64_t(2)), b3(int64_t(3)), b0(int64_t(0)), bm6(int64_t(-6)), bm3(int64_t(-3)), b7(int64_t(7)), b42(int64_t(42));
+                bool ok = throws_inv([&]() { (void)BigInt::powm(b2, b3, b0); }) &&
+                          throws_inv([&]() { (void)BigInt::powm(b2, b3, bm6); }) &&
+                          throws_inv([&]() { (void)BigInt::powm(b2, bm3, b7); }) &&
+                          throws_inv([&]() { (void)BigInt::to_string(b42, 0); }) &&
+                          throws_inv([&]() { (void)BigInt::to_string(b42, 1); }) &&
+                          throws_inv([&]() { (void)BigInt::to_string(b42, -1); }) &&
+                          throws_inv([&]() { (void)BigInt::to_string(b42, 37); }) &&
+                          throws_inv([&]() { (void)BigInt::to_string(b42, -37); }) &&
+                          throws_inv([&]() { (void)BigInt::to_string(b42, std::numeric_limits<int>::min()); }) &&
+                          BigInt::to_string(b42, -16) == "2A" &&
+                          BigInt::to_string(b42, 16) == "2a";
+                check_arch("C3-W6: BigInt::powm and BigInt::to_string validate invalid modulus/exponent/radix at runtime", ok);
+            }
+
+            // 37. Long-term Hardening: ThreadExecStateGuard whole-struct swap & GC-rooting of suspended parent ExecAct
+            {
+                HandleScope hs(v.heap());
+                auto fx = [](int64_t n) { return RootedScm::from_rooted(SCM::from_fixnum(n)); };
+                Handle h_child_thr = hs.create(v.heap().alloc_scm<ThreadObj>());
+                Handle h_child_ds = hs.create(v.make_dynamic_state(v.current_dyn_state));
+                // Attach a live parent ExecAct holding a freshly allocated pair ONLY reachable via parent act_top!
+                VM::ExecAct parent_act{};
+                parent_act.prev = v.act_top;
+                parent_act.reentry_val = v.cons(fx(777), fx(888));
+                v.act_top = &parent_act;
+                v.pending_throw_hit_barrier = true;
+                v.thread_base_fp = 12345;
+                bool child_clean = false;
+                {
+                    VM::ThreadExecStateGuard guard(
+                        v,
+                        ThreadExecState::make_child(h_child_thr.get(), h_child_ds.get(), v.next_stack_epoch++, 99999));
+                    child_clean = (v.act_top == nullptr) &&
+                                  !v.pending_throw_hit_barrier &&
+                                  (v.thread_base_fp == 99999) &&
+                                  (v.current_thread_ == h_child_thr.get());
+                    // Trigger Major GC while parent ThreadExecState is suspended in saved_thread_states_!
+                    v.heap().collect();
+                }
+                bool restored = (v.act_top == &parent_act) &&
+                                v.pending_throw_hit_barrier &&
+                                (v.thread_base_fp == 12345) &&
+                                is_pair(parent_act.reentry_val) &&
+                                (car(parent_act.reentry_val) == SCM::from_fixnum(777)) &&
+                                (cdr(parent_act.reentry_val) == SCM::from_fixnum(888));
+                // Restore original VM fields
+                v.act_top = parent_act.prev;
+                v.pending_throw_hit_barrier = false;
+                v.thread_base_fp = 0;
+                check_arch("Hardening: ThreadExecStateGuard swaps whole state & GC-roots suspended parent ExecAct",
+                           child_clean && restored);
+            }
+
+            // 38. Long-term Hardening: runtime_views.hpp CheckedViews reject forged 'u'-slot structs, bad caches & cycles
+            {
+                HandleScope hs(v.heap());
+                Handle h_forged = hs.create(v.eval_string("(make-struct (make-vtable \"uwuwuwuw\") 0 4096 8192 12288 16384)"));
+                bool mod_rejected = !ModuleView::try_from(v, h_forged.get()).has_value();
+                bool cls_rejected = !GoopsClassView::try_from(h_forged.get()).has_value();
+                bool u_slot_blocked = !struct_slot_is_scm(as_obj<StructObj>(h_forged.get()), 0) &&
+                                      struct_slot_is_u64(as_obj<StructObj>(h_forged.get()), 0) &&
+                                      struct_read_scm_slot(as_obj<StructObj>(h_forged.get()), 0, SCM_BOOL_F).is_false() &&
+                                      (struct_read_u64_slot(as_obj<StructObj>(h_forged.get()), 0) == 4096ULL) &&
+                                      !struct_write_scm_slot(v.heap(), as_obj<StructObj>(h_forged.get()), 0, SCM_BOOL_T);
+                Handle h_trunc = hs.create(v.eval_string("'(a b 1)"));
+                Handle h_neg = hs.create(v.eval_string("'(a b -2 #())"));
+                Handle h_good = hs.create(v.eval_string("'(a b 2 #())"));
+                bool mc_ok = !MethodCacheView::try_from(h_trunc.get()).has_value() &&
+                             !MethodCacheView::try_from(h_neg.get()).has_value() &&
+                             MethodCacheView::try_from(h_good.get()).has_value() &&
+                             (MethodCacheView::try_from(h_good.get())->n_specialized() == 2);
+                Handle h_cyc = hs.create(v.eval_string("(let ((p (list 1 2 3))) (set-cdr! (cddr p) p) p)"));
+                int cyc_steps = 0;
+                for (CheckedListIter it(h_cyc.get()); it.has_next(); it.advance()) ++cyc_steps;
+                bool cyc_ok = (cyc_steps > 0 && cyc_steps <= 10);
+                check_arch("Hardening: CheckedViews reject forged 'u'-slot structs, bad method caches & cyclic lists",
+                           mod_rejected && cls_rejected && u_slot_blocked && mc_ok && cyc_ok);
+            }
+
+            // 39. Long-term Hardening: centralized VM::invalidate_* epoch coupling & guard_cpp_exceptions translation
+            {
+                uint64_t m0 = v.module_epoch, f0 = v.fast_sym_epoch, j0 = v.jit_epoch, g0 = v.goops_class_epoch, mm0 = v.macro_memo_epoch;
+                v.invalidate_module_graph(false);
+                bool mod_inv = (v.module_epoch == m0 + 1) && (v.fast_sym_epoch == f0 + 1) && (v.jit_epoch == j0 + 1);
+                v.invalidate_goops_classes();
+                bool goops_inv = (v.goops_class_epoch == g0 + 1) && (v.jit_epoch == j0 + 2);
+                v.invalidate_macro_memo();
+                bool macro_inv = (v.macro_memo_epoch == mm0 + 1);
+                auto catches_key = [&](auto fn, SCM expected_key) -> bool {
+                    try {
+                        v.guard_cpp_exceptions("test", fn);
+                        return false;
+                    } catch (const SchemeThrow& ex) {
+                        return ex.key == expected_key;
+                    }
+                };
+                bool exc_ok = catches_key([]() { throw std::overflow_error("ovf"); }, v.sym_numerical_overflow) &&
+                              catches_key([]() { throw std::bad_alloc(); }, v.sym_out_of_range) &&
+                              catches_key([]() { throw std::length_error("len"); }, v.sym_out_of_range) &&
+                              catches_key([]() { throw std::invalid_argument("bad"); }, v.sym_misc_error);
+                check_arch("Hardening: centralized VM::invalidate_* epoch coupling & unified guard_cpp_exceptions",
+                           mod_inv && goops_inv && macro_inv && exc_ok);
+            }
+
+            // 40. Sibling Hardening: VTableView, SoftPortView, GoopsGenericView, GoopsMethodView & self-slot write guard
+            {
+                HandleScope hs(v.heap());
+                Handle h_vt = hs.create(v.eval_string("(make-vtable \"pwuw\")"));
+                Handle h_inst = hs.create(v.eval_string("(let ((vt (make-vtable \"pwuw\"))) (make-struct vt 0 'hi 99))"));
+                bool vt_ok = VTableView::try_from(v, h_vt.get()).has_value() &&
+                             !VTableView::try_from(v, h_inst.get()).has_value();
+                // Self slot ('s', slot 1 on vtable) must be readable as SCM, rejected by struct_write_scm_slot,
+                // and accepted ONLY by struct_write_self_slot!
+                auto* vto = as_obj<StructObj>(h_vt.get());
+                bool self_slot_ok = struct_slot_is_scm_readable(vto, VTABLE_INDEX_VTABLE) &&
+                                    !struct_slot_is_scm_writable(vto, VTABLE_INDEX_VTABLE) &&
+                                    struct_slot_is_self(vto, VTABLE_INDEX_VTABLE) &&
+                                    !struct_write_scm_slot(v.heap(), vto, VTABLE_INDEX_VTABLE, SCM_BOOL_F) &&
+                                    struct_write_self_slot(v.heap(), vto, VTABLE_INDEX_VTABLE, h_vt.get());
+                Handle h_sp = hs.create(v.eval_string(
+                    "(make-soft-port (vector (lambda (c) #t) #f #f (lambda () #\\a) #f) \"r+\")"));
+                auto spv = SoftPortView::try_from(as_obj<PortObj>(h_sp.get()));
+                bool sp_ok = spv.has_value() &&
+                             spv->write_char_cb(v).is_true() &&
+                             spv->write_string_cb(v).is_false() &&
+                             spv->read_char_cb(v).is_true() &&
+                             !SoftPortView::try_from(as_obj<PortObj>(v.current_output_port())).has_value();
+                Handle h_gf = hs.create(v.eval_string(
+                    "(begin (use-modules (oop goops)) (define-generic __h40-gf) (define-method (__h40-gf (x <integer>)) x) __h40-gf)"));
+                Handle h_m = hs.create(v.eval_string("(car (generic-function-methods __h40-gf))"));
+                bool goops_views_ok = GoopsGenericView::try_from(v, h_gf.get()).has_value() &&
+                                      !GoopsGenericView::try_from(v, h_inst.get()).has_value() &&
+                                      GoopsMethodView::try_from(v, h_m.get()).has_value() &&
+                                      !GoopsMethodView::try_from(v, h_gf.get()).has_value();
+                check_arch("Sibling Hardening: VTableView/SoftPortView/GoopsGenericView/GoopsMethodView & self-slot guard",
+                           vt_ok && self_slot_ok && sp_ok && goops_views_ok);
+            }
+
+            // 41. Sibling Hardening: PairObj::extra invalidates module/symbol/JIT epochs on raw set_car/set_cdr
+            {
+                HandleScope hs(v.heap());
+                Handle h_mod = hs.create(v.eval_string(
+                    "(let ((m (make-module 31)) (m2 (make-module 31))) "
+                    "  (module-define! m 'p41-sym 111) "
+                    "  (set-module-uses! m (list m2)) m)"));
+                auto mv = ModuleView::try_from(v, h_mod.get());
+                bool ok = mv.has_value();
+                if (ok) {
+                    Handle h_sym = hs.create(v.make_symbol("p41-sym"));
+                    Handle h_h = hs.create(hash_get_handle(mv->obarray(), h_sym.get(), HashMode::Eq));
+                    Handle h_uses = hs.create(mv->uses());
+                    ok = is_pair(h_h.get()) && is_pair(h_uses.get()) &&
+                         ((as_obj<PairObj>(h_h.get())->extra & PAIR_FLAG_OBARRAY_ENTRY) != 0) &&
+                         ((as_obj<PairObj>(h_uses.get())->extra & PAIR_FLAG_MOD_USES_CELL) != 0);
+                    if (ok) {
+                        uint32_t dep0 = as_obj<SymbolObj>(h_sym.get())->def_epoch;
+                        Handle h_nv = hs.create(v.make_variable(SCM::from_fixnum(222)));
+                        set_cdr(h_h, h_nv);
+                        bool handle_bumped = (as_obj<SymbolObj>(h_sym.get())->def_epoch > dep0);
+                        uint64_t mep0 = v.module_epoch, jep0 = v.jit_epoch;
+                        Handle h_m3 = hs.create(v.eval_string("(make-module 31)"));
+                        set_car(h_uses, h_m3);
+                        bool uses_bumped = (v.module_epoch > mep0) && (v.jit_epoch > jep0);
+                        ok = handle_bumped && uses_bumped;
+                    }
+                }
+                check_arch("Sibling Hardening: PairObj::extra tracks obarray handle & module-uses mutations", ok);
+            }
+
+            // 42. Sibling Hardening: CompactStruct vs full StructObj unified layout decoding (no speculative per-instance flags)
+            {
+                HandleScope hs(v.heap());
+                Handle h_vt = hs.create(v.eval_string("(make-vtable \"pwpw\")"));
+                SCM init2[2] = {SCM::from_fixnum(1), SCM::from_fixnum(2)};
+                Handle h_compact = hs.create(make_struct_raw(h_vt.get(), 0, init2, 2));
+                Handle h_full = hs.create(make_struct_impl(h_vt.get(), 0, v.list2(ImmScm(init2[0]), ImmScm(init2[1]))));
+                auto* cs = as_obj<StructObj>(h_compact.get());
+                auto* fs = as_obj<StructObj>(h_full.get());
+                bool ok = cs->is_compact() && !fs->is_compact() &&
+                          struct_ref(h_compact.get(), 0) == SCM::from_fixnum(1) &&
+                          struct_ref(h_full.get(), 1) == SCM::from_fixnum(2);
+                struct_set(h_compact.get(), 0, SCM::from_fixnum(42));
+                ok = ok && struct_ref(h_compact.get(), 0) == SCM::from_fixnum(42);
+                check_arch("Sibling Hardening: CompactStruct & full StructObj unified checked layout ref/set", ok);
+            }
+
+            // 43. Round-2 Hardening: OperatorVTableView & cycle/malformed-safe safe_assq_opt
+            {
+                HandleScope hs(v.heap());
+                Handle h_plain = hs.create(v.eval_string("(make-vtable \"pwpw\")"));
+                Handle h_op_cls = hs.create(v.eval_string(
+                    "(make-class-object (@ (guile) <operator-class>) \"pwpw\")"));
+                bool plain_rej = !OperatorVTableView::try_from_vtable(h_plain.get()).has_value();
+                auto opv = OperatorVTableView::try_from_vtable(h_op_cls.get());
+                Handle h_fn = hs.create(v.eval_string("(lambda (self x) (+ x 1))"));
+                Handle h_set = hs.create(v.eval_string("(lambda (self x y) y)"));
+                bool op_ok = opv.has_value() &&
+                             opv->set_procedure(v.heap(), h_fn.get()) &&
+                             opv->procedure() == h_fn.get() &&
+                             opv->set_setter(v.heap(), h_set.get()) &&
+                             opv->setter() == h_set.get();
+                // Cyclic and malformed alists must never hang or throw in safe_assq_opt
+                Handle h_cyc = hs.create(v.eval_string(
+                    "(let ((a (list (cons 'k1 1) 'bad (cons 'k2 2)))) (set-cdr! (cddr a) a) a)"));
+                SCM hit = safe_assq_opt(v.make_symbol("k2"), h_cyc.get());
+                SCM miss = safe_assq_opt(v.make_symbol("missing"), h_cyc.get());
+                bool assq_ok = is_pair(hit) && cdr(hit) == SCM::from_fixnum(2) && miss.is_false();
+                check_arch("Round-2 Hardening: OperatorVTableView checked slot access & safe_assq_opt on cyclic/malformed alists",
+                           plain_rej && op_ok && assq_ok);
+            }
+
+            // 44. Round-2 Hardening: PortPos::advance_bulk parity/saturation, list_n_rooted, SmobObj::children_swept
+            {
+                long line = 0, col = -5;
+                PortPos::advance_char(line, col, '\t');
+                bool neg_tab_ok = (line == 0 && col == 0);
+                line = std::numeric_limits<long>::max();
+                col = std::numeric_limits<long>::max() - 2;
+                PortPos::advance_bulk(line, col, "abcdef");
+                bool sat_ok = (col == std::numeric_limits<long>::max());
+                line = 0; col = 0;
+                PortPos::advance_bulk(line, col, "12345678\nabc\t\b\a!");
+                // After "12345678\n": line=1, col=0; "abc": col=3; '\t': col=8; '\b': col=7; '\a': col=7; '!': col=8
+                bool ctrl_ok = (line == 1 && col == 8);
+                // list_n_rooted protects stack-aliased SCMs even under forced GC
+                SCM vals[3] = {SCM::from_fixnum(10), SCM::from_fixnum(20), SCM::from_fixnum(30)};
+                SCM lst = v.list_n_rooted(vals, 3);
+                bool list_ok = is_pair(lst) && car(lst) == SCM::from_fixnum(10) &&
+                               car(cdr(lst)) == SCM::from_fixnum(20) &&
+                               car(cdr(cdr(lst))) == SCM::from_fixnum(30) &&
+                               cdr(cdr(cdr(lst))).is_null();
+                bool smob_opt_ok = (v.smob_info_opt(999999) == nullptr);
+                check_arch("Round-2 Hardening: PortPos::advance_bulk saturation/ctrl, list_n_rooted & smob_info_opt",
+                           neg_tab_ok && sat_ok && ctrl_ok && list_ok && smob_opt_ok);
+            }
+
+            // 45. Round-2 Hardening: compiled_fast_ids, jit_leaf_no_gc split & scm_append_bang disjoint validation
+            {
+                HandleScope hs(v.heap());
+                SCM f = v.eval_string("(lambda (x) (+ x 1))");
+                bool cfi_ok = is_closure(f);
+                if (cfi_ok) {
+                    v.call1(f, SCM::from_fixnum(5));
+                    auto* cl = as_obj<ClosureObj>(f);
+                    cfi_ok = is_bytecode(cl->bytecode);
+                    if (cfi_ok) {
+                        auto* bc = as_obj<BytecodeObj>(cl->bytecode);
+                        cfi_ok = (bc->compiled_fast_ids.size() == bc->global_syms.size()) &&
+                                 !bc->compiled_fast_ids.empty() &&
+                                 (bc->compiled_fast_ids[0] != 0);
+                    }
+                }
+                // Non-allocating leaf (eq?) must have jit_leaf_no_gc=true; allocating leaf (make-string) must be false!
+                SCM eq_v = v.lookup("eq?");
+                SCM ms_v = v.lookup("make-string");
+                bool nogc_split_ok = is_variable(eq_v) && is_subr(as_obj<VariableObj>(eq_v)->value) &&
+                                     as_obj<SubrObj>(as_obj<VariableObj>(eq_v)->value)->jit_leaf_no_gc &&
+                                     is_variable(ms_v) && is_subr(as_obj<VariableObj>(ms_v)->value) &&
+                                     !as_obj<SubrObj>(as_obj<VariableObj>(ms_v)->value)->jit_leaf_no_gc;
+                // scm_append_bang must reject shared-suffix non-last lists without mutating either list
+                Handle h_shared = hs.create(v.eval_string("(list 1 2)"));
+                ScmRootVec bad_items(v.heap());
+                bad_items.push_back(h_shared.get());
+                bad_items.push_back(h_shared.get());
+                bad_items.push_back(SCM_EOL);
+                bool append_bang_ok = false;
+                try {
+                    (void)v.scm_append_bang(bad_items, "test-append!");
+                } catch (const SchemeThrow&) {
+                    append_bang_ok = (scm_ilength(h_shared.get()) == 2);
+                }
+                check_arch("Round-2 Hardening: compiled_fast_ids, jit_leaf_no_gc split & scm_append_bang",
+                           cfi_ok && nogc_split_ok && append_bang_ok);
+            }
+
+            // 46. Single-Source-of-Truth bytecode_ops.def invariants, bc_check_macro_is_memoized & leaf GC split
+            {
+                HandleScope hs(v.heap());
+                SCM f = v.eval_string("(lambda (xs) (map (lambda (x) (+ x 1)) xs))");
+                bool ops_ok = is_closure(f);
+                if (ops_ok) {
+                    Handle h_xs = hs.create(v.eval_string("'(1 2 3)"));
+                    SCM res = v.call1(f, h_xs.get());
+                    auto* cl = as_obj<ClosureObj>(f);
+                    ops_ok = is_bytecode(cl->bytecode) &&
+                             is_pair(res) && car(res) == SCM::from_fixnum(2) &&
+                             !bc_check_macro_is_memoized(as_obj<BytecodeObj>(cl->bytecode), 999999u);
+                    // Verify map compiles via standard OP_GLOBAL_REF + OP_TAIL_CALL (no HOF inlining!)
+                    if (ops_ok) {
+                        auto* bc = as_obj<BytecodeObj>(cl->bytecode);
+                        bool saw_global_ref = false;
+                        for (uint32_t insn : bc->code) {
+                            uint8_t op = dec_op(insn);
+                            if (op == OP_GLOBAL_REF) saw_global_ref = true;
+                            if (op >= OP_NUM_OPS || op_name(op) == nullptr) ops_ok = false;
+                        }
+                        ops_ok = ops_ok && saw_global_ref;
+                    }
+                }
+                // Verify kOpMeta consistency across all opcodes in bytecode_ops.def
+                bool meta_ok = true;
+                for (uint8_t op = 0; op < OP_NUM_OPS; ++op) {
+                    if (!kOpMeta[op].name || !kOpMeta[op].name[0]) {
+                        meta_ok = false;
+                    }
+                    if (op_uses_arith_guard(op) != (op_guard_kind(op) == GuardKind::Arith)) meta_ok = false;
+                    if (op_uses_core_guard(op) != (op_guard_kind(op) == GuardKind::Core)) meta_ok = false;
+                }
+                // struct-ref, hashq, string-hash must NOT be marked jit_leaf_no_gc=true
+                auto leaf_allows_gc = [&](const char* name) {
+                    SCM var = v.lookup(name);
+                    return is_variable(var) && is_subr(as_obj<VariableObj>(var)->value) &&
+                           !as_obj<SubrObj>(as_obj<VariableObj>(var)->value)->jit_leaf_no_gc;
+                };
+                bool leaves_ok = leaf_allows_gc("struct-ref") &&
+                                 leaf_allows_gc("hashq") &&
+                                 leaf_allows_gc("string-hash");
+                check_arch("Single-Source-of-Truth bytecode_ops.def, standard HOF calls & leaf no_gc audit",
+                           ops_ok && meta_ok && leaves_ok);
+            }
+
+            // 47. Round-3 Hardening: ContinuationObj::set_stack_snap shrink/uncharge & deferred SMOB finalizers
+            {
+                HandleScope hs(v.heap());
+                Handle h_k = hs.create(v.heap().alloc_scm<ContinuationObj>(SCM_BOOL_F));
+                auto* ko = as_obj<ContinuationObj>(h_k.get());
+                std::vector<SCM> big(512, SCM::from_fixnum(7));
+                std::vector<SCM> small(4, SCM::from_fixnum(9));
+                ko->set_stack_snap(v.heap(), big.data(), big.size());
+                bool grew_ok = (ko->snap_stack_size() == 512 &&
+                                ko->snap_capacity_bytes() >= 512 * sizeof(SCM));
+                ko->set_stack_snap(v.heap(), small.data(), small.size());
+                bool shrank_ok = (ko->snap_stack_size() == 4 &&
+                                  ko->snap_capacity_bytes() == 0 &&
+                                  ko->snap_stack_data()[3] == SCM::from_fixnum(9));
+
+                // Verify SMOB finalization under real JIT allocation churn completes safely without UAF
+                // (during JIT bump-refill, PortObj finalizers run synchronously while SMOB free_fn is deferred
+                // until after_gc_async / non-JIT GC).
+                static int r3_smob_freed = 0;
+                r3_smob_freed = 0;
+                SmobTypeInfo sinfo;
+                sinfo.name = "r3-deferred-smob";
+                sinfo.free_fn = [](SCM) { ++r3_smob_freed; };
+                size_t st = v.make_smob_type(sinfo);
+                auto drop_smobs = [&]() __attribute__((noinline)) {
+                    for (int i = 0; i < 8; ++i) {
+                        volatile SCM s = v.heap().alloc_scm<SmobObj>(st);
+                        (void)s;
+                    }
+                };
+                drop_smobs();
+                volatile uint64_t scrub[64];
+                for (int i = 0; i < 64; ++i) scrub[i] = 0;
+                (void)scrub[0];
+                // Run a hot JIT loop that triggers bump-refill GC while unreachable SMOBs exist
+                SCM jit_res = v.eval_string(
+                    "(let ((churn (lambda (n) "
+                    "                (let lp ((i 0) (acc '())) "
+                    "                  (if (= i n) (car acc) (lp (+ i 1) (cons i '()))))))) "
+                    "  (do ((k 0 (+ k 1))) ((= k 35)) (churn 200)) "
+                    "  (churn 150000))");
+                v.heap().collect();
+                v.heap().run_pending_finalizers(true);
+                bool jit_smob_ok = jit_res.is_fixnum() && jit_res.to_fixnum() == 149999 &&
+                                   r3_smob_freed >= 1 && !v.heap().has_pending_finalizers();
+                check_arch("Round-3 Hardening: ContinuationObj::set_stack_snap shrink & JIT deferred SMOB finalizers",
+                           grew_ok && shrank_ok && jit_smob_ok);
+            }
+        }
     }
 
     std::cout << "C++ Tests: " << g_pass << " passed, " << g_fail << " failed.\n";

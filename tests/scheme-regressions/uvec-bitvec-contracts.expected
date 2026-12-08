@@ -1,0 +1,4 @@
+((zero-len-fill-check ok ok ok ok ok ok ok)
+ (bit-set-atomic out-of-range (#f #f #f #f))
+ (list-conversions 24 #t 16 #t 16 #t (#t #f #t #t #f #t #f #f #t #t #f #t))
+ (uvec-fill-and-subr (42 42 42 42) (2.0-3.0i 2.0-3.0i) wrong-type-arg out-of-range))

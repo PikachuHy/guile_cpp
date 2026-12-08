@@ -1,0 +1,5 @@
+((seek-arg-order wrong-type-arg "seek" 1)
+ (truncate-pipe-errno system-error #t)
+ (open-file-mode #\h #\i misc-error)
+ (close-except-validation wrong-type-arg #t)
+ (move-fdes-neg system-error))

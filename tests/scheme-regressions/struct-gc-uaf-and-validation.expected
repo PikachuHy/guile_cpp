@@ -1,0 +1,2 @@
+(((err wrong-type-arg "struct-ref") (err wrong-type-arg "struct-ref") (err wrong-type-arg "struct-set!") (err wrong-type-arg "struct-set!") (err wrong-type-arg "make-struct") (err wrong-type-arg "make-vtable-vtable") (err wrong-type-arg "make-class-object"))
+ (#t #t #t my-test-vtable #t #f head 2 10 20))

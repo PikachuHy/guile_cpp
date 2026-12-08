@@ -1,0 +1,8 @@
+((proc-props proc-val not-a-pair #t ok #t)
+ (eq-checks #t #f #t #t #t)
+ (sort-checks err err err err #(1 2 3))
+ (options-checks err #t 55)
+ (random-max-bound #t)
+ (stime-gmtoff #t)
+ (ci-cmp #f #f #t #t #t)
+ (empty-strings #f #f only-s1 #f #t))

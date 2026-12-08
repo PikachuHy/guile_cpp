@@ -1,0 +1,4 @@
+((srfi60-bit-fields 11 7 13 11 (out-of-range "rotate-bit-field" (2)) (out-of-range "rotate-bit-field" (-1)) (out-of-range "reverse-bit-field" (2)) (out-of-range "reverse-bit-field" (-1)))
+ (srfi1-nth-contracts 5 10 wrong-type-arg out-of-range wrong-type-arg out-of-range)
+ (concatenate!-shared-suffix wrong-type-arg wrong-type-arg (1 2) (2))
+ (srfi1-60-gc #t #t #t #t #t))

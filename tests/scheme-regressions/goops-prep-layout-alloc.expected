@@ -1,0 +1,3 @@
+((short-layout misc-error)
+ (bad-slot-opts misc-error misc-error)
+ (#t #t #t #t))

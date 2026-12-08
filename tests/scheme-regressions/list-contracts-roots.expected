@@ -1,0 +1,5 @@
+((list-ref-contracts (wrong-type-arg "list-ref" (42)) (wrong-type-arg "list-ref" ((1 . 2))) (wrong-type-arg "list-ref" ((1 . 2))) (out-of-range "list-ref" (0)) (out-of-range "list-ref" (5)) (out-of-range "list-ref" (-1)))
+ (list-set-contracts (wrong-type-arg "list-set!" (42)) (wrong-type-arg "list-set!" ((1 . 2))) (wrong-type-arg "list-set!" ((1 . 2))) (out-of-range "list-set!" (0)) (out-of-range "list-set!" (5)) (wrong-type-arg "list-cdr-set!" (42)) (wrong-type-arg "list-cdr-set!" ((1 . 2))) (out-of-range "list-cdr-set!" (0)) (out-of-range "list-cdr-set!" (5)))
+ (append!-shared-suffix wrong-type-arg wrong-type-arg (1 2) (2))
+ (goops-gc-ops two two two two nine 2 3 2 2 3)
+ (list-alloc-ops #t #t #t #t #t #t #t))

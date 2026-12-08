@@ -1,0 +1,6 @@
+(define (with-suffix path suffix)
+  (catch #t (lambda () (basename path suffix)) (lambda (key . args) key)))
+(write (list (with-suffix "" ".scm")
+             (with-suffix "file" 17)
+             (with-suffix "" 17)))
+(newline)

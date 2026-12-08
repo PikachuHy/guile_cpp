@@ -1,0 +1,5 @@
+((display-rebind-plus (7 12) "<custom>")
+ (display-shadow-car (10 shadowed-car) "<custom>")
+ (obarray-shadow-car (10 777))
+ (list6 19900)
+ (weak-ht (gone (stay . here))))

@@ -1,0 +1,4 @@
+((compute-slots misc-error misc-error)
+ (inherit-magic-cycle wrong-type-arg)
+ (mms-cycle misc-error)
+ (cam-plain 1 top))

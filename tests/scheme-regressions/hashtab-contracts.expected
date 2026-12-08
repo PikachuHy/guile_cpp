@@ -1,0 +1,4 @@
+(((ok #f) (ok dflt) (ok #f) (err out-of-range "hashx-create-handle!") (err out-of-range "hashx-set!"))
+ ((err wrong-type-arg "hashx-get-handle") (err wrong-type-arg "hashx-get-handle") (err wrong-type-arg "hashx-ref") (err wrong-type-arg "hashx-ref") (err wrong-type-arg "hashx-remove!") (err wrong-type-arg "hashx-remove!") (err wrong-type-arg "hashx-create-handle!") (err wrong-type-arg "hashx-create-handle!") (err wrong-type-arg "hashx-set!") (err wrong-type-arg "hashx-set!"))
+ ((err wrong-type-arg "hashx-create-handle!") (err wrong-type-arg "hashx-set!"))
+ ((err wrong-type-arg "hashq-get-handle") (err wrong-type-arg "hashq-ref") (err wrong-type-arg "hashq-set!") (err wrong-type-arg "hashq-create-handle!") (err wrong-type-arg "hashq-remove!") (err wrong-type-arg "hashv-ref") (err wrong-type-arg "hashv-set!") (err wrong-type-arg "hashv-remove!") (err wrong-type-arg "hash-ref") (err wrong-type-arg "hash-set!") (err wrong-type-arg "hash-remove!")))

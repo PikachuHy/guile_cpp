@@ -1,0 +1,3 @@
+((arg-pos (err wrong-type-arg "rename-file" 2) (err wrong-type-arg "chmod" 1) (err wrong-type-arg "chown" 1))
+ (bad-ports wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg)
+ (fs-nul (misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error misc-error)))

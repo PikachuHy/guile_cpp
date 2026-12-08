@@ -1,0 +1,1 @@
+((((1) (1) (1 . 2) (1 . 2)) (#t #t #t) (2147483648 2147483650) ((err read-error) (1 2 3) #f) ((err read-error) (err read-error) #t) "(1 . \"ephemeral\")" ("<g9-box>" "(1 2)") (20 "...") (#t #t #t #t 42) ("#{:foo}#" "#{bar:}#" (err misc-error) (err out-of-range) (err out-of-range) (err out-of-range))))

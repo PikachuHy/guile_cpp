@@ -1,0 +1,1 @@
+(((noncompact-env (10 . 20) (10 . 20) (10 . 20) (111 . 20) (111 . 20)) (compact-12uv 78 12 166) (rebound-desugar 42 ok-tag) (case-goops-eqv (hit hit hit hit hit))))

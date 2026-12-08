@@ -1,0 +1,9 @@
+(syntax-error
+ syntax-error
+ syntax-error
+ (quasiquote (a unquote-splicing 42))
+ (quasiquote (unquote-splicing (1 2)))
+ syntax-error
+ syntax-error
+ #((7 . 2) "k-7" 2.5 (tail 7))
+ (quasiquote #(a (unquote-splicing (10 20)) b)))

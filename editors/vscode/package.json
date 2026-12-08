@@ -1,0 +1,113 @@
+{
+  "name": "guile-lsp-vscode",
+  "displayName": "Guile Scheme Language Support (Guile LSP)",
+  "description": "Full-featured GNU Guile Scheme language support for VS Code, powered by a pure-Guile Language Server (LSP 3.17).",
+  "version": "0.1.0",
+  "publisher": "guile-lsp",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PikachuHy/guile_cpp.git"
+  },
+  "homepage": "https://github.com/PikachuHy/guile_cpp#readme",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:guile",
+    "onLanguage:scheme"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "guile",
+        "aliases": [
+          "Guile Scheme",
+          "Guile",
+          "Scheme",
+          "guile",
+          "scheme"
+        ],
+        "extensions": [
+          ".scm",
+          ".ss",
+          ".sld",
+          ".guile"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "guile",
+        "scopeName": "source.scheme.guile",
+        "path": "./syntaxes/guile.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "guileLsp.restartServer",
+        "title": "Guile LSP: Restart Language Server"
+      },
+      {
+        "command": "guileLsp.downloadGuile",
+        "title": "Guile LSP: Download guile_cpp Runtime"
+      }
+    ],
+    "configuration": {
+      "title": "Guile LSP",
+      "properties": {
+        "guileLsp.guilePath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Guile executable (e.g. `guile`, `guile3`, or `guile_cpp/build/guile`). Auto-detected when empty."
+        },
+        "guileLsp.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a custom `guile-lsp` executable or `server/main.scm`. Uses the extension's bundled pure-Guile LSP server when empty."
+        },
+        "guileLsp.loadPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional Guile module search directories (`-L`). Supports `${workspaceFolder}`."
+        },
+        "guileLsp.downloadBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom base URL (mirror) for downloading prebuilt `guile_cpp` tarballs and `SHA256SUMS.txt`. Defaults to official GitHub Releases."
+        },
+        "guileLsp.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces communication between VS Code and the Guile Language Server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

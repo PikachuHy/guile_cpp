@@ -1,0 +1,3 @@
+((env-errors (err system-error "putenv") (err system-error "putenv") (err system-error "putenv") (err system-error "putenv") (err misc-error "getenv") (err misc-error "putenv") (err misc-error "putenv") (err misc-error "putenv") (err misc-error "environ") #t (err misc-error "system") (err misc-error "getpw") (err misc-error "getgr"))
+ (exec-contracts (err wrong-type-arg "execl" 3) (err wrong-type-arg "execlp" 3) (err wrong-type-arg "execle" 4) (err misc-error "execl") (err misc-error "execl") (err misc-error "execle"))
+ (environ-ok #t #t))

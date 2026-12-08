@@ -1,0 +1,11 @@
+(let* ((matrix (list->array 2 '((a b) (c d))))
+       (rows (enclose-array matrix 1)))
+  (define (head-of-first-row)
+    (let ((row (array-ref rows 0)))
+      (if (array? row) (array-ref row 0) 'lost-row)))
+  (let* ((before (head-of-first-row))
+         (status (catch #t
+                   (lambda () (array-fill! rows 'replaced) 'filled)
+                   (lambda (key . args) key))))
+    (write (list before status (head-of-first-row)))
+    (newline)))

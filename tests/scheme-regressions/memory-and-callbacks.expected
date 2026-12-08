@@ -1,0 +1,8 @@
+((validate-shared-sub (wrong-type-arg "myfunc"))
+ (array-internal-bounds wrong-type-arg wrong-type-arg out-of-range out-of-range out-of-range wrong-type-arg out-of-range wrong-type-arg wrong-type-arg out-of-range out-of-range)
+ (array-ubnd-cap ((9223372036854775807 9223372036854775807)) out-of-range out-of-range)
+ (goops-variadic 20 1 24 2 #t #t #t #t #t #f #t #f 77 goops-error)
+ (soft-port-safety #t 0 misc-error wrong-type-arg)
+ (select-safety system-error (() () ()) #t (() () ()))
+ (print-depth-cap #t #t "hello...")
+ (hashx-grow-during-assoc 777 888 888))

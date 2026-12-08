@@ -1,2 +1,14 @@
 build
+build-*
+dist
+.cache
 .clice
+.DS_Store
+compile_commands.json
+*.pyc
+*.vsix
+guile.log
+__pycache__/
+Testing/
+release-assets/
+tests/fuzz-found/

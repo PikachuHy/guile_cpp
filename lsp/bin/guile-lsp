@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinks so symlinking guile-lsp into /usr/local/bin still finds main.scm
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  if [[ "$TARGET" == /* ]]; then
+    SOURCE="$TARGET"
+  else
+    SOURCE="$DIR/$TARGET"
+  fi
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+# Support both in-tree (<repo>/lsp/bin/guile-lsp) and installed (<prefix>/bin/guile-lsp) layouts
+if [[ -f "$SCRIPT_DIR/../main.scm" ]]; then
+  LSP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+  REPO_DIR="$(cd "$LSP_DIR/.." && pwd)"
+elif [[ -f "$SCRIPT_DIR/../share/guile/lsp/main.scm" ]]; then
+  LSP_DIR="$(cd "$SCRIPT_DIR/../share/guile/lsp" && pwd)"
+  REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+  echo "error: unable to locate guile-lsp main.scm relative to $SCRIPT_DIR" >&2
+  exit 1
+fi
+
+if [[ -n "${GUILE_BIN:-}" ]]; then
+  if [[ -f "${GUILE_BIN}" && -x "${GUILE_BIN}" ]]; then
+    :
+  elif command -v "${GUILE_BIN}" >/dev/null 2>&1; then
+    GUILE_BIN="$(command -v "${GUILE_BIN}")"
+  else
+    echo "error: GUILE_BIN='${GUILE_BIN}' is not executable or found on PATH." >&2
+    exit 1
+  fi
+elif [[ -f "$SCRIPT_DIR/guile" && -x "$SCRIPT_DIR/guile" ]]; then
+  GUILE_BIN="$SCRIPT_DIR/guile"
+elif [[ -f "$REPO_DIR/build/guile" && -x "$REPO_DIR/build/guile" ]]; then
+  GUILE_BIN="$REPO_DIR/build/guile"
+elif command -v guile >/dev/null 2>&1; then
+  GUILE_BIN="$(command -v guile)"
+elif command -v guile3 >/dev/null 2>&1; then
+  GUILE_BIN="$(command -v guile3)"
+else
+  echo "error: Guile executable not found. Set GUILE_BIN or configure 'guileLsp.guilePath' in VS Code." >&2
+  exit 1
+fi
+
+export GUILE_AUTO_COMPILE=0
+exec "$GUILE_BIN" -q -L "$LSP_DIR" -s "$LSP_DIR/main.scm" "$@"

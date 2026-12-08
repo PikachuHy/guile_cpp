@@ -1,0 +1,15 @@
+(define (run)
+  (let ((saved #f) (history '()) (dst (make-vector 2 #f)))
+    (array-map! dst
+                (lambda (x)
+                  (if (= x 1)
+                      (call/cc (lambda (k) (set! saved k) 'initial))
+                      x))
+                #(1 2))
+    (set! history (cons (vector->list dst) history))
+    (if (null? (cdr history))
+        (saved 'again)
+        (reverse history))))
+;; Re-enter the first callback, finish the array, and run the caller again.
+(write (run)) (newline)
+(write 'end) (newline)

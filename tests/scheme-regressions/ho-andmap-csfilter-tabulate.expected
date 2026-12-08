@@ -1,0 +1,3 @@
+((and-or-map (wrong-type-arg "and-map") (wrong-type-arg "or-map") (wrong-type-arg "and-map") (wrong-type-arg "or-map") (wrong-type-arg "and-map") (wrong-type-arg "or-map") #f #t 4 3)
+ (cs-arity wrong-number-of-args wrong-number-of-args)
+ (string-tabulate-cap "ABCD" out-of-range))

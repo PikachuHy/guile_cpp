@@ -1,0 +1,4 @@
+((pre-struct <pre-struct-a>)
+ (malformed-init misc-error ok misc-error misc-error)
+ (thunk-init "from-thunk")
+ (redef 42 100))

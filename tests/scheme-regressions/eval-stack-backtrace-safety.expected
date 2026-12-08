@@ -1,0 +1,3 @@
+((backtrace-validation (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg) (err out-of-range) (err wrong-type-arg) (err out-of-range) #t)
+ (display-app-validation (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg))
+ (make-stack-gc #t #t #t #t))

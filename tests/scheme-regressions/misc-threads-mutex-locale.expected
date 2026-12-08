@@ -1,0 +1,5 @@
+((thread-after-logged #t #t)
+ (thread-after-handler after-err (handled after-err))
+ (lock-mutex-timeout #f #f misc-error wrong-type-arg wrong-type-arg #t)
+ (setlocale-bounds #t out-of-range out-of-range)
+ (make-mutex-flags #t #t misc-error misc-error))

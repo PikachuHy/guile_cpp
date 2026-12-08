@@ -1,0 +1,4 @@
+((read-port-errors (wrong-type-arg "read") (wrong-type-arg "read"))
+ (array-excess-specs read-error read-error read-error)
+ (ci-uvec #t (1 2 3) #t (-5 10) #t 1)
+ (read-gc-roots (a b gc-ok c d gc-ok (e gc-ok f) . gc-ok) ((1 2) (3 4)) ((1 gc-ok) (gc-ok 4))))

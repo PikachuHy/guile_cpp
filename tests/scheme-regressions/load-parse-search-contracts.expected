@@ -1,0 +1,3 @@
+((parse-path () (tail) (tail) ("a" "b" "c" "d" "e" "f" "g" "h" end))
+ (search-path-validation wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg)
+ (primitive-load-dir system-error))

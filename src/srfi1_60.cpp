@@ -17,6 +17,8 @@
 // Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 #include "guile_cpp/vm.hpp"
+#include "guile_cpp/checked_ops.hpp"
+#include "bytecode/bc_internal.hpp"
 #include <algorithm>
 #include <vector>
 
@@ -49,17 +51,23 @@ static void init_srfi_60_extension() {
     v.define_proc("rotate-bit-field", 4, 0, false, [&v](const SCM* a, size_t) -> SCM {
         uint64_t scratch = 0;
         (void)scm_to_bigint_view(a[0], scratch, "rotate-bit-field", 1);
-        int64_t count = scm_to_int64(a[1], "rotate-bit-field", 2);
+        uint64_t cnt_scratch = 0;
+        BigIntView cnt_view = scm_to_bigint_view(a[1], cnt_scratch, "rotate-bit-field", 2);
         int64_t start = scm_to_int64(a[2], "rotate-bit-field", 3);
         int64_t end = scm_to_int64(a[3], "rotate-bit-field", 4);
-        if (start < 0 || end < start) v.out_of_range("rotate-bit-field", a[2]);
+        if (start < 0) v.out_of_range("rotate-bit-field", a[2]);
+        if (end < start) v.out_of_range("rotate-bit-field", a[3]);
         int64_t width = end - start;
         if (width > 100000000LL) v.num_overflow("rotate-bit-field");
         if (width <= 1) return a[0];
-        int64_t r = ((count % width) + width) % width;
+        int64_t rem = BigInt::tdiv_r_si(cnt_view, width);
+        int64_t r = ((rem % width) + width) % width;
         if (r == 0) return a[0];
         try {
             BigInt z = scm_to_bigint(a[0], "rotate-bit-field", 1);
+            bool neg = z.is_neg();
+            if (neg) z = BigInt::bit_not(z);
+            if (static_cast<size_t>(start) >= z.bit_length_abs()) return a[0];
             std::vector<bool> bits(static_cast<size_t>(width));
             for (int64_t i = 0; i < width; ++i) {
                 bits[static_cast<size_t>(i)] = BigInt::tstbit(z, static_cast<size_t>(start + i));
@@ -69,6 +77,7 @@ static void init_srfi_60_extension() {
                 if (bits[static_cast<size_t>(src)]) z.setbit_inplace(static_cast<size_t>(start + i));
                 else z.clrbit_inplace(static_cast<size_t>(start + i));
             }
+            if (neg) z = BigInt::bit_not(z);
             return scm_from_bigint(std::move(z));
         } catch (const std::overflow_error&) {
             v.num_overflow("rotate-bit-field");
@@ -81,16 +90,23 @@ static void init_srfi_60_extension() {
         (void)scm_to_bigint_view(a[0], scratch, "reverse-bit-field", 1);
         int64_t start = scm_to_int64(a[1], "reverse-bit-field", 2);
         int64_t end = scm_to_int64(a[2], "reverse-bit-field", 3);
-        if (start < 0 || end < start) v.out_of_range("reverse-bit-field", a[1]);
-        if (end - start > 100000000LL) v.num_overflow("reverse-bit-field");
+        if (start < 0) v.out_of_range("reverse-bit-field", a[1]);
+        if (end < start) v.out_of_range("reverse-bit-field", a[2]);
+        int64_t width = end - start;
+        if (width > 100000000LL) v.num_overflow("reverse-bit-field");
+        if (width <= 1) return a[0];
         try {
             BigInt z = scm_to_bigint(a[0], "reverse-bit-field", 1);
+            bool neg = z.is_neg();
+            if (neg) z = BigInt::bit_not(z);
+            if (static_cast<size_t>(start) >= z.bit_length_abs()) return a[0];
             for (int64_t l = start, r = end - 1; l < r; ++l, --r) {
                 bool bl = BigInt::tstbit(z, static_cast<size_t>(l));
                 bool br = BigInt::tstbit(z, static_cast<size_t>(r));
                 if (br) z.setbit_inplace(static_cast<size_t>(l)); else z.clrbit_inplace(static_cast<size_t>(l));
                 if (bl) z.setbit_inplace(static_cast<size_t>(r)); else z.clrbit_inplace(static_cast<size_t>(r));
             }
+            if (neg) z = BigInt::bit_not(z);
             return scm_from_bigint(std::move(z));
         } catch (const std::overflow_error&) {
             v.num_overflow("reverse-bit-field");
@@ -99,31 +115,67 @@ static void init_srfi_60_extension() {
         }
     });
     v.define_proc("integer->list", 1, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
+        HandleScope hs(v.heap());
+        Handle h_num = hs.create(a[0]);
         uint64_t scratch = 0;
-        BigIntView z = scm_to_bigint_view(a[0], scratch, "integer->list", 1);
+        BigIntView z = scm_to_bigint_view(h_num.get(), scratch, "integer->list", 1);
         int64_t len = 0;
         if (nargs >= 2 && !a[1].is_undefined()) {
             len = scm_to_int64(a[1], "integer->list", 2);
-            if (len < 0) v.out_of_range("integer->list", a[1]);
+            if (len < 0 || len > (1LL << 24)) v.out_of_range("integer->list", a[1]);
         } else {
-            len = static_cast<int64_t>(BigInt::integer_length(z));
+            size_t ilen = BigInt::integer_length(z);
+            if (ilen > (1ULL << 24)) v.out_of_range("integer->list", a[0]);
+            len = static_cast<int64_t>(ilen);
         }
-        SCM res = SCM_EOL;
+        bool neg = z.neg;
+        BigInt mag_copy;
+        if (neg) {
+            try {
+                mag_copy = BigInt::bit_not(z);
+            } catch (const std::bad_alloc&) {
+                v.num_overflow("integer->list");
+            }
+        }
+        Handle h_res = hs.create(SCM_EOL);
         for (int64_t i = 0; i < len; ++i) {
-            res = v.cons(SCM::from_bool(BigInt::tstbit(z, static_cast<size_t>(i))), res);
+            bool bit = false;
+            if (neg) {
+                bit = !BigInt::tstbit(mag_copy, static_cast<size_t>(i));
+            } else {
+                BigIntView cur_z = scm_to_bigint_view(h_num.get(), scratch, "integer->list", 1);
+                bit = BigInt::tstbit(cur_z, static_cast<size_t>(i));
+            }
+            h_res.set(v.cons(imm_bool(bit), h_res));
         }
-        return res;
+        return h_res.get();
     });
     auto list_to_int = [&v](const SCM* a, size_t) -> SCM {
-        BigInt z(int64_t(0));
+        int64_t n = scm_ilength(a[0]);
+        if (n < 0) v.wrong_type_arg("list->integer", 1, a[0], "proper list");
+        if (n > 100000000LL) v.num_overflow("list->integer");
         SCM lst = a[0];
-        while (is_pair(lst)) {
-            z = BigInt::mul_2exp(z, 1);
-            if (car(lst).is_true()) z = BigInt::add_ui(z, 1);
+        int64_t rem = n;
+        while (is_pair(lst) && car(lst).is_false()) {
             lst = cdr(lst);
+            --rem;
         }
-        if (!lst.is_null()) v.wrong_type_arg("list->integer", 1, a[0], "proper list");
-        return scm_from_bigint(std::move(z));
+        if (rem == 0) return SCM::from_fixnum(0);
+        try {
+            size_t nbytes = (static_cast<size_t>(rem) + 7) / 8;
+            std::vector<uint8_t> bytes(nbytes, 0);
+            size_t bit_pos = nbytes * 8 - static_cast<size_t>(rem);
+            for (SCM cur = lst; is_pair(cur); cur = cdr(cur), ++bit_pos) {
+                if (car(cur).is_true()) {
+                    bytes[bit_pos >> 3] |= static_cast<uint8_t>(1u << (7 - (bit_pos & 7)));
+                }
+            }
+            return scm_from_bigint(BigInt::from_be_bytes(bytes.data(), bytes.size()));
+        } catch (const std::overflow_error&) {
+            v.num_overflow("list->integer");
+        } catch (const std::bad_alloc&) {
+            v.num_overflow("list->integer");
+        }
     };
     v.define_proc("list->integer", 1, 0, false, list_to_int);
     v.define_proc("booleans->integer", 0, 0, true, [list_to_int](const SCM* a, size_t nargs) -> SCM {
@@ -136,42 +188,35 @@ static void init_srfi_1_extension() {
     auto& v = vm();
 
     // Constructors & Predicates & Selectors
-    v.define_proc("xcons", 2, 0, false, [&v](const SCM* a, size_t) -> SCM { return v.cons(a[1], a[0]); });
+    v.define_proc("xcons", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        return v.cons(RootedScm::from_rooted(a[1]), RootedScm::from_rooted(a[0]));
+    });
     v.define_proc("not-pair?", 1, 0, false, [](const SCM* a, size_t) -> SCM { return SCM::from_bool(!is_pair(a[0])); });
     v.define_proc("car+cdr", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
         if (!is_pair(a[0])) v.wrong_type_arg("car+cdr", 1, a[0], "pair");
-        return v.make_values(v.list2(car(a[0]), cdr(a[0])));
+        HandleScope hs(v.heap());
+        Handle h_car = hs.create(car(a[0]));
+        Handle h_cdr = hs.create(cdr(a[0]));
+        return v.make_values(v.list2(h_car, h_cdr));
     });
-    auto is_proc = [](SCM x) -> bool {
-        return is_subr(x) || is_closure(x) || is_continuation(x) || is_proc_with_setter(x) ||
-               is_eval_closure(x) || (is_struct(x) && as_obj<StructObj>(x)->is_entity);
-    };
-    auto check_proc_arity = [&v, is_proc](SCM proc, int arity, const char* name, int pos) {
-        if (!is_proc(proc)) v.wrong_type_arg(name, pos, proc, "procedure");
-        if (is_closure(proc)) {
-            SCM f = as_obj<ClosureObj>(proc)->get_formals();
-            int req = 0;
-            while (is_pair(f)) { ++req; f = cdr(f); }
-            bool has_rest = !f.is_null();
-            if (arity < req || (!has_rest && arity > req)) {
-                v.wrong_type_arg(name, pos, proc, "procedure");
-            }
-        } else if (is_subr(proc)) {
-            auto* sb = as_obj<SubrObj>(proc);
-            if (arity < sb->req || (!sb->rst && arity > sb->req + sb->opt)) {
-                v.wrong_type_arg(name, pos, proc, "procedure");
-            }
-        }
+    auto check_proc_arity = [&v](SCM proc, int arity, const char* name, int pos, bool use_wna = false) {
+        require_procedure_arity(v, proc, arity, name, pos, use_wna);
     };
 
     auto nth_fn = [&v](const char* name, int idx) {
         v.define_proc(name, 1, 0, false, [&v, name, idx](const SCM* a, size_t) -> SCM {
             SCM cur = a[0];
             for (int i = 0; i < idx; ++i) {
-                if (!is_pair(cur)) v.out_of_range(name, a[0]);
+                if (!is_pair(cur)) {
+                    if (cur.is_null()) v.out_of_range(name, a[0]);
+                    v.wrong_type_arg(name, 1, a[0], "pair");
+                }
                 cur = cdr(cur);
             }
-            if (!is_pair(cur)) v.out_of_range(name, a[0]);
+            if (!is_pair(cur)) {
+                if (cur.is_null()) v.out_of_range(name, a[0]);
+                v.wrong_type_arg(name, 1, a[0], "pair");
+            }
             return car(cur);
         });
     };
@@ -180,468 +225,261 @@ static void init_srfi_1_extension() {
 
     v.define_proc("last", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
         if (!is_pair(a[0])) v.wrong_type_arg("last", 1, a[0], "pair");
-        SCM cur = a[0];
-        while (is_pair(cdr(cur))) cur = cdr(cur);
+        SCM cur = a[0], slow = a[0];
+        size_t step = 0;
+        while (is_pair(cdr(cur))) {
+            cur = cdr(cur);
+            if ((++step & 1) == 0) slow = cdr(slow);
+            if (cur == slow) v.wrong_type_arg("last", 1, a[0], "finite list");
+        }
         return car(cur);
     });
 
-    v.define_proc("take!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
+    auto advance_k_cycle_mod = [&v](SCM lst, int64_t steps, const char* subr) -> SCM {
+        SCM cur = lst;
+        SCM tort = lst;
+        int64_t power = 1;
+        int64_t lam = 0;
+        int64_t rem = steps;
+        while (rem > 0) {
+            if (!is_pair(cur)) v.wrong_type_arg(subr, 1, lst, "list");
+            cur = cdr(cur);
+            --rem;
+            ++lam;
+            if (cur == tort) {
+                rem %= lam;
+                for (int64_t i = 0; i < rem; ++i) cur = cdr(cur);
+                return cur;
+            }
+            if (lam == power) {
+                tort = cur;
+                power <<= 1;
+                lam = 0;
+            }
+        }
+        return cur;
+    };
+
+    v.define_proc("take!", 2, 0, false, [&v, advance_k_cycle_mod](const SCM* a, size_t) -> SCM {
         int64_t k = scm_to_int64(a[1], "take!", 2);
         if (k < 0) v.out_of_range("take!", a[1]);
         if (k == 0) return SCM_EOL;
-        SCM cur = a[0];
-        for (int64_t i = 1; i < k; ++i) {
-            if (!is_pair(cur)) v.wrong_type_arg("take!", 1, a[0], "list");
-            cur = cdr(cur);
-        }
+        SCM cur = advance_k_cycle_mod(a[0], k - 1, "take!");
         if (!is_pair(cur)) v.wrong_type_arg("take!", 1, a[0], "list");
-        set_cdr(cur, SCM_EOL);
+        HandleScope hs(v.heap());
+        Handle h_cur = hs.create(cur);
+        set_cdr(h_cur, SCM_EOL_R);
         return a[0];
     });
 
     v.define_proc("take-right", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t k = scm_to_int64(a[1], "take-right", 2);
         if (k < 0) v.out_of_range("take-right", a[1]);
-        SCM lag = a[0], lead = a[0];
+        SCM lag = a[0], lead = a[0], tort = a[0];
+        size_t power = 1, lam = 0;
         for (int64_t i = 0; i < k; ++i) {
             if (!is_pair(lead)) v.wrong_type_arg("take-right", 1, a[0], "list");
             lead = cdr(lead);
+            if (++lam == power) { tort = lead; power <<= 1; lam = 0; }
+            else if (lead == tort) v.wrong_type_arg("take-right", 1, a[0], "finite list");
         }
-        while (is_pair(lead)) { lead = cdr(lead); lag = cdr(lag); }
+        tort = lead; power = 1; lam = 0;
+        while (is_pair(lead)) {
+            lead = cdr(lead);
+            lag = cdr(lag);
+            if (++lam == power) { tort = lead; power <<= 1; lam = 0; }
+            else if (lead == tort) v.wrong_type_arg("take-right", 1, a[0], "finite list");
+        }
         return lag;
     });
 
     v.define_proc("drop-right", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t k = scm_to_int64(a[1], "drop-right", 2);
         if (k < 0) v.out_of_range("drop-right", a[1]);
-        SCM lag = a[0], lead = a[0];
+        SCM lag = a[0], lead = a[0], tort = a[0];
+        size_t power = 1, lam = 0;
         for (int64_t i = 0; i < k; ++i) {
             if (!is_pair(lead)) v.wrong_type_arg("drop-right", 1, a[0], "list");
             lead = cdr(lead);
+            if (++lam == power) { tort = lead; power <<= 1; lam = 0; }
+            else if (lead == tort) v.wrong_type_arg("drop-right", 1, a[0], "finite list");
         }
-        SCM head = SCM_EOL, tail = SCM_EOL;
-        while (is_pair(lead)) {
-            SCM n = v.cons(car(lag), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            lead = cdr(lead); lag = cdr(lag);
+        HandleScope hs(v.heap());
+        Handle h_orig = hs.create(a[0]);
+        Handle head = hs.create(SCM_EOL);
+        Handle tail = hs.create(SCM_EOL);
+        Handle hlag = hs.create(lag);
+        Handle hlead = hs.create(lead);
+        Handle htort = hs.create(lead);
+        Handle h_car = hs.create(SCM_EOL);
+        Handle h_n = hs.create(SCM_EOL);
+        power = 1; lam = 0;
+        while (is_pair(hlead)) {
+            h_car.set(car(hlag));
+            h_n.set(v.cons(h_car, SCM_EOL_R));
+            if (head.get().is_null()) { head.set(h_n.get()); tail.set(h_n.get()); }
+            else { set_cdr(tail, h_n); tail.set(h_n.get()); }
+            hlead.set(cdr(hlead));
+            hlag.set(cdr(hlag));
+            if (++lam == power) { htort.set(hlead.get()); power <<= 1; lam = 0; }
+            else if (hlead.get() == htort.get()) v.wrong_type_arg("drop-right", 1, h_orig.get(), "finite list");
         }
-        return head;
+        if (!hlead.get().is_null()) v.wrong_type_arg("drop-right", 1, h_orig.get(), "proper list");
+        return head.get();
     });
 
     v.define_proc("drop-right!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t k = scm_to_int64(a[1], "drop-right!", 2);
         if (k < 0) v.out_of_range("drop-right!", a[1]);
-        SCM lag = a[0], lead = a[0];
+        if (k == 0) {
+            if (is_pair(a[0])) {
+                SCM cur = a[0], tort = a[0];
+                size_t power = 1, lam = 0;
+                while (is_pair(cur)) {
+                    cur = cdr(cur);
+                    if (++lam == power) { tort = cur; power <<= 1; lam = 0; }
+                    else if (cur == tort) v.wrong_type_arg("drop-right!", 1, a[0], "finite list");
+                }
+            }
+            return a[0];
+        }
+        SCM lag = a[0], lead = a[0], tort = a[0];
+        size_t power = 1, lam = 0;
         for (int64_t i = 0; i < k; ++i) {
             if (!is_pair(lead)) v.wrong_type_arg("drop-right!", 1, a[0], "list");
             lead = cdr(lead);
+            if (++lam == power) { tort = lead; power <<= 1; lam = 0; }
+            else if (lead == tort) v.wrong_type_arg("drop-right!", 1, a[0], "finite list");
         }
-        if (!is_pair(lead)) return SCM_EOL;
-        while (is_pair(cdr(lead))) { lead = cdr(lead); lag = cdr(lag); }
-        set_cdr(lag, SCM_EOL);
+        if (!is_pair(lead)) {
+            if (!lead.is_null()) v.wrong_type_arg("drop-right!", 1, a[0], "proper list");
+            return SCM_EOL;
+        }
+        tort = lead; power = 1; lam = 0;
+        while (is_pair(cdr(lead))) {
+            lead = cdr(lead);
+            lag = cdr(lag);
+            if (++lam == power) { tort = lead; power <<= 1; lam = 0; }
+            else if (lead == tort) v.wrong_type_arg("drop-right!", 1, a[0], "finite list");
+        }
+        if (!cdr(lead).is_null()) v.wrong_type_arg("drop-right!", 1, a[0], "proper list");
+        HandleScope hs(v.heap());
+        Handle h_lag = hs.create(lag);
+        set_cdr(h_lag, SCM_EOL_R);
         return a[0];
     });
 
     v.define_proc("split-at", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t k = scm_to_int64(a[1], "split-at", 2);
-        if (k < 0) v.out_of_range("split-at", a[1]);
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[0];
+        if (k < 0 || k > (1LL << 24)) v.out_of_range("split-at", a[1]);
+        HandleScope hs(v.heap());
+        Handle h_orig = hs.create(a[0]);
+        Handle h_head = hs.create(SCM_EOL);
+        Handle h_tail = hs.create(SCM_EOL);
+        Handle h_cur = hs.create(a[0]);
+        Handle h_car = hs.create(SCM_EOL);
+        Handle h_n = hs.create(SCM_EOL);
         for (int64_t i = 0; i < k; ++i) {
-            if (!is_pair(cur)) v.wrong_type_arg("split-at", 1, a[0], "list");
-            SCM n = v.cons(car(cur), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            cur = cdr(cur);
+            if (!is_pair(h_cur.get())) v.wrong_type_arg("split-at", 1, h_orig.get(), "list");
+            SCM cur_pair = h_cur.get();
+            h_car.set(car(cur_pair));
+            h_cur.set(cdr(cur_pair));
+            h_n.set(v.cons(h_car, SCM_EOL_R));
+            if (h_head.get().is_null()) { h_head.set(h_n.get()); h_tail.set(h_n.get()); }
+            else { set_cdr(h_tail, h_n); h_tail.set(h_n.get()); }
         }
-        return v.make_values(v.list2(head, cur));
+        return v.make_values(v.list2(h_head, h_cur));
     });
 
-    v.define_proc("split-at!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
+    v.define_proc("split-at!", 2, 0, false, [&v, advance_k_cycle_mod](const SCM* a, size_t) -> SCM {
         int64_t k = scm_to_int64(a[1], "split-at!", 2);
         if (k < 0) v.out_of_range("split-at!", a[1]);
-        if (k == 0) return v.make_values(v.list2(SCM_EOL, a[0]));
-        SCM cur = a[0];
-        for (int64_t i = 1; i < k; ++i) {
-            if (!is_pair(cur)) v.wrong_type_arg("split-at!", 1, a[0], "list");
-            cur = cdr(cur);
-        }
+        if (k == 0) return v.make_values(v.list2(SCM_EOL_R, RootedScm::from_rooted(a[0])));
+        SCM cur = advance_k_cycle_mod(a[0], k - 1, "split-at!");
         if (!is_pair(cur)) v.wrong_type_arg("split-at!", 1, a[0], "list");
-        SCM rest = cdr(cur);
-        set_cdr(cur, SCM_EOL);
-        return v.make_values(v.list2(a[0], rest));
+        HandleScope hs(v.heap());
+        Handle h_cur = hs.create(cur);
+        Handle h_rest = hs.create(cdr(cur));
+        set_cdr(h_cur, SCM_EOL_R);
+        return v.make_values(v.list2(RootedScm::from_rooted(a[0]), h_rest));
     });
 
-    // Fold / Reduce / Map / Filter-map
-    v.define_proc("fold", 3, 0, true, [&v, check_proc_arity](const SCM* a, size_t nargs) -> SCM {
-        SCM kons = a[0], acc = a[1];
-        ScmRootVec ls(v.heap());
-        ls.push_back(a[2]);
-        SCM rest = nargs > 3 ? a[3] : SCM_EOL;
-        while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
-        if (ls.size() == 1) check_proc_arity(kons, 2, "fold", 1);
-        ScmRootVec cargs(v.heap());
-        while (true) {
-            bool done = false;
-            for (size_t i = 0; i < ls.size(); ++i) {
-                if (ls[i].is_null()) done = true;
-                else if (!is_pair(ls[i])) v.wrong_type_arg("fold", static_cast<int>(3 + i), ls[i], "proper list");
-            }
-            if (done) return acc;
-            cargs.clear();
-            for (size_t i = 0; i < ls.size(); ++i) {
-                cargs.push_back(car(ls[i]));
-                ls[i] = cdr(ls[i]);
-            }
-            cargs.push_back(acc);
-            acc = v.apply(kons, cargs.data(), cargs.size());
-        }
+    // Pure leaf validation helpers for Scheme higher-order SRFI-1 implementations
+    v.define_proc("%srfi1-check-arity", 4, 1, false, [check_proc_arity](const SCM* a, size_t nargs) -> SCM {
+        int arity = static_cast<int>(scm_to_int64(a[1], "%srfi1-check-arity", 2));
+        std::string nm_owned = is_string(a[2]) ? as_obj<StringObj>(a[2])->to_std_string() : std::string("srfi-1");
+        int pos = static_cast<int>(scm_to_int64(a[3], "%srfi1-check-arity", 4));
+        bool use_wna = (nargs >= 5 && a[4].is_true());
+        check_proc_arity(a[0], arity, nm_owned.c_str(), pos, use_wna);
+        return SCM_UNSPECIFIED;
+    });
+    v.define_proc("%srfi1-wrong-type-arg", 4, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        std::string subr = is_string(a[0]) ? as_obj<StringObj>(a[0])->to_std_string() : std::string("srfi-1");
+        int pos = static_cast<int>(scm_to_int64(a[1], "%srfi1-wrong-type-arg", 2));
+        std::string exp = is_string(a[3]) ? as_obj<StringObj>(a[3])->to_std_string() : std::string("proper list");
+        v.wrong_type_arg(subr.c_str(), pos, a[2], exp.c_str());
+    });
+    v.define_proc("%srfi1-out-of-range", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        std::string subr = is_string(a[0]) ? as_obj<StringObj>(a[0])->to_std_string() : std::string("srfi-1");
+        v.out_of_range(subr.c_str(), a[1]);
     });
 
-    v.define_proc("reduce", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        if (a[2].is_null()) return a[1];
-        if (!is_pair(a[2])) v.wrong_type_arg("reduce", 3, a[2], "proper list");
-        SCM acc = car(a[2]);
-        SCM cur = cdr(a[2]);
-        while (is_pair(cur)) {
-            acc = v.call2(a[0], car(cur), acc);
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg("reduce", 3, a[2], "proper list");
-        return acc;
-    });
-
-    v.define_proc("reduce-right", 3, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        if (a[2].is_null()) return a[1];
-        if (!is_pair(a[2])) v.wrong_type_arg("reduce-right", 3, a[2], "proper list");
-        ScmRootVec items(v.heap());
-        SCM cur = a[2];
-        while (is_pair(cur)) { items.push_back(car(cur)); cur = cdr(cur); }
-        if (!cur.is_null()) v.wrong_type_arg("reduce-right", 3, a[2], "proper list");
-        SCM acc = items[items.size() - 1];
-        for (size_t i = items.size() - 1; i > 0; --i) {
-            acc = v.call2(a[0], items[i - 1], acc);
-        }
-        return acc;
-    });
-
-    v.define_proc("filter-map", 2, 0, true, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM proc = a[0];
-        ScmRootVec ls(v.heap());
-        ls.push_back(a[1]);
-        SCM rest = nargs > 2 ? a[2] : SCM_EOL;
-        while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
-        SCM head = SCM_EOL, tail = SCM_EOL;
-        ScmRootVec cargs(v.heap());
-        while (true) {
-            bool done = false;
-            for (size_t i = 0; i < ls.size(); ++i) {
-                if (ls[i].is_null()) done = true;
-                else if (!is_pair(ls[i])) v.wrong_type_arg("filter-map", static_cast<int>(2 + i), ls[i], "proper list");
-            }
-            if (done) return head;
-            cargs.clear();
-            for (size_t i = 0; i < ls.size(); ++i) {
-                cargs.push_back(car(ls[i]));
-                ls[i] = cdr(ls[i]);
-            }
-            SCM r = v.apply(proc, cargs.data(), cargs.size());
-            if (r.is_true()) {
-                SCM n = v.cons(r, SCM_EOL);
-                if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            }
-        }
-    });
-
-    // Searching: find, find-tail, take-while, drop-while, span, break, list-index
-    v.define_proc("find", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[1];
-        while (is_pair(cur)) {
-            if (v.call1(a[0], car(cur)).is_true()) return car(cur);
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg("find", 2, a[1], "proper list");
-        return SCM_BOOL_F;
-    });
-    v.define_proc("find-tail", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[1];
-        while (is_pair(cur)) {
-            if (v.call1(a[0], car(cur)).is_true()) return cur;
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg("find-tail", 2, a[1], "proper list");
-        return SCM_BOOL_F;
-    });
-    v.define_proc("take-while", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) {
-            SCM n = v.cons(car(cur), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            cur = cdr(cur);
-        }
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("take-while", 2, a[1], "proper list");
-        return head;
-    });
-    v.define_proc("take-while!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[1], prev = SCM_EOL;
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) {
-            prev = cur; cur = cdr(cur);
-        }
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("take-while!", 2, a[1], "proper list");
-        if (prev.is_null()) return SCM_EOL;
-        set_cdr(prev, SCM_EOL);
-        return a[1];
-    });
-    v.define_proc("drop-while", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[1];
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) cur = cdr(cur);
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("drop-while", 2, a[1], "proper list");
-        return cur;
-    });
-    v.define_proc("span", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) {
-            SCM n = v.cons(car(cur), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            cur = cdr(cur);
-        }
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("span", 2, a[1], "proper list");
-        return v.make_values(v.list2(head, cur));
-    });
-    v.define_proc("span!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[1], prev = SCM_EOL;
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_true()) { prev = cur; cur = cdr(cur); }
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("span!", 2, a[1], "proper list");
-        if (prev.is_null()) return v.make_values(v.list2(SCM_EOL, a[1]));
-        set_cdr(prev, SCM_EOL);
-        return v.make_values(v.list2(a[1], cur));
-    });
-    v.define_proc("break", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_false()) {
-            SCM n = v.cons(car(cur), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            cur = cdr(cur);
-        }
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("break", 2, a[1], "proper list");
-        return v.make_values(v.list2(head, cur));
-    });
-    v.define_proc("break!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[1], prev = SCM_EOL;
-        while (is_pair(cur) && v.call1(a[0], car(cur)).is_false()) { prev = cur; cur = cdr(cur); }
-        if (!cur.is_null() && !is_pair(cur)) v.wrong_type_arg("break!", 2, a[1], "proper list");
-        if (prev.is_null()) return v.make_values(v.list2(SCM_EOL, a[1]));
-        set_cdr(prev, SCM_EOL);
-        return v.make_values(v.list2(a[1], cur));
-    });
-    v.define_proc("list-index", 2, 0, true, [&v, check_proc_arity](const SCM* a, size_t nargs) -> SCM {
-        SCM pred = a[0];
-        ScmRootVec ls(v.heap());
-        ls.push_back(a[1]);
-        SCM rest = nargs > 2 ? a[2] : SCM_EOL;
-        while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
-        if (ls.size() <= 2) check_proc_arity(pred, static_cast<int>(ls.size()), "list-index", 1);
-        int64_t idx = 0;
-        ScmRootVec cargs(v.heap());
-        while (true) {
-            bool done = false;
-            for (size_t i = 0; i < ls.size(); ++i) {
-                if (ls[i].is_null()) done = true;
-                else if (!is_pair(ls[i])) v.wrong_type_arg("list-index", static_cast<int>(2 + i), ls[i], "proper list");
-            }
-            if (done) return SCM_BOOL_F;
-            cargs.clear();
-            for (size_t i = 0; i < ls.size(); ++i) {
-                cargs.push_back(car(ls[i]));
-                ls[i] = cdr(ls[i]);
-            }
-            if (v.apply(pred, cargs.data(), cargs.size()).is_true()) return v.make_integer(idx);
-            ++idx;
-        }
-    });
-
-    // Alist / Copy / Append-reverse / Concatenate / Count / Delete / Remove / Partition / Lset / Member / Assoc / Map / For-each
+    // Alist / Copy / Append-reverse / Concatenate / Length+ (pure non-callback list primitives)
     v.define_proc("alist-copy", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[0];
+        if (scm_ilength(a[0]) < 0) v.wrong_type_arg("alist-copy", 1, a[0], "proper list");
+        HandleScope hs(v.heap());
+        Handle h_orig = hs.create(a[0]);
+        Handle head = hs.create(SCM_EOL);
+        Handle tail = hs.create(SCM_EOL);
+        Handle cur = hs.create(a[0]);
+        Handle h_car = hs.create(SCM_EOL);
+        Handle h_cdr = hs.create(SCM_EOL);
+        Handle h_pair = hs.create(SCM_EOL);
+        Handle h_n = hs.create(SCM_EOL);
         while (is_pair(cur)) {
             SCM e = car(cur);
-            if (!is_pair(e)) v.wrong_type_arg("alist-copy", 1, a[0], "association list");
-            SCM n = v.cons(v.cons(car(e), cdr(e)), SCM_EOL);
-            if (head.is_null()) head = tail = n;
-            else { set_cdr(tail, n); tail = n; }
-            cur = cdr(cur);
+            if (!is_pair(e)) v.wrong_type_arg("alist-copy", 1, h_orig.get(), "association list");
+            h_car.set(car(e));
+            h_cdr.set(cdr(e));
+            h_pair.set(v.cons(h_car, h_cdr));
+            h_n.set(v.cons(h_pair, SCM_EOL_R));
+            if (head.get().is_null()) { head.set(h_n.get()); tail.set(h_n.get()); }
+            else { set_cdr(tail, h_n); tail.set(h_n.get()); }
+            cur.set(cdr(cur));
         }
-        if (!cur.is_null()) v.wrong_type_arg("alist-copy", 1, a[0], "proper list");
-        return head;
+        return head.get();
     });
     v.define_proc("append-reverse", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM cur = a[0], res = a[1];
-        while (is_pair(cur)) { res = v.cons(car(cur), res); cur = cdr(cur); }
-        if (!cur.is_null()) v.wrong_type_arg("append-reverse", 1, a[0], "proper list");
-        return res;
+        if (scm_ilength(a[0]) < 0) v.wrong_type_arg("append-reverse", 1, a[0], "proper list");
+        HandleScope hs(v.heap());
+        Handle cur = hs.create(a[0]);
+        Handle res = hs.create(a[1]);
+        Handle h_car = hs.create(SCM_EOL);
+        while (is_pair(cur)) { h_car.set(car(cur)); res.set(v.cons(h_car, res)); cur.set(cdr(cur)); }
+        return res.get();
     });
     v.define_proc("append-reverse!", 2, 0, false, [](const SCM* a, size_t) -> SCM {
-        return scm_reverse_x(a[0], a[1]);
+        return scm_reverse_x(a[0], a[1], "append-reverse!");
     });
     v.define_proc("concatenate", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        if (scm_ilength(a[0]) < 0) v.wrong_type_arg("concatenate", 1, a[0], "proper list");
         ScmRootVec lists(v.heap());
         SCM cur = a[0];
         while (is_pair(cur)) { lists.push_back(car(cur)); cur = cdr(cur); }
-        if (!cur.is_null()) v.wrong_type_arg("concatenate", 1, a[0], "proper list");
         if (lists.empty()) return SCM_EOL;
-        SCM res = lists[lists.size() - 1];
-        for (size_t i = lists.size() - 1; i > 0; --i) res = scm_append2(lists[i - 1], res);
-        return res;
+        HandleScope hs(v.heap());
+        Handle h_res = hs.create(lists[lists.size() - 1]);
+        for (size_t i = lists.size() - 1; i > 0; --i) {
+            h_res.set(scm_append2(lists[i - 1], h_res.get()));
+        }
+        return h_res.get();
     });
     v.define_proc("concatenate!", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
+        if (scm_ilength(a[0]) < 0) v.wrong_type_arg("concatenate!", 1, a[0], "proper list");
         ScmRootVec lists(v.heap());
         SCM cur = a[0];
         while (is_pair(cur)) { lists.push_back(car(cur)); cur = cdr(cur); }
-        if (!cur.is_null()) v.wrong_type_arg("concatenate!", 1, a[0], "proper list");
-        SCM head = SCM_EOL, tail = SCM_EOL;
-        for (size_t i = 0; i < lists.size(); ++i) {
-            SCM lst = lists[i];
-            if (lst.is_null()) continue;
-            if (head.is_null()) {
-                head = lst;
-            } else {
-                set_cdr(tail, lst);
-            }
-            if (i + 1 < lists.size()) {
-                if (!is_pair(lst)) v.wrong_type_arg("concatenate!", 1, lst, "proper list");
-                SCM p = lst;
-                while (is_pair(cdr(p))) p = cdr(p);
-                if (!cdr(p).is_null()) v.wrong_type_arg("concatenate!", 1, lst, "proper list");
-                tail = p;
-            }
-        }
-        return head;
-    });
-    v.define_proc("count", 2, 0, true, [&v, check_proc_arity](const SCM* a, size_t nargs) -> SCM {
-        SCM pred = a[0];
-        ScmRootVec ls(v.heap());
-        ls.push_back(a[1]);
-        SCM rest = nargs > 2 ? a[2] : SCM_EOL;
-        while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
-        if (ls.size() <= 2) check_proc_arity(pred, static_cast<int>(ls.size()), "count", 1);
-        int64_t cnt = 0;
-        ScmRootVec cargs(v.heap());
-        while (true) {
-            bool done = false;
-            for (size_t i = 0; i < ls.size(); ++i) {
-                if (ls[i].is_null()) done = true;
-                else if (!is_pair(ls[i])) v.wrong_type_arg("count", static_cast<int>(2 + i), ls[i], "proper list");
-            }
-            if (done) return v.make_integer(cnt);
-            cargs.clear();
-            for (size_t i = 0; i < ls.size(); ++i) {
-                cargs.push_back(car(ls[i]));
-                ls[i] = cdr(ls[i]);
-            }
-            if (v.apply(pred, cargs.data(), cargs.size()).is_true()) ++cnt;
-        }
-    });
-    v.define_proc("delete", 2, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM eq = (nargs >= 3 && !a[2].is_undefined()) ? a[2] : SCM_UNDEFINED;
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
-        while (is_pair(cur)) {
-            bool match = eq.is_undefined() ? scm_equal(a[0], car(cur)) : v.call2(eq, a[0], car(cur)).is_true();
-            if (!match) {
-                SCM n = v.cons(car(cur), SCM_EOL);
-                if (head.is_null()) head = tail = n;
-                else { set_cdr(tail, n); tail = n; }
-            }
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg("delete", 2, a[1], "proper list");
-        return head;
-    });
-    v.define_proc("delete!", 2, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM eq = (nargs >= 3 && !a[2].is_undefined()) ? a[2] : SCM_UNDEFINED;
-        SCM head = SCM_EOL, prev = SCM_EOL, cur = a[1];
-        while (is_pair(cur)) {
-            SCM nxt = cdr(cur);
-            bool match = eq.is_undefined() ? scm_equal(a[0], car(cur)) : v.call2(eq, a[0], car(cur)).is_true();
-            if (match) {
-                if (!prev.is_null()) set_cdr(prev, nxt);
-            } else {
-                if (head.is_null()) head = cur;
-                prev = cur;
-            }
-            cur = nxt;
-        }
-        if (!cur.is_null()) v.wrong_type_arg("delete!", 2, a[1], "proper list");
-        return head;
-    });
-    auto del_dups_impl = [&v](const char* name, const SCM* a, size_t nargs) -> SCM {
-        SCM eq = (nargs >= 2 && !a[1].is_undefined()) ? a[1] : SCM_UNDEFINED;
-        ScmRootVec kept(v.heap());
-        SCM cur = a[0];
-        while (is_pair(cur)) {
-            SCM x = car(cur);
-            bool dup = false;
-            for (size_t i = 0; i < kept.size(); ++i) {
-                if (eq.is_undefined() ? scm_equal(kept[i], x) : v.call2(eq, kept[i], x).is_true()) {
-                    dup = true; break;
-                }
-            }
-            if (!dup) kept.push_back(x);
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg(name, 1, a[0], "proper list");
-        return v.list_n(kept.data(), kept.size());
-    };
-    v.define_proc("delete-duplicates", 1, 1, false, [del_dups_impl](const SCM* a, size_t nargs) -> SCM {
-        return del_dups_impl("delete-duplicates", a, nargs);
-    });
-    v.define_proc("delete-duplicates!", 1, 1, false, [del_dups_impl](const SCM* a, size_t nargs) -> SCM {
-        return del_dups_impl("delete-duplicates!", a, nargs);
-    });
-    v.define_proc("remove", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = a[1];
-        while (is_pair(cur)) {
-            if (v.call1(a[0], car(cur)).is_false()) {
-                SCM n = v.cons(car(cur), SCM_EOL);
-                if (head.is_null()) head = tail = n;
-                else { set_cdr(tail, n); tail = n; }
-            }
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg("remove", 2, a[1], "proper list");
-        return head;
-    });
-    v.define_proc("remove!", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        SCM head = SCM_EOL, prev = SCM_EOL, cur = a[1];
-        while (is_pair(cur)) {
-            SCM nxt = cdr(cur);
-            if (v.call1(a[0], car(cur)).is_false()) {
-                if (head.is_null()) head = cur;
-                prev = cur;
-            } else if (!prev.is_null()) {
-                set_cdr(prev, nxt);
-            }
-            cur = nxt;
-        }
-        if (!cur.is_null()) v.wrong_type_arg("remove!", 2, a[1], "proper list");
-        return head;
-    });
-    auto partition_impl = [&v](const char* name, const SCM* a, size_t) -> SCM {
-        SCM ih = SCM_EOL, it = SCM_EOL, oh = SCM_EOL, ot = SCM_EOL, cur = a[1];
-        while (is_pair(cur)) {
-            SCM n = v.cons(car(cur), SCM_EOL);
-            if (v.call1(a[0], car(cur)).is_true()) {
-                if (ih.is_null()) ih = it = n; else { set_cdr(it, n); it = n; }
-            } else {
-                if (oh.is_null()) oh = ot = n; else { set_cdr(ot, n); ot = n; }
-            }
-            cur = cdr(cur);
-        }
-        if (!cur.is_null()) v.wrong_type_arg(name, 2, a[1], "proper list");
-        return v.make_values(v.list2(ih, oh));
-    };
-    v.define_proc("partition", 2, 0, false, [partition_impl](const SCM* a, size_t nargs) -> SCM {
-        return partition_impl("partition", a, nargs);
-    });
-    v.define_proc("partition!", 2, 0, false, [partition_impl](const SCM* a, size_t nargs) -> SCM {
-        return partition_impl("partition!", a, nargs);
+        return v.scm_append_bang(lists, "concatenate!");
     });
     v.define_proc("length+", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
         int64_t n = scm_ilength(a[0]);
@@ -649,137 +487,996 @@ static void init_srfi_1_extension() {
     });
     v.define_proc("list-copy", 1, 0, false, [&v](const SCM* a, size_t) -> SCM {
         if (!is_pair(a[0])) return a[0];
-        SCM head = v.cons(car(a[0]), SCM_EOL), tail = head;
-        SCM cur = cdr(a[0]), slow = a[0];
+        HandleScope hs(v.heap());
+        Handle h_orig = hs.create(a[0]);
+        Handle h_cur = hs.create(cdr(a[0]));
+        Handle h_slow = hs.create(a[0]);
+        Handle h_car = hs.create(car(a[0]));
+        Handle h_head = hs.create(v.cons(h_car, SCM_EOL_R));
+        Handle h_tail = hs.create(h_head.get());
+        Handle h_n = hs.create(SCM_EOL);
         size_t step = 0;
-        while (is_pair(cur)) {
-            if (++step > 0 && cur == slow) {
-                v.wrong_type_arg("list-copy", 1, a[0], "finite list");
+        while (is_pair(h_cur.get())) {
+            if (++step > 0 && h_cur.get() == h_slow.get()) {
+                v.wrong_type_arg("list-copy", 1, h_orig.get(), "finite list");
             }
-            if ((step & 1) == 0) slow = cdr(slow);
-            SCM n = v.cons(car(cur), SCM_EOL);
-            set_cdr(tail, n);
-            tail = n;
-            cur = cdr(cur);
+            if ((step & 1) == 0) h_slow.set(cdr(h_slow.get()));
+            SCM cur_pair = h_cur.get();
+            h_car.set(car(cur_pair));
+            h_cur.set(cdr(cur_pair));
+            h_n.set(v.cons(h_car, SCM_EOL_R));
+            set_cdr(h_tail, h_n);
+            h_tail.set(h_n.get());
         }
-        set_cdr(tail, cur);
-        return head;
+        set_cdr(h_tail, h_cur);
+        return h_head.get();
     });
-    v.define_proc("list-tabulate", 2, 0, false, [&v](const SCM* a, size_t) -> SCM {
-        int64_t n = scm_to_int64(a[0], "list-tabulate", 1);
-        if (n < 0) v.out_of_range("list-tabulate", a[0]);
-        SCM res = SCM_EOL;
-        for (int64_t i = n - 1; i >= 0; --i) res = v.cons(v.call1(a[1], v.make_integer(i)), res);
-        return res;
-    });
-    v.define_proc("lset-adjoin", 2, 0, true, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM eq = a[0], lst = a[1], elts = nargs > 2 ? a[2] : SCM_EOL;
-        while (is_pair(elts)) {
-            SCM x = car(elts);
-            bool found = false;
-            SCM c = lst;
-            while (is_pair(c)) {
-                if (v.call2(eq, car(c), x).is_true()) { found = true; break; }
-                c = cdr(c);
-            }
-            if (!found) lst = v.cons(x, lst);
-            elts = cdr(elts);
-        }
-        return lst;
-    });
-    v.define_proc("lset-difference!", 2, 0, true, [&v, is_proc](const SCM* a, size_t nargs) -> SCM {
-        SCM eq = a[0], lst1 = a[1], rest = nargs > 2 ? a[2] : SCM_EOL;
-        if (!is_proc(eq)) v.wrong_type_arg("lset-difference!", 1, eq, "procedure");
-        SCM head = SCM_EOL, tail = SCM_EOL, cur = lst1;
-        while (is_pair(cur)) {
-            SCM x = car(cur);
-            bool found = false;
-            SCM r = rest;
-            while (is_pair(r) && !found) {
-                SCM l = car(r);
-                while (is_pair(l)) {
-                    if (v.call2(eq, x, car(l)).is_true()) { found = true; break; }
-                    l = cdr(l);
+
+    // Blazing-fast C++ leaf subrs for 2-arg SRFI-1 assoc & member (eliminates indirect equal? calls!)
+    {
+        auto assoc2_raw = [](const SCM* a, size_t) -> SCM {
+            SCM key = a[0];
+            SCM alist = a[1];
+            SCM cur = alist;
+            SCM tort = alist;
+            size_t power = 1, lam = 0;
+            const bool plain_eq = is_subr(vm().subr_equal_p) && as_obj<SubrObj>(vm().subr_equal_p)->generic.is_false();
+            if (plain_eq && is_string(key)) {
+                auto* kstr = as_obj<StringObj>(key);
+                while (is_pair(cur)) {
+                    SCM e = car(cur);
+                    if (!is_pair(e)) [[unlikely]] vm().wrong_type_arg("assoc", 2, alist, "alist");
+                    SCM ek = car(e);
+                    if (ek == key || (is_string(ek) && as_obj<StringObj>(ek)->equals(*kstr))) return e;
+                    if (is_array(ek)) [[unlikely]] {
+                        HandleScope hs(vm().heap());
+                        Handle hk = hs.create(key), ha = hs.create(alist), hc = hs.create(cur), ht = hs.create(tort), he = hs.create(e);
+                        if (scm_equal(hk.get(), car(he.get()))) return he.get();
+                        key = hk.get(); alist = ha.get(); cur = hc.get(); tort = ht.get();
+                        kstr = as_obj<StringObj>(key);
+                    }
+                    cur = cdr(cur);
+                    if (++lam == power) { tort = cur; power <<= 1; lam = 0; }
+                    else if (cur == tort) [[unlikely]] vm().wrong_type_arg("assoc", 2, alist, "proper list");
                 }
-                r = cdr(r);
+            } else if (plain_eq && (is_symbol(key) || key.is_fixnum() || key.is_char() || key.is_bool() || key.is_null())) {
+                while (is_pair(cur)) {
+                    SCM e = car(cur);
+                    if (!is_pair(e)) [[unlikely]] vm().wrong_type_arg("assoc", 2, alist, "alist");
+                    if (car(e) == key) return e;
+                    cur = cdr(cur);
+                    if (++lam == power) { tort = cur; power <<= 1; lam = 0; }
+                    else if (cur == tort) [[unlikely]] vm().wrong_type_arg("assoc", 2, alist, "proper list");
+                }
+            } else {
+                HandleScope hs(vm().heap());
+                Handle h_key = hs.create(key);
+                Handle h_alist = hs.create(alist);
+                Handle h_cur = hs.create(alist);
+                Handle h_tort = hs.create(alist);
+                Handle h_e = hs.create(SCM_BOOL_F);
+                while (is_pair(h_cur.get())) {
+                    h_e.set(car(h_cur.get()));
+                    if (!is_pair(h_e.get())) [[unlikely]] vm().wrong_type_arg("assoc", 2, h_alist.get(), "alist");
+                    if (scm_equal(h_key.get(), car(h_e.get()))) return h_e.get();
+                    SCM nxt = cdr(h_cur.get());
+                    h_cur.set(nxt);
+                    if (++lam == power) { h_tort.set(nxt); power <<= 1; lam = 0; }
+                    else if (nxt == h_tort.get()) [[unlikely]] vm().wrong_type_arg("assoc", 2, h_alist.get(), "proper list");
+                }
+                if (!h_cur.get().is_null()) [[unlikely]] vm().wrong_type_arg("assoc", 2, h_alist.get(), "proper list");
+                return SCM_BOOL_F;
             }
-            if (!found) {
-                SCM n = v.cons(x, SCM_EOL);
-                if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
-            }
-            cur = cdr(cur);
+            if (!cur.is_null()) [[unlikely]] vm().wrong_type_arg("assoc", 2, alist, "proper list");
+            return SCM_BOOL_F;
+        };
+        SCM assoc2_fn = v.define_proc("%srfi1-assoc2", 2, 0, false, assoc2_raw);
+        if (is_subr(assoc2_fn)) {
+            auto* sb = as_obj<SubrObj>(assoc2_fn);
+            sb->raw_fn = assoc2_raw;
+            sb->jit_leaf = true;
+            sb->jit_leaf_mutates = false;
+            sb->jit_leaf_guard = JitLeafGuard::EqualGeneric; // guard equal? generic & SMOB equal_p
         }
-        return head;
-    });
-    v.define_proc("member", 2, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM eq = (nargs >= 3 && !a[2].is_undefined()) ? a[2] : SCM_UNDEFINED;
-        SCM cur = a[1];
-        while (is_pair(cur)) {
-            bool match = eq.is_undefined() ? scm_equal(a[0], car(cur)) : v.call2(eq, a[0], car(cur)).is_true();
-            if (match) return cur;
-            cur = cdr(cur);
-        }
-        return SCM_BOOL_F;
-    });
-    v.define_proc("assoc", 2, 1, false, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM eq = (nargs >= 3 && !a[2].is_undefined()) ? a[2] : SCM_UNDEFINED;
-        SCM cur = a[1];
-        while (is_pair(cur)) {
-            SCM e = car(cur);
-            if (!is_pair(e)) v.wrong_type_arg("assoc", 2, a[1], "alist");
-            bool match = eq.is_undefined() ? scm_equal(a[0], car(e)) : v.call2(eq, a[0], car(e)).is_true();
-            if (match) return e;
-            cur = cdr(cur);
-        }
-        return SCM_BOOL_F;
-    });
-    auto srfi1_map = [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM proc = a[0];
-        ScmRootVec ls(v.heap());
-        ls.push_back(a[1]);
-        SCM rest = nargs > 2 ? a[2] : SCM_EOL;
-        while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
-        SCM head = SCM_EOL, tail = SCM_EOL;
-        ScmRootVec cargs(v.heap());
-        while (true) {
-            bool done = false;
-            for (size_t i = 0; i < ls.size(); ++i) {
-                if (ls[i].is_null()) done = true;
-                else if (!is_pair(ls[i])) v.wrong_type_arg("map", static_cast<int>(2 + i), ls[i], "proper list");
+
+        auto member2_raw = [](const SCM* a, size_t) -> SCM {
+            SCM key = a[0];
+            SCM lst = a[1];
+            SCM cur = lst;
+            SCM tort = lst;
+            size_t power = 1, lam = 0;
+            const bool plain_eq = is_subr(vm().subr_equal_p) && as_obj<SubrObj>(vm().subr_equal_p)->generic.is_false();
+            if (plain_eq && is_string(key)) {
+                auto* kstr = as_obj<StringObj>(key);
+                while (is_pair(cur)) {
+                    SCM elt = car(cur);
+                    if (elt == key || (is_string(elt) && as_obj<StringObj>(elt)->equals(*kstr))) return cur;
+                    if (is_array(elt)) [[unlikely]] {
+                        HandleScope hs(vm().heap());
+                        Handle hk = hs.create(key), hl = hs.create(lst), hc = hs.create(cur), ht = hs.create(tort);
+                        if (scm_equal(hk.get(), car(hc.get()))) return hc.get();
+                        key = hk.get(); lst = hl.get(); cur = hc.get(); tort = ht.get();
+                        kstr = as_obj<StringObj>(key);
+                    }
+                    cur = cdr(cur);
+                    if (++lam == power) { tort = cur; power <<= 1; lam = 0; }
+                    else if (cur == tort) [[unlikely]] vm().wrong_type_arg("member", 2, lst, "proper list");
+                }
+            } else if (plain_eq && (is_symbol(key) || key.is_fixnum() || key.is_char() || key.is_bool() || key.is_null())) {
+                while (is_pair(cur)) {
+                    if (car(cur) == key) return cur;
+                    cur = cdr(cur);
+                    if (++lam == power) { tort = cur; power <<= 1; lam = 0; }
+                    else if (cur == tort) [[unlikely]] vm().wrong_type_arg("member", 2, lst, "proper list");
+                }
+            } else {
+                HandleScope hs(vm().heap());
+                Handle h_key = hs.create(key);
+                Handle h_lst = hs.create(lst);
+                Handle h_cur = hs.create(lst);
+                Handle h_tort = hs.create(lst);
+                while (is_pair(h_cur.get())) {
+                    if (scm_equal(h_key.get(), car(h_cur.get()))) return h_cur.get();
+                    SCM nxt = cdr(h_cur.get());
+                    h_cur.set(nxt);
+                    if (++lam == power) { h_tort.set(nxt); power <<= 1; lam = 0; }
+                    else if (nxt == h_tort.get()) [[unlikely]] vm().wrong_type_arg("member", 2, h_lst.get(), "proper list");
+                }
+                if (!h_cur.get().is_null()) [[unlikely]] vm().wrong_type_arg("member", 2, h_lst.get(), "proper list");
+                return SCM_BOOL_F;
             }
-            if (done) return head;
-            cargs.clear();
-            for (size_t i = 0; i < ls.size(); ++i) {
-                cargs.push_back(car(ls[i]));
-                ls[i] = cdr(ls[i]);
+            if (!cur.is_null()) [[unlikely]] vm().wrong_type_arg("member", 2, lst, "proper list");
+            return SCM_BOOL_F;
+        };
+        SCM member2_fn = v.define_proc("%srfi1-member2", 2, 0, false, member2_raw);
+        if (is_subr(member2_fn)) {
+            auto* sb = as_obj<SubrObj>(member2_fn);
+            sb->raw_fn = member2_raw;
+            sb->jit_leaf = true;
+            sb->jit_leaf_mutates = false;
+            sb->jit_leaf_guard = JitLeafGuard::EqualGeneric; // guard equal? generic & SMOB equal_p
+        }
+    }
+
+    // Mark SRFI-1 C++ leaf subrs so JIT-compiled SRFI-1 HOFs (fold/map/for-each/...) call them natively
+    auto mark_srfi1_leaf = [&](const char* name, bool mutates) {
+        SCM var = v.lookup(name);
+        if (is_variable(var)) {
+            SCM val = as_obj<VariableObj>(var)->value;
+            if (is_subr(val)) {
+                auto* sb = as_obj<SubrObj>(val);
+                if (sb->special == SpecialSubr::None) {
+                    sb->jit_leaf = true;
+                    sb->jit_leaf_mutates = mutates;
+                }
             }
-            SCM n = v.cons(v.apply(proc, cargs.data(), cargs.size()), SCM_EOL);
-            if (head.is_null()) head = tail = n; else { set_cdr(tail, n); tail = n; }
         }
     };
-    v.define_proc("map", 2, 0, true, srfi1_map);
-    v.define_proc("map-in-order", 2, 0, true, srfi1_map);
-    v.define_proc("for-each", 2, 0, true, [&v](const SCM* a, size_t nargs) -> SCM {
-        SCM proc = a[0];
-        ScmRootVec ls(v.heap());
-        ls.push_back(a[1]);
-        SCM rest = nargs > 2 ? a[2] : SCM_EOL;
-        while (is_pair(rest)) { ls.push_back(car(rest)); rest = cdr(rest); }
-        ScmRootVec cargs(v.heap());
-        while (true) {
-            bool done = false;
-            for (size_t i = 0; i < ls.size(); ++i) {
-                if (ls[i].is_null()) done = true;
-                else if (!is_pair(ls[i])) v.wrong_type_arg("for-each", static_cast<int>(2 + i), ls[i], "proper list");
-            }
-            if (done) return SCM_UNSPECIFIED;
-            cargs.clear();
-            for (size_t i = 0; i < ls.size(); ++i) {
-                cargs.push_back(car(ls[i]));
-                ls[i] = cdr(ls[i]);
-            }
-            v.apply(proc, cargs.data(), cargs.size());
-        }
+    const char* srfi1_pure[] = {
+        "xcons", "not-pair?",
+        "first", "second", "third", "fourth", "fifth",
+        "sixth", "seventh", "eighth", "ninth", "tenth",
+        "last", "take-right", "drop-right",
+        "%srfi1-check-arity", "%srfi1-wrong-type-arg", "%srfi1-out-of-range",
+        "alist-copy", "append-reverse", "concatenate", "length+", "list-copy"
+    };
+    for (const char* nm : srfi1_pure) mark_srfi1_leaf(nm, false);
+    const char* srfi1_mut[] = {
+        "take!", "drop-right!", "append-reverse!", "concatenate!"
+    };
+    for (const char* nm : srfi1_mut) mark_srfi1_leaf(nm, true);
+
+    // Higher-order SRFI-1 primitives implemented in pure call/cc-reentrant Scheme
+    // with lexically captured core primitives (immune to user shadowing in root module)
+    // and full upfront Guile 1.8.8 contract validation (procedure?, arity, proper lists).
+    static const char* SRFI1_HO_SCHEME = R"SCM(
+(let ((%car car) (%cdr cdr) (%cons cons) (%null? null?) (%pair? pair?)
+      (%procedure? procedure?) (%reverse reverse) (%apply apply) (%length length)
+      (%set-cdr! set-cdr!) (%values values) (%equal? equal?) (%eq? eq?)
+      (%integer? integer?) (%exact? exact?) (%+ +) (%- -) (%< <) (%<= <=)
+      (%scm-error scm-error) (%map-val %map-validate-lists))
+
+  (define (%chk-proc p subr pos)
+    (if (not (%procedure? p))
+        (%srfi1-wrong-type-arg subr pos p "procedure")))
+
+  (define (%chk-opt1 rest subr fn)
+    (if (and (%pair? rest) (not (%null? (%cdr rest))))
+        (%scm-error 'wrong-number-of-args subr "Wrong number of arguments to ~A" (list fn) #f)))
+
+  (define (%chk-proper lst subr pos)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0))
+      (cond ((%null? cur) #t)
+            ((not (%pair? cur)) (%srfi1-wrong-type-arg subr pos lst "proper list"))
+            (else
+             (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+               (if (%eq? nlam power)
+                   (lp nxt nxt (%+ power power) 0)
+                   (if (%eq? nxt tort)
+                       (%srfi1-wrong-type-arg subr pos lst "proper list")
+                       (lp nxt tort power nlam))))))))
+
+  (define (%make-cyc-flags ls)
+    (let lp ((xs ls) (acc '()))
+      (if (%null? xs) acc (lp (%cdr xs) (%cons #f acc)))))
+
+  (define (%brent-update-cycs ls tls cycs)
+    (let lp ((xs ls) (ts tls) (cs cycs) (rev '()) (all-cyc #t))
+      (if (%null? xs)
+          (%cons (%reverse rev) all-cyc)
+          (let ((nc (or (%car cs) (and (%pair? (%car xs)) (%eq? (%car xs) (%car ts))))))
+            (lp (%cdr xs) (%cdr ts) (%cdr cs) (%cons nc rev) (and all-cyc nc))))))
+
+  (define (fold kons knil clist1 . rest)
+    (if (%null? rest)
+        (begin
+          (%srfi1-check-arity kons 2 "fold" 1)
+          (let lp ((acc knil) (ls clist1) (tort clist1) (power 1) (lam 0))
+            (cond ((%null? ls) acc)
+                  ((%pair? ls)
+                   (let ((elt (%car ls)) (nxt (%cdr ls)) (nlam (%+ lam 1)))
+                     (let ((nacc (kons elt acc)))
+                       (if (%eq? nlam power)
+                           (lp nacc nxt nxt (%+ power power) 0)
+                           (if (%eq? nxt tort)
+                               (%srfi1-wrong-type-arg "fold" 3 clist1 "proper list")
+                               (lp nacc nxt tort power nlam))))))
+                  (else (%srfi1-wrong-type-arg "fold" 3 ls "proper list")))))
+        (if (%null? (%cdr rest))
+            (begin
+              (%srfi1-check-arity kons 3 "fold" 1 #t)
+              (let ((b0 (%car rest)))
+                (let lp ((acc knil) (a clist1) (b b0) (ta clist1) (tb b0) (ca #f) (cb #f) (power 1) (lam 0))
+                  (cond ((%null? a)
+                         (cond ((or (%null? b) (%pair? b)) acc)
+                               (else (%srfi1-wrong-type-arg "fold" 4 b "proper list"))))
+                        ((%pair? a)
+                         (cond ((%null? b) acc)
+                               ((%pair? b)
+                                (let ((ea (%car a)) (na (%cdr a)) (eb (%car b)) (nb (%cdr b)) (nlam (%+ lam 1)))
+                                  (let ((nacc (kons ea eb acc)))
+                                    (if (%eq? nlam power)
+                                        (lp nacc na nb na nb #f #f (%+ power power) 0)
+                                        (let ((nca (or ca (%eq? na ta))) (ncb (or cb (%eq? nb tb))))
+                                          (if (and nca ncb)
+                                              (%srfi1-wrong-type-arg "fold" 3 clist1 "proper list")
+                                              (lp nacc na nb ta tb nca ncb power nlam)))))))
+                               (else (%srfi1-wrong-type-arg "fold" 4 b "proper list"))))
+                        (else (%srfi1-wrong-type-arg "fold" 3 a "proper list"))))))
+            (begin
+              (%srfi1-check-arity kons (%+ 2 (%length rest)) "fold" 1 #t)
+              (let* ((init-ls (%cons clist1 rest))
+                     (init-cycs (let mk ((x init-ls) (a '())) (if (%null? x) a (mk (%cdr x) (%cons #f a))))))
+                (let lp ((acc knil) (ls init-ls) (tls init-ls) (cycs init-cycs) (power 1) (lam 0))
+                  (let chk ((cur ls) (pos 3) (done #f) (cars '()) (cdrs '()))
+                    (if (%null? cur)
+                        (if done
+                            acc
+                            (let ((next-ls (%reverse cdrs))
+                                  (nacc (%apply kons (%reverse (%cons acc cars))))
+                                  (nlam (%+ lam 1)))
+                              (if (%eq? nlam power)
+                                  (lp nacc next-ls next-ls init-cycs (%+ power power) 0)
+                                  (let upd ((xs next-ls) (ys tls) (cs cycs) (all #t) (out '()))
+                                    (if (%null? xs)
+                                        (if all
+                                            (%srfi1-wrong-type-arg "fold" 3 clist1 "proper list")
+                                            (lp nacc next-ls tls (%reverse out) power nlam))
+                                        (let ((hit (or (%car cs) (%eq? (%car xs) (%car ys)))))
+                                          (upd (%cdr xs) (%cdr ys) (%cdr cs) (and all hit) (%cons hit out))))))))
+                        (let ((l (%car cur)))
+                          (cond ((%null? l) (chk (%cdr cur) (%+ pos 1) #t cars cdrs))
+                                ((%pair? l) (chk (%cdr cur) (%+ pos 1) done (%cons (%car l) cars) (%cons (%cdr l) cdrs)))
+                                (else (%srfi1-wrong-type-arg "fold" pos l "proper list"))))))))))))
+
+  (define (reduce f ridentity lst)
+    (%srfi1-check-arity f 2 "reduce" 1)
+    (cond ((%null? lst) ridentity)
+          ((%pair? lst)
+           (let lp ((acc (%car lst)) (cur (%cdr lst)) (tort lst) (power 1) (lam 0))
+             (cond ((%null? cur) acc)
+                   ((%pair? cur)
+                    (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                      (let ((nacc (f elt acc)))
+                        (if (%eq? nlam power)
+                            (lp nacc nxt nxt (%+ power power) 0)
+                            (if (%eq? nxt tort)
+                                (%srfi1-wrong-type-arg "reduce" 3 lst "proper list")
+                                (lp nacc nxt tort power nlam))))))
+                   (else (%srfi1-wrong-type-arg "reduce" 3 lst "proper list")))))
+          (else (%srfi1-wrong-type-arg "reduce" 3 lst "proper list"))))
+
+  (define (reduce-right f ridentity lst)
+    (%srfi1-check-arity f 2 "reduce-right" 1)
+    (%chk-proper lst "reduce-right" 3)
+    (cond ((%null? lst) ridentity)
+          ((%pair? lst)
+           (let rec ((cur lst))
+             (let ((elt (%car cur)) (tail (%cdr cur)))
+               (cond ((%null? tail) elt)
+                     ((%pair? tail) (f elt (rec tail)))
+                     (else (%srfi1-wrong-type-arg "reduce-right" 3 lst "proper list"))))))
+          (else (%srfi1-wrong-type-arg "reduce-right" 3 lst "proper list"))))
+
+  (define (filter-map proc clist1 . rest)
+    (%srfi1-check-arity proc (%+ 1 (%length rest)) "filter-map" 1)
+    (if (%null? rest)
+        (let lp ((ls clist1) (tort clist1) (power 1) (lam 0) (acc '()))
+          (cond ((%null? ls) (%reverse acc))
+                ((%pair? ls)
+                 (let ((elt (%car ls)) (nxt (%cdr ls)) (nlam (%+ lam 1)))
+                   (let ((r (proc elt)))
+                     (let ((nacc (if r (%cons r acc) acc)))
+                       (if (%eq? nlam power)
+                           (lp nxt nxt (%+ power power) 0 nacc)
+                           (if (%eq? nxt tort)
+                               (%srfi1-wrong-type-arg "filter-map" 2 clist1 "proper list")
+                               (lp nxt tort power nlam nacc)))))))
+                (else (%srfi1-wrong-type-arg "filter-map" 2 ls "proper list"))))
+        (let* ((init-ls (%cons clist1 rest))
+               (init-cycs (let mk ((x init-ls) (a '())) (if (%null? x) a (mk (%cdr x) (%cons #f a))))))
+          (let lp ((ls init-ls) (tls init-ls) (cycs init-cycs) (power 1) (lam 0) (acc '()))
+            (let chk ((cur ls) (pos 2) (done #f) (cars '()) (cdrs '()))
+              (if (%null? cur)
+                  (if done
+                      (%reverse acc)
+                      (let ((next-ls (%reverse cdrs))
+                            (r (%apply proc (%reverse cars)))
+                            (nlam (%+ lam 1)))
+                        (let ((nacc (if r (%cons r acc) acc)))
+                          (if (%eq? nlam power)
+                              (lp next-ls next-ls init-cycs (%+ power power) 0 nacc)
+                              (let upd ((xs next-ls) (ys tls) (cs cycs) (all #t) (out '()))
+                                (if (%null? xs)
+                                    (if all
+                                        (%srfi1-wrong-type-arg "filter-map" 2 clist1 "proper list")
+                                        (lp next-ls tls (%reverse out) power nlam nacc))
+                                    (let ((hit (or (%car cs) (%eq? (%car xs) (%car ys)))))
+                                      (upd (%cdr xs) (%cdr ys) (%cdr cs) (and all hit) (%cons hit out)))))))))
+                  (let ((l (%car cur)))
+                    (cond ((%null? l) (chk (%cdr cur) (%+ pos 1) #t cars cdrs))
+                          ((%pair? l) (chk (%cdr cur) (%+ pos 1) done (%cons (%car l) cars) (%cons (%cdr l) cdrs)))
+                          (else (%srfi1-wrong-type-arg "filter-map" pos l "proper list"))))))))))
+
+  (define (find pred lst)
+    (%srfi1-check-arity pred 1 "find" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0))
+      (cond ((%null? cur) #f)
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   elt
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "find" 2 lst "proper list")
+                             (lp nxt tort power nlam)))))))
+            (else (%srfi1-wrong-type-arg "find" 2 lst "proper list")))))
+
+  (define (find-tail pred lst)
+    (%srfi1-check-arity pred 1 "find-tail" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0))
+      (cond ((%null? cur) #f)
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   cur
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "find-tail" 2 lst "proper list")
+                             (lp nxt tort power nlam)))))))
+            (else (%srfi1-wrong-type-arg "find-tail" 2 lst "proper list")))))
+
+  (define (take-while pred lst)
+    (%srfi1-check-arity pred 1 "take-while" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (acc '()))
+      (cond ((%null? cur) (%reverse acc))
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 (%cons elt acc))
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "take-while" 2 lst "proper list")
+                             (lp nxt tort power nlam (%cons elt acc)))))
+                   (%reverse acc))))
+            (else (%srfi1-wrong-type-arg "take-while" 2 lst "proper list")))))
+
+  (define (take-while! pred lst)
+    (%srfi1-check-arity pred 1 "take-while!" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (prev '()))
+      (cond ((%null? cur) (if (%null? prev) '() lst))
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 cur)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "take-while!" 2 lst "proper list")
+                             (lp nxt tort power nlam cur))))
+                   (if (%null? prev) '() (begin (%set-cdr! prev '()) lst)))))
+            (else (%srfi1-wrong-type-arg "take-while!" 2 lst "proper list")))))
+
+  (define (drop-while pred lst)
+    (%srfi1-check-arity pred 1 "drop-while" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0))
+      (cond ((%null? cur) '())
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "drop-while" 2 lst "proper list")
+                             (lp nxt tort power nlam))))
+                   cur)))
+            (else (%srfi1-wrong-type-arg "drop-while" 2 lst "proper list")))))
+
+  (define (span pred lst)
+    (%srfi1-check-arity pred 1 "span" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (acc '()))
+      (cond ((%null? cur) (%values (%reverse acc) '()))
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 (%cons elt acc))
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "span" 2 lst "proper list")
+                             (lp nxt tort power nlam (%cons elt acc)))))
+                   (%values (%reverse acc) cur))))
+            (else (%srfi1-wrong-type-arg "span" 2 lst "proper list")))))
+
+  (define (span! pred lst)
+    (%srfi1-check-arity pred 1 "span!" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (prev '()))
+      (cond ((%null? cur) (if (%null? prev) (%values '() lst) (%values lst '())))
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 cur)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "span!" 2 lst "proper list")
+                             (lp nxt tort power nlam cur))))
+                   (if (%null? prev)
+                       (%values '() lst)
+                       (begin (%set-cdr! prev '()) (%values lst cur))))))
+            (else (%srfi1-wrong-type-arg "span!" 2 lst "proper list")))))
+
+  (define (break pred lst)
+    (%srfi1-check-arity pred 1 "break" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (acc '()))
+      (cond ((%null? cur) (%values (%reverse acc) '()))
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (%values (%reverse acc) cur)
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 (%cons elt acc))
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "break" 2 lst "proper list")
+                             (lp nxt tort power nlam (%cons elt acc))))))))
+            (else (%srfi1-wrong-type-arg "break" 2 lst "proper list")))))
+
+  (define (break! pred lst)
+    (%srfi1-check-arity pred 1 "break!" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (prev '()))
+      (cond ((%null? cur) (if (%null? prev) (%values '() lst) (%values lst '())))
+            ((%pair? cur)
+             (let ((elt (%car cur)))
+               (if (pred elt)
+                   (if (%null? prev)
+                       (%values '() lst)
+                       (begin (%set-cdr! prev '()) (%values lst cur)))
+                   (let ((nxt (%cdr cur)) (nlam (%+ lam 1)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 cur)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "break!" 2 lst "proper list")
+                             (lp nxt tort power nlam cur)))))))
+            (else (%srfi1-wrong-type-arg "break!" 2 lst "proper list")))))
+
+  (define (list-index pred clist1 . rest)
+    (let ((n (%+ 1 (%length rest))))
+      (if (%<= n 2)
+          (%srfi1-check-arity pred n "list-index" 1)
+          (%chk-proc pred "list-index" 1))
+      (if (%null? rest)
+          (let lp ((ls clist1) (tort clist1) (power 1) (lam 0) (idx 0))
+            (cond ((%null? ls) #f)
+                  ((%pair? ls)
+                   (let ((elt (%car ls)) (nxt (%cdr ls)) (nlam (%+ lam 1)))
+                     (if (pred elt)
+                         idx
+                         (if (%eq? nlam power)
+                             (lp nxt nxt (%+ power power) 0 (%+ idx 1))
+                             (if (%eq? nxt tort)
+                                 (%srfi1-wrong-type-arg "list-index" 2 clist1 "proper list")
+                                 (lp nxt tort power nlam (%+ idx 1)))))))
+                  (else (%srfi1-wrong-type-arg "list-index" 2 ls "proper list"))))
+          (let* ((init-ls (%cons clist1 rest))
+                 (init-cycs (let mk ((x init-ls) (a '())) (if (%null? x) a (mk (%cdr x) (%cons #f a))))))
+            (let lp ((ls init-ls) (tls init-ls) (cycs init-cycs) (power 1) (lam 0) (idx 0))
+              (let chk ((cur ls) (pos 2) (done #f) (cars '()) (cdrs '()))
+                (if (%null? cur)
+                    (if done
+                        #f
+                        (if (%apply pred (%reverse cars))
+                            idx
+                            (let ((next-ls (%reverse cdrs)) (nlam (%+ lam 1)))
+                              (if (%eq? nlam power)
+                                  (lp next-ls next-ls init-cycs (%+ power power) 0 (%+ idx 1))
+                                  (let upd ((xs next-ls) (ys tls) (cs cycs) (all #t) (out '()))
+                                    (if (%null? xs)
+                                        (if all
+                                            (%srfi1-wrong-type-arg "list-index" 2 clist1 "proper list")
+                                            (lp next-ls tls (%reverse out) power nlam (%+ idx 1)))
+                                        (let ((hit (or (%car cs) (%eq? (%car xs) (%car ys)))))
+                                          (upd (%cdr xs) (%cdr ys) (%cdr cs) (and all hit) (%cons hit out)))))))))
+                    (let ((l (%car cur)))
+                      (cond ((%null? l) (chk (%cdr cur) (%+ pos 1) #t cars cdrs))
+                            ((%pair? l) (chk (%cdr cur) (%+ pos 1) done (%cons (%car l) cars) (%cons (%cdr l) cdrs)))
+                            (else (%srfi1-wrong-type-arg "list-index" pos l "proper list")))))))))))
+
+  (define (count pred clist1 . rest)
+    (let ((n (%+ 1 (%length rest))))
+      (if (%<= n 2)
+          (%srfi1-check-arity pred n "count" 1)
+          (%chk-proc pred "count" 1))
+      (if (%null? rest)
+          (let lp ((ls clist1) (tort clist1) (power 1) (lam 0) (cnt 0))
+            (cond ((%null? ls) cnt)
+                  ((%pair? ls)
+                   (let ((elt (%car ls)) (nxt (%cdr ls)) (nlam (%+ lam 1)))
+                     (let ((ncnt (if (pred elt) (%+ cnt 1) cnt)))
+                       (if (%eq? nlam power)
+                           (lp nxt nxt (%+ power power) 0 ncnt)
+                           (if (%eq? nxt tort)
+                               (%srfi1-wrong-type-arg "count" 2 clist1 "proper list")
+                               (lp nxt tort power nlam ncnt))))))
+                  (else (%srfi1-wrong-type-arg "count" 2 ls "proper list"))))
+          (let* ((init-ls (%cons clist1 rest))
+                 (init-cycs (let mk ((x init-ls) (a '())) (if (%null? x) a (mk (%cdr x) (%cons #f a))))))
+            (let lp ((ls init-ls) (tls init-ls) (cycs init-cycs) (power 1) (lam 0) (cnt 0))
+              (let chk ((cur ls) (pos 2) (done #f) (cars '()) (cdrs '()))
+                (if (%null? cur)
+                    (if done
+                        cnt
+                        (let ((next-ls (%reverse cdrs))
+                              (ncnt (if (%apply pred (%reverse cars)) (%+ cnt 1) cnt))
+                              (nlam (%+ lam 1)))
+                          (if (%eq? nlam power)
+                              (lp next-ls next-ls init-cycs (%+ power power) 0 ncnt)
+                              (let upd ((xs next-ls) (ys tls) (cs cycs) (all #t) (out '()))
+                                (if (%null? xs)
+                                    (if all
+                                        (%srfi1-wrong-type-arg "count" 2 clist1 "proper list")
+                                        (lp next-ls tls (%reverse out) power nlam ncnt))
+                                    (let ((hit (or (%car cs) (%eq? (%car xs) (%car ys)))))
+                                      (upd (%cdr xs) (%cdr ys) (%cdr cs) (and all hit) (%cons hit out))))))))
+                    (let ((l (%car cur)))
+                      (cond ((%null? l) (chk (%cdr cur) (%+ pos 1) #t cars cdrs))
+                            ((%pair? l) (chk (%cdr cur) (%+ pos 1) done (%cons (%car l) cars) (%cons (%cdr l) cdrs)))
+                            (else (%srfi1-wrong-type-arg "count" pos l "proper list")))))))))))
+
+  (define (delete x lst . rest)
+    (%chk-opt1 rest "delete" delete)
+    (let ((eq (if (%null? rest) %equal? (%car rest))))
+      (%srfi1-check-arity eq 2 "delete" 3)
+      (let lp ((cur lst) (tort lst) (power 1) (lam 0) (acc '()))
+        (cond ((%null? cur) (%reverse acc))
+              ((%pair? cur)
+               (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                 (let ((nacc (if (eq x elt) acc (%cons elt acc))))
+                   (if (%eq? nlam power)
+                       (lp nxt nxt (%+ power power) 0 nacc)
+                       (if (%eq? nxt tort)
+                           (%srfi1-wrong-type-arg "delete" 2 lst "proper list")
+                           (lp nxt tort power nlam nacc))))))
+              (else (%srfi1-wrong-type-arg "delete" 2 lst "proper list"))))))
+
+  (define (delete! x lst . rest)
+    (%chk-opt1 rest "delete!" delete!)
+    (let ((eq (if (%null? rest) %equal? (%car rest))))
+      (%srfi1-check-arity eq 2 "delete!" 3)
+      (%chk-proper lst "delete!" 2)
+      (let lp ((cur lst) (tort lst) (power 1) (lam 0) (head '()) (prev '()))
+        (cond ((%null? cur) head)
+              ((%pair? cur)
+               (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                 (let ((drop? (eq x elt)))
+                   (if drop?
+                       (begin
+                         (if (not (%null? prev)) (%set-cdr! prev nxt))
+                         (if (%eq? nlam power)
+                             (lp nxt nxt (%+ power power) 0 head prev)
+                             (if (%eq? nxt tort)
+                                 (%srfi1-wrong-type-arg "delete!" 2 lst "proper list")
+                                 (lp nxt tort power nlam head prev))))
+                       (let ((nh (if (%null? head) cur head)))
+                         (if (%eq? nlam power)
+                             (lp nxt nxt (%+ power power) 0 nh cur)
+                             (if (%eq? nxt tort)
+                                 (%srfi1-wrong-type-arg "delete!" 2 lst "proper list")
+                                 (lp nxt tort power nlam nh cur))))))))
+              (else (%srfi1-wrong-type-arg "delete!" 2 lst "proper list"))))))
+
+  (define (%delete-dup-impl lst rest subr proc)
+    (%chk-opt1 rest subr proc)
+    (let ((eq (if (%null? rest) %equal? (%car rest))))
+      (%srfi1-check-arity eq 2 subr 2)
+      (%chk-proper lst subr 1)
+      (let lp ((rem lst) (acc '()))
+        (if (%null? rem)
+            (%reverse acc)
+            (let ((x (%car rem)) (tail (%cdr rem)))
+              (let filt ((cur tail) (tort tail) (power 1) (lam 0) (next-rem '()))
+                (cond ((%null? cur) (lp (%reverse next-rem) (%cons x acc)))
+                      ((%pair? cur)
+                       (let ((y (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                         (let ((nr (if (eq x y) next-rem (%cons y next-rem))))
+                           (if (%eq? nlam power)
+                               (filt nxt nxt (%+ power power) 0 nr)
+                               (if (%eq? nxt tort)
+                                   (%srfi1-wrong-type-arg subr 1 lst "proper list")
+                                   (filt nxt tort power nlam nr))))))
+                      (else (%srfi1-wrong-type-arg subr 1 lst "proper list")))))))))
+
+  (define (delete-duplicates lst . rest)
+    (%delete-dup-impl lst rest "delete-duplicates" delete-duplicates))
+
+  (define (delete-duplicates! lst . rest)
+    (%delete-dup-impl lst rest "delete-duplicates!" delete-duplicates!))
+
+  (define (remove pred lst)
+    (%srfi1-check-arity pred 1 "remove" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (acc '()))
+      (cond ((%null? cur) (%reverse acc))
+            ((%pair? cur)
+             (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+               (let ((nacc (if (pred elt) acc (%cons elt acc))))
+                 (if (%eq? nlam power)
+                     (lp nxt nxt (%+ power power) 0 nacc)
+                     (if (%eq? nxt tort)
+                         (%srfi1-wrong-type-arg "remove" 2 lst "proper list")
+                         (lp nxt tort power nlam nacc))))))
+            (else (%srfi1-wrong-type-arg "remove" 2 lst "proper list")))))
+
+  (define (remove! pred lst)
+    (%srfi1-check-arity pred 1 "remove!" 1)
+    (%chk-proper lst "remove!" 2)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (head '()) (prev '()))
+      (cond ((%null? cur) head)
+            ((%pair? cur)
+             (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+               (if (pred elt)
+                   (begin
+                     (if (not (%null? prev)) (%set-cdr! prev nxt))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 head prev)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "remove!" 2 lst "proper list")
+                             (lp nxt tort power nlam head prev))))
+                   (let ((nh (if (%null? head) cur head)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 nh cur)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "remove!" 2 lst "proper list")
+                             (lp nxt tort power nlam nh cur)))))))
+            (else (%srfi1-wrong-type-arg "remove!" 2 lst "proper list")))))
+
+  (define (partition pred lst)
+    (%srfi1-check-arity pred 1 "partition" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (in '()) (out '()))
+      (cond ((%null? cur) (%values (%reverse in) (%reverse out)))
+            ((%pair? cur)
+             (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+               (let ((keep? (pred elt)))
+                 (let ((ni (if keep? (%cons elt in) in))
+                       (no (if keep? out (%cons elt out))))
+                   (if (%eq? nlam power)
+                       (lp nxt nxt (%+ power power) 0 ni no)
+                       (if (%eq? nxt tort)
+                           (%srfi1-wrong-type-arg "partition" 2 lst "proper list")
+                           (lp nxt tort power nlam ni no)))))))
+            (else (%srfi1-wrong-type-arg "partition" 2 lst "proper list")))))
+
+  (define (partition! pred lst)
+    (%srfi1-check-arity pred 1 "partition!" 1)
+    (let lp ((cur lst) (tort lst) (power 1) (lam 0) (in '()) (out '()))
+      (cond ((%null? cur) (%values (%reverse in) (%reverse out)))
+            ((%pair? cur)
+             (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+               (let ((keep? (pred elt)))
+                 (let ((ni (if keep? (%cons elt in) in))
+                       (no (if keep? out (%cons elt out))))
+                   (if (%eq? nlam power)
+                       (lp nxt nxt (%+ power power) 0 ni no)
+                       (if (%eq? nxt tort)
+                           (%srfi1-wrong-type-arg "partition!" 2 lst "proper list")
+                           (lp nxt tort power nlam ni no)))))))
+            (else (%srfi1-wrong-type-arg "partition!" 2 lst "proper list")))))
+
+  (define (list-tabulate n init-proc)
+    (if (or (not (%integer? n)) (not (%exact? n)))
+        (%srfi1-wrong-type-arg "list-tabulate" 1 n "exact integer"))
+    (if (or (%< n 0) (%< 16777216 n)) (%srfi1-out-of-range "list-tabulate" n))
+    (%srfi1-check-arity init-proc 1 "list-tabulate" 2)
+    (let lp ((i (%- n 1)) (res '()))
+      (if (%< i 0) res (lp (%- i 1) (%cons (init-proc i) res)))))
+
+  (define (lset-adjoin = lst . elts)
+    (%srfi1-check-arity = 2 "lset-adjoin" 1)
+    (%chk-proper lst "lset-adjoin" 2)
+    (let lp ((es elts) (acc lst))
+      (if (%null? es)
+          acc
+          (let ((x (%car es)))
+            (let mem? ((c acc) (tort acc) (power 1) (lam 0))
+              (cond ((%null? c) (lp (%cdr es) (%cons x acc)))
+                    ((%pair? c)
+                     (if (= (%car c) x)
+                         (lp (%cdr es) acc)
+                         (let ((nxt (%cdr c)) (nlam (%+ lam 1)))
+                           (if (%eq? nlam power)
+                               (mem? nxt nxt (%+ power power) 0)
+                               (if (%eq? nxt tort)
+                                   (%srfi1-wrong-type-arg "lset-adjoin" 2 lst "proper list")
+                                   (mem? nxt tort power nlam))))))
+                    (else (%srfi1-wrong-type-arg "lset-adjoin" 2 lst "proper list"))))))))
+
+  (define (lset-difference! = lst1 . rest)
+    (%srfi1-check-arity = 2 "lset-difference!" 1)
+    (%chk-proper lst1 "lset-difference!" 2)
+    (let chk-rs ((rs rest) (pos 3))
+      (if (%pair? rs)
+          (begin (%chk-proper (%car rs) "lset-difference!" pos)
+                 (chk-rs (%cdr rs) (%+ pos 1)))))
+    (if (%null? rest)
+        lst1
+        (let lp ((cur lst1) (tort lst1) (power 1) (lam 0) (acc '()))
+          (cond ((%null? cur) (%reverse acc))
+                ((%pair? cur)
+                 (let ((x (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                   (let ((nacc
+                          (let in-any? ((rs rest) (rpos 3))
+                            (cond ((%null? rs) (%cons x acc))
+                                  ((let ((r0 (%car rs)))
+                                     (let in-one? ((l r0) (lt r0) (lpw 1) (ll 0))
+                                       (cond ((%null? l) #f)
+                                             ((%pair? l)
+                                              (let ((e (%car l)) (ln (%cdr l)) (nll (%+ ll 1)))
+                                                (if (= x e)
+                                                    #t
+                                                    (if (%eq? nll lpw)
+                                                        (in-one? ln ln (%+ lpw lpw) 0)
+                                                        (if (%eq? ln lt)
+                                                            (%srfi1-wrong-type-arg "lset-difference!" rpos r0 "proper list")
+                                                            (in-one? ln lt lpw nll))))))
+                                             (else (%srfi1-wrong-type-arg "lset-difference!" rpos r0 "proper list")))))
+                                   acc)
+                                  (else (in-any? (%cdr rs) (%+ rpos 1)))))))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 nacc)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg "lset-difference!" 2 lst1 "proper list")
+                             (lp nxt tort power nlam nacc))))))
+                (else (%srfi1-wrong-type-arg "lset-difference!" 2 lst1 "proper list"))))))
+
+  (define (member x lst . rest)
+    (if (%null? rest)
+        (%srfi1-member2 x lst)
+        (begin
+          (%chk-opt1 rest "member" member)
+          (let ((eq (%car rest)))
+            (%srfi1-check-arity eq 2 "member" 3)
+            (let lp ((cur lst) (tort lst) (power 1) (lam 0))
+              (cond ((%null? cur) #f)
+                    ((%pair? cur)
+                     (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                       (if (eq x elt)
+                           cur
+                           (if (%eq? nlam power)
+                               (lp nxt nxt (%+ power power) 0)
+                               (if (%eq? nxt tort)
+                                   (%srfi1-wrong-type-arg "member" 2 lst "proper list")
+                                   (lp nxt tort power nlam))))))
+                    (else (%srfi1-wrong-type-arg "member" 2 lst "proper list"))))))))
+
+  (define (assoc key alist . rest)
+    (if (%null? rest)
+        (%srfi1-assoc2 key alist)
+        (begin
+          (%chk-opt1 rest "assoc" assoc)
+          (let ((eq (%car rest)))
+            (%srfi1-check-arity eq 2 "assoc" 3)
+            (let lp ((cur alist) (tort alist) (power 1) (lam 0))
+              (cond ((%null? cur) #f)
+                    ((%pair? cur)
+                     (let ((e (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                       (if (not (%pair? e)) (%srfi1-wrong-type-arg "assoc" 2 alist "alist"))
+                       (if (eq key (%car e))
+                           e
+                           (if (%eq? nlam power)
+                               (lp nxt nxt (%+ power power) 0)
+                               (if (%eq? nxt tort)
+                                   (%srfi1-wrong-type-arg "assoc" 2 alist "proper list")
+                                   (lp nxt tort power nlam))))))
+                    (else (%srfi1-wrong-type-arg "assoc" 2 alist "proper list"))))))))
+
+  (define (%srfi1-map-impl proc lst rest subr)
+    (%map-val proc (%cons lst rest) #t subr)
+    (if (%null? rest)
+        (let lp ((cur lst) (tort lst) (power 1) (lam 0) (acc '()))
+          (cond ((%null? cur) (%reverse acc))
+                ((%pair? cur)
+                 (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                   (let ((nacc (%cons (proc elt) acc)))
+                     (if (%eq? nlam power)
+                         (lp nxt nxt (%+ power power) 0 nacc)
+                         (if (%eq? nxt tort)
+                             (%srfi1-wrong-type-arg subr 2 lst "proper list")
+                             (lp nxt tort power nlam nacc))))))
+                (else (%srfi1-wrong-type-arg subr 2 cur "list"))))
+        (if (%null? (%cdr rest))
+            (let ((b0 (%car rest)))
+              (let lp ((a lst) (b b0) (ta lst) (tb b0) (ca #f) (cb #f) (power 1) (lam 0) (acc '()))
+                (cond ((%null? a)
+                       (cond ((or (%null? b) (%pair? b)) (%reverse acc))
+                             (else (%srfi1-wrong-type-arg subr 2 b "list"))))
+                      ((%pair? a)
+                       (cond ((%null? b) (%reverse acc))
+                             ((%pair? b)
+                              (let ((ea (%car a)) (na (%cdr a)) (eb (%car b)) (nb (%cdr b)) (nlam (%+ lam 1)))
+                                (let ((nacc (%cons (proc ea eb) acc)))
+                                  (if (%eq? nlam power)
+                                      (lp na nb na nb #f #f (%+ power power) 0 nacc)
+                                      (let ((nca (or ca (and (%pair? na) (%eq? na ta))))
+                                            (ncb (or cb (and (%pair? nb) (%eq? nb tb)))))
+                                        (if (and nca ncb)
+                                            (%srfi1-wrong-type-arg subr 2 lst "list")
+                                            (lp na nb ta tb nca ncb power nlam nacc)))))))
+                             (else (%srfi1-wrong-type-arg subr 2 b "list"))))
+                      (else (%srfi1-wrong-type-arg subr 2 a "list")))))
+            (let* ((init-ls (%cons lst rest))
+                   (init-cycs (%make-cyc-flags init-ls)))
+              (let lp ((ls init-ls) (tls init-ls) (cycs init-cycs) (power 1) (lam 0) (acc '()))
+                (let chk ((cur ls) (done #f) (cars '()) (cdrs '()))
+                  (if (%null? cur)
+                      (if done
+                          (%reverse acc)
+                          (let ((next-ls (%reverse cdrs))
+                                (nacc (%cons (%apply proc (%reverse cars)) acc))
+                                (nlam (%+ lam 1)))
+                            (if (%eq? nlam power)
+                                (lp next-ls next-ls init-cycs (%+ power power) 0 nacc)
+                                (let ((u (%brent-update-cycs next-ls tls cycs)))
+                                  (if (%cdr u)
+                                      (%srfi1-wrong-type-arg subr 2 lst "list")
+                                      (lp next-ls tls (%car u) power nlam nacc))))))
+                      (let ((l (%car cur)))
+                        (cond ((%null? l) (chk (%cdr cur) #t cars cdrs))
+                              ((%pair? l)
+                               (if done
+                                   (chk (%cdr cur) #t cars cdrs)
+                                   (chk (%cdr cur) #f (%cons (%car l) cars) (%cons (%cdr l) cdrs))))
+                              (else (%srfi1-wrong-type-arg subr 2 l "list")))))))))))
+
+  (define (map proc lst . rest)
+    (%srfi1-map-impl proc lst rest "map"))
+
+  (define (map-in-order proc lst . rest)
+    (%srfi1-map-impl proc lst rest "map-in-order"))
+
+  (define (for-each proc lst . rest)
+    (%map-val proc (%cons lst rest) #t "for-each")
+    (if (%null? rest)
+        (let lp ((cur lst) (tort lst) (power 1) (lam 0))
+          (cond ((%null? cur) (if #f #f))
+                ((%pair? cur)
+                 (let ((elt (%car cur)) (nxt (%cdr cur)) (nlam (%+ lam 1)))
+                   (proc elt)
+                   (if (%eq? nlam power)
+                       (lp nxt nxt (%+ power power) 0)
+                       (if (%eq? nxt tort)
+                           (%srfi1-wrong-type-arg "for-each" 2 lst "proper list")
+                           (lp nxt tort power nlam)))))
+                (else (%srfi1-wrong-type-arg "for-each" 2 cur "list"))))
+        (if (%null? (%cdr rest))
+            (let ((b0 (%car rest)))
+              (let lp ((a lst) (b b0) (ta lst) (tb b0) (ca #f) (cb #f) (power 1) (lam 0))
+                (cond ((%null? a)
+                       (cond ((or (%null? b) (%pair? b)) (if #f #f))
+                             (else (%srfi1-wrong-type-arg "for-each" 2 b "list"))))
+                      ((%pair? a)
+                       (cond ((%null? b) (if #f #f))
+                             ((%pair? b)
+                              (let ((ea (%car a)) (na (%cdr a)) (eb (%car b)) (nb (%cdr b)) (nlam (%+ lam 1)))
+                                (proc ea eb)
+                                (if (%eq? nlam power)
+                                    (lp na nb na nb #f #f (%+ power power) 0)
+                                    (let ((nca (or ca (and (%pair? na) (%eq? na ta))))
+                                          (ncb (or cb (and (%pair? nb) (%eq? nb tb)))))
+                                      (if (and nca ncb)
+                                          (%srfi1-wrong-type-arg "for-each" 2 lst "list")
+                                          (lp na nb ta tb nca ncb power nlam))))))
+                             (else (%srfi1-wrong-type-arg "for-each" 2 b "list"))))
+                      (else (%srfi1-wrong-type-arg "for-each" 2 a "list")))))
+            (let* ((init-ls (%cons lst rest))
+                   (init-cycs (%make-cyc-flags init-ls)))
+              (let lp ((ls init-ls) (tls init-ls) (cycs init-cycs) (power 1) (lam 0))
+                (let chk ((cur ls) (done #f) (cars '()) (cdrs '()))
+                  (if (%null? cur)
+                      (if done
+                          (if #f #f)
+                          (let ((next-ls (%reverse cdrs)) (nlam (%+ lam 1)))
+                            (%apply proc (%reverse cars))
+                            (if (%eq? nlam power)
+                                (lp next-ls next-ls init-cycs (%+ power power) 0)
+                                (let ((u (%brent-update-cycs next-ls tls cycs)))
+                                  (if (%cdr u)
+                                      (%srfi1-wrong-type-arg "for-each" 2 lst "list")
+                                      (lp next-ls tls (%car u) power nlam))))))
+                      (let ((l (%car cur)))
+                        (cond ((%null? l) (chk (%cdr cur) #t cars cdrs))
+                              ((%pair? l)
+                               (if done
+                                   (chk (%cdr cur) #t cars cdrs)
+                                   (chk (%cdr cur) #f (%cons (%car l) cars) (%cons (%cdr l) cdrs))))
+                              (else (%srfi1-wrong-type-arg "for-each" 2 l "list")))))))))))
+
+  (let install ((ps (list
+    (%cons 'map map)
+    (%cons 'map-in-order map-in-order)
+    (%cons 'for-each for-each)
+    (%cons 'fold fold)
+    (%cons 'reduce reduce)
+    (%cons 'reduce-right reduce-right)
+    (%cons 'filter-map filter-map)
+    (%cons 'find find)
+    (%cons 'find-tail find-tail)
+    (%cons 'take-while take-while)
+    (%cons 'take-while! take-while!)
+    (%cons 'drop-while drop-while)
+    (%cons 'span span)
+    (%cons 'span! span!)
+    (%cons 'break break)
+    (%cons 'break! break!)
+    (%cons 'list-index list-index)
+    (%cons 'count count)
+    (%cons 'delete delete)
+    (%cons 'delete! delete!)
+    (%cons 'delete-duplicates delete-duplicates)
+    (%cons 'delete-duplicates! delete-duplicates!)
+    (%cons 'remove remove)
+    (%cons 'remove! remove!)
+    (%cons 'partition partition)
+    (%cons 'partition! partition!)
+    (%cons 'list-tabulate list-tabulate)
+    (%cons 'lset-adjoin lset-adjoin)
+    (%cons 'lset-difference! lset-difference!)
+    (%cons 'member member)
+    (%cons 'assoc assoc))))
+    (if (%pair? ps)
+        (let ((p (%car ps)))
+          (module-define! (current-module) (%car p) (%cdr p))
+          (install (%cdr ps))))))
+)SCM";
+    v.eval_string(SRFI1_HO_SCHEME);
+    // Compiler HOF inlining was removed; keep no-op hook for srfi-1.scm compatibility.
+    v.define_proc("%register-srfi1-fast-hofs!", 0, 0, false, [](const SCM*, size_t) -> SCM {
+        vm().srfi1_fast_hofs_registered = true;
+        return SCM_UNSPECIFIED;
     });
 }
 

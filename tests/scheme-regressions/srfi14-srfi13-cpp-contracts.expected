@@ -1,0 +1,4 @@
+((char-set-cmp-validation wrong-type-arg wrong-type-arg)
+ (string-copy!-contracts "abcd" (wrong-type-arg "string-copy!" 3) out-of-range)
+ (char-set-atomic-mutators wrong-type-arg #t wrong-type-arg #t wrong-type-arg #t wrong-type-arg #t wrong-type-arg #t)
+ (char-set-hash-and-gc #t #t #t #t))

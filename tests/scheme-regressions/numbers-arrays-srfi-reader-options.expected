@@ -1,0 +1,1 @@
+((#t out-of-range ((6 6 6) 33 misc-error) (#t #t 5 #(1 2 3 9)) (wrong-type-arg wrong-type-arg (#(1 4) #(2 5) #(3 6)) (#f #t #f #t #f) 1 2) (wrong-type-arg wrong-type-arg out-of-range out-of-range out-of-range) ((#\space a) (#\( a)) (#t "#{:foo}#") (#2((1 2) (3 4)) "#2((1 1) (1 1))") (misc-error misc-error #t)))

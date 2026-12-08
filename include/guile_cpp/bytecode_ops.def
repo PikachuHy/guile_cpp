@@ -1,0 +1,152 @@
+// guile_cpp -- a C++20 reimplementation of GNU Guile 1.8.8.
+//
+// Copyright (C) 2026 PikachuHy
+//
+// This library is free software; you can redistribute it and/or modify it
+// under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation; either version 2.1 of the License, or (at
+// your option) any later version.
+//
+// This library is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser
+// General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with this library; if not, write to the Free Software Foundation,
+// Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+
+// Single Source of Truth for the 100-opcode 32-bit Fixed-Width Bytecode ISA.
+//
+// Every bytecode instruction is defined ONCE here. Including this file with
+// DEF_OP(NAME, OPERAND_KIND, POP, PUSH, GUARD_KIND, EFFECTS, FLOW_KIND, JIT_ELIGIBLE)
+// automatically generates:
+//   - enum Op (OP_##NAME)
+//   - constexpr OpMeta kOpMeta[OP_NUM_OPS] (operand, stack pop/push, guard, effects, flow, jit)
+//   - VM computed-goto dispatch_table[] (&&L_##NAME) in bc_vm_loop.cpp
+//   - ARM64 JIT unified guard prologue (driven directly by kOpMeta[op].guard)
+//
+// Constraints:
+//   - 100% single-word 32-bit fixed-width ISA (zero two-word instructions).
+//   - POP / PUSH == -1 denotes variable stack effect (e.g. CALL/TAIL_CALL/KEEP branches).
+//
+// Format:
+//   DEF_OP(NAME, OPERAND_KIND, POP, PUSH, GUARD_KIND, EFFECTS, FLOW_KIND, JIT_ELIGIBLE)
+
+// === 1. Constants & Stack Manipulation (9) ===
+DEF_OP(CONST,                ConstIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(FIXNUM,               FixnumS16,  0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(TRUE,                 None,       0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(FALSE,                None,       0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(NIL,                  None,       0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(UNSPEC,               None,       0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(UNDEF,                None,       0,  1, None,  EFF_NONE,                              Next,       false)
+DEF_OP(POP,                  None,       1,  0, None,  EFF_NONE,                              Next,       true)
+DEF_OP(DUP,                  None,       1,  2, None,  EFF_NONE,                              Next,       true)
+
+// === 2. Locals, Boxes & Upvalues (16) ===
+DEF_OP(LOCAL_REF,            LocalIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(LOCAL_REF_CHK,        LocalIdx,   0,  1, None,  EFF_MAY_THROW,                         Next,       false)
+DEF_OP(LOCAL_SET,            LocalIdx,   1,  0, None,  EFF_NONE,                              Next,       true)
+DEF_OP(BOX_INIT,             LocalIdx,   0,  0, None,  EFF_MAY_GC,                            Next,       true)
+DEF_OP(BOX_NEW_UNDEF,        LocalIdx,   0,  0, None,  EFF_MAY_GC,                            Next,       true)
+DEF_OP(BOX_REF,              LocalIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(BOX_REF_CHK,          LocalIdx,   0,  1, None,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(BOX_SET,              LocalIdx,   1,  0, None,  EFF_SIDE_EFFECT,                       Next,       true)
+
+DEF_OP(UPVAL_REF,            UpvalIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(UPVAL_BOX_REF,        UpvalIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(UPVAL_BOX_REF_CHK,    UpvalIdx,   0,  1, None,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(UPVAL_BOX_SET,        UpvalIdx,   1,  0, None,  EFF_SIDE_EFFECT,                       Next,       true)
+DEF_OP(CELL_CAR_REF,         UpvalIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(CELL_CAR_SET,         UpvalIdx,   1,  0, None,  EFF_SIDE_EFFECT,                       Next,       true)
+DEF_OP(CELL_CDR_REF,         UpvalIdx,   0,  1, None,  EFF_NONE,                              Next,       true)
+DEF_OP(CELL_CDR_SET,         UpvalIdx,   1,  0, None,  EFF_SIDE_EFFECT,                       Next,       true)
+
+// === 3. Globals, Control Flow & Closures (11) ===
+DEF_OP(GLOBAL_REF,           GlobalIdx,  0,  1, None,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(GLOBAL_SET,           GlobalIdx,  1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       true)
+
+DEF_OP(JUMP,                 JumpS24,    0,  0, None,  EFF_NONE,                              Jump,       true)
+DEF_OP(JUMP_IF_FALSE,        JumpS24,    1,  0, None,  EFF_NONE,                              CondBranch, true)
+DEF_OP(JUMP_IF_TRUE,         JumpS24,    1,  0, None,  EFF_NONE,                              CondBranch, true)
+DEF_OP(JUMP_IF_FALSE_KEEP,   JumpS24,    1, -1, None,  EFF_NONE,                              CondBranch, true)
+DEF_OP(JUMP_IF_TRUE_KEEP,    JumpS24,    1, -1, None,  EFF_NONE,                              CondBranch, true)
+
+DEF_OP(MAKE_CLOSURE,         ConstIdx,   0,  1, None,  EFF_MAY_GC,                            Next,       true)
+DEF_OP(CALL,                 CallArgc,  -1,  1, None,  EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(TAIL_CALL,            CallArgc,  -1,  0, None,  EFF_MAY_GC | EFF_MAY_THROW,            Return,     true)
+DEF_OP(RETURN,               None,       1,  0, None,  EFF_NONE,                              Return,     true)
+
+// === 4. Core Hot Arithmetic & Comparisons (11, GuardKind::Arith) ===
+DEF_OP(ADD2,                 GlobalB,    2,  1, Arith, EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(SUB2,                 GlobalB,    2,  1, Arith, EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(MUL2,                 GlobalB,    2,  1, Arith, EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(DIV2,                 GlobalB,    2,  1, Arith, EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(ADD1,                 GlobalB,    1,  1, Arith, EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(SUB1,                 GlobalB,    1,  1, Arith, EFF_MAY_GC | EFF_MAY_THROW,            Next,       true)
+DEF_OP(NUMEQ2,               GlobalB,    2,  1, Arith, EFF_MAY_THROW,                         Next,       true)
+DEF_OP(LT2,                  GlobalB,    2,  1, Arith, EFF_MAY_THROW,                         Next,       true)
+DEF_OP(LE2,                  GlobalB,    2,  1, Arith, EFF_MAY_THROW,                         Next,       true)
+DEF_OP(GT2,                  GlobalB,    2,  1, Arith, EFF_MAY_THROW,                         Next,       true)
+DEF_OP(GE2,                  GlobalB,    2,  1, Arith, EFF_MAY_THROW,                         Next,       true)
+
+// === 5. Core Hot Data & Predicates (12, GuardKind::Core) ===
+DEF_OP(EQ,                   GlobalB,    2,  1, Core,  EFF_NONE,                              Next,       true)
+DEF_OP(NULLP,                GlobalB,    1,  1, Core,  EFF_NONE,                              Next,       true)
+DEF_OP(PAIRP,                GlobalB,    1,  1, Core,  EFF_NONE,                              Next,       true)
+DEF_OP(NOT,                  GlobalB,    1,  1, Core,  EFF_NONE,                              Next,       true)
+DEF_OP(CAR,                  GlobalB,    1,  1, Core,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(CDR,                  GlobalB,    1,  1, Core,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(CONS,                 GlobalB,    2,  1, Core,  EFF_MAY_GC,                            Next,       true)
+DEF_OP(SET_CAR,              GlobalB,    2,  1, Core,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       true)
+DEF_OP(SET_CDR,              GlobalB,    2,  1, Core,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       true)
+DEF_OP(VEC_REF,              GlobalB,    2,  1, Core,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(VEC_SET,              GlobalB,    3,  1, Core,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       true)
+DEF_OP(VEC_LEN,              GlobalB,    1,  1, Core,  EFF_MAY_THROW,                         Next,       true)
+
+// === 6. Shadow-Proof Syntax Ops for quasiquote & case (6) ===
+DEF_OP(PRIM_CONS,            None,       2,  1, None,  EFF_MAY_GC,                            Next,       true)
+DEF_OP(PRIM_APPEND2,         None,       2,  1, None,  EFF_MAY_GC | EFF_MAY_THROW,            Next,       false)
+DEF_OP(PRIM_QQ_CHECK,        None,       1,  1, None,  EFF_MAY_THROW,                         Next,       false)
+DEF_OP(PRIM_EQ,              None,       2,  1, Core,  EFF_NONE,                              Next,       true)
+DEF_OP(PRIM_MEMV,            None,       2,  1, Core,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(PRIM_LIST_TO_VEC,     None,       1,  1, None,  EFF_MAY_GC | EFF_MAY_THROW,            Next,       false)
+
+// === 7. Runtime, Control, Macro & Module Helpers (35) ===
+DEF_OP(CLEAR_LOCALS,         Other,      0,  0, None,  EFF_NONE,                              Next,       true)
+DEF_OP(DYNWIND_PUSH,         None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_GC,          Next,       false)
+DEF_OP(DYNWIND_POP,          None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(TAIL_CALL_VALUES,     Other,     -1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Return,     false)
+DEF_OP(DYN_GUARD_POP,        None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(FORCE_FINISH,         None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(CATCH_POP,            None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(APPLY_THROW_ARGS,     None,      -1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Return,     false)
+DEF_OP(RETHROW,              None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Return,     false)
+DEF_OP(PRE_UNWIND_FINISH,    None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Return,     false)
+
+DEF_OP(SYNTAX_ERROR,         ConstIdx,   0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Return,     false)
+DEF_OP(WRONG_NUM_ARGS,       None,       1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Return,     false)
+DEF_OP(VAR_REF,              ConstIdx,   0,  1, None,  EFF_MAY_THROW,                         Next,       false)
+DEF_OP(VAR_SET,              ConstIdx,   1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(DEFINE_GLOBAL,        ConstIdx,   1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(MODULE_REF,           ConstIdx,   0,  1, None,  EFF_MAY_THROW,                         Next,       false)
+DEF_OP(MODULE_REF_PRIV,      ConstIdx,   0,  1, None,  EFF_MAY_THROW,                         Next,       false)
+DEF_OP(MAKE_PROMISE,         None,       1,  1, None,  EFF_MAY_GC,                            Next,       false)
+DEF_OP(CALL_VALUES,          Other,      2,  1, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(REIFY_ENV,            ConstIdx,   0,  1, None,  EFF_SIDE_EFFECT | EFF_MAY_GC,          Next,       true)
+DEF_OP(MAKE_LAZY_CLOSURE,    ConstIdx,   0,  1, None,  EFF_MAY_GC,                            Next,       false)
+DEF_OP(MACRO_EXPAND,         ConstIdx,   1,  1, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Next,   true)
+DEF_OP(TAIL_MACRO_EXPAND,    ConstIdx,   1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Return, true)
+DEF_OP(EXEC_DYNAMIC_BODY,    ConstIdx,   1,  1, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Next,   true)
+DEF_OP(TAIL_EXEC_DYNAMIC_BODY, ConstIdx, 1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Return, true)
+DEF_OP(SET_DYNAMIC,          ConstIdx,   1,  1, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Next,   true)
+DEF_OP(TAIL_SET_DYNAMIC,     ConstIdx,   1,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Return, true)
+DEF_OP(TOP_BEGIN,            ConstIdx,   0,  1, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Next,   false)
+DEF_OP(TAIL_TOP_BEGIN,       ConstIdx,   0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_GC | EFF_MAY_THROW, Return, false)
+DEF_OP(EVAL_FINISH_MACRO,    None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(TOP_BEGIN_STEP,       None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(EVAL_XFORM_FINISH,    None,       0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(APPLY_SPECIAL_TRAMP,  Other,      0,  0, None,  EFF_SIDE_EFFECT | EFF_MAY_THROW,       Next,       false)
+DEF_OP(CHECK_MACRO,          ConstIdx,   1,  1, None,  EFF_MAY_THROW,                         Next,       true)
+DEF_OP(MACRO_WB_FINISH,      Other,      0,  0, None,  EFF_SIDE_EFFECT,                       Next,       false)

@@ -1,0 +1,4 @@
+((char-cmp-validation #t #t #t #t wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg)
+ (equal-cycles-and-dags #t #f #t #f #t #f)
+ (equal-nan-and-zero #t #f #f #f found #f #t)
+ (equal-goops-gc #t #f))

@@ -1,0 +1,6 @@
+((transitive-ext-callers 116 2115 2115)
+ (redispatch-rebind misc-error wrong-number-of-args)
+ (deopt-bc-gc 9.5 #f)
+ (mod-shadow-jit 1650 1650)
+ (pure-loop-bailout 28 1 1)
+ (inner-sig-rebind 26 1024))

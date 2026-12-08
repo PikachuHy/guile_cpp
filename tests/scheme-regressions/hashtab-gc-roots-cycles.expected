@@ -1,0 +1,3 @@
+((((a . 1)) 1 #f)
+ ("v1-updated" "v2" "v1-updated" gone)
+ (hashx-rehash #t))

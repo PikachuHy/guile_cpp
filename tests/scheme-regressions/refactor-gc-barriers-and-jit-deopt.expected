@@ -1,0 +1,6 @@
+((closure-upval-wb 150 133)
+ (struct-init-wb (fixed . 1) (t0 . 2) (t1 . 3))
+ (op-proc-wb 50)
+ (op-setter-wb 107)
+ (modify-and-wvec-wb (young-b . 2) (old-a . 1) (wk1 . 11) (wk2 . 22))
+ (jit-vecset-deopt 11.5 11))

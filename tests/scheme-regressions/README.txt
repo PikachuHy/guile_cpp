@@ -8,6 +8,39 @@ When using GNU Guile as the target, the GOOPS cases need its SRFI extension
 libraries. If Guile cannot find them, add the directory reported by the
 matching `guile-config info libdir` to LTDL_LIBRARY_PATH.
 
+Results for the 16 cases added after f2a3e7c on macOS arm64.
+GNU Guile 1.8.8 passes all 16, with a pthread-enabled build for
+worker-async-after-parent-unblocks. Each C++ engine passes 0/16 on
+f2a3e7c and 7/16 on 8fa60ef. Of the previous 16 cases, all three engines
+now pass 15. The remaining case, write-keyword-backslash, also checks
+character codes so running the harness with the C++ reader exposes it.
+
+Results for the 16 cases added after 8fa60ef on macOS arm64.
+GNU Guile 1.8.8 matches all 16 expected results. The system-async and
+thread-handler cases use a pthread-enabled build. On 8fa60ef, each of
+CEK, VM and JIT passes 0/16. Six of the cases passed on all three engines
+before 8fa60ef. All 19 cases added after 22d6fcb now pass on all three.
+
+Results for the 19 cases added after 22d6fcb on macOS arm64.
+GNU Guile 1.8.8 matches all 19 expected results. The two thread cases were
+verified with a pthread-enabled build. On 22d6fcb, CEK passes 1/19 and VM
+and JIT each pass 0/19. Eleven cases passed on all three engines before
+this commit. All 14 cases added after 7cebfc9 now pass on all three engines.
+The existing threads-posix-time-and-search-path expectation was updated to
+match GNU Guile 1.8.8, which returns absolute names unchanged.
+
+Results for the 14 cases added after 7cebfc9 on macOS arm64.
+GNU Guile 1.8.8 matches all 14 expected results when a pthread-enabled
+build is used for thread-identity-and-fluid. A build without thread support
+reports no-thread-backend for that case. The C++ implementation passes
+1/14 with --engine=cek and 0/14 with both --engine=vm and --engine=jit.
+All 18 cases added after d291e1c now pass on each of the three engines.
+
+Results for the 18 cases added after d291e1c on macOS arm64.
+GNU Guile 1.8.8 passes all 18. With --engine=cek, --engine=vm and
+--engine=jit the C++ implementation passes 7, 1 and 0 respectively.
+3 cases passed with both --jit and --no-jit on the parent eb25018.
+
 Results for the 13 cases added after a1d407d on macOS arm64.
   Case                          GNU 1.8.8   C++ --jit   C++ --no-jit
   callcc-reenter-sort           PASS        FAIL        FAIL

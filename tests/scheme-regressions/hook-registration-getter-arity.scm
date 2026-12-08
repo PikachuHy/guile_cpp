@@ -1,0 +1,10 @@
+(let* ((hook (make-hook 1))
+       (setter (lambda (key value) value))
+       (compatible (make-procedure-with-setter (lambda (key) key) setter))
+       (incompatible (make-procedure-with-setter (lambda (key other) key) setter)))
+  (add-hook! hook compatible)
+  (let ((status (catch #t
+                  (lambda () (add-hook! hook incompatible) 'accepted)
+                  (lambda (key . args) key))))
+    (write (list status (length (hook->list hook))))
+    (newline)))

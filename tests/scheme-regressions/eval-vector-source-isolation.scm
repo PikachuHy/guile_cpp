@@ -1,0 +1,10 @@
+(define (observe evaluate)
+  (let* ((v (vector 'before))
+         (form (list 'quote v)))
+    (set-source-property! form 'site 'example)
+    (let ((value (evaluate form)))
+      ;; The caller still owns its input vector after the form was evaluated.
+      (vector-set! v 0 'after)
+      (list (eq? value v) (vector-ref value 0)))))
+(write (observe (lambda (form) (eval form (current-module))))) (newline)
+(write (observe primitive-eval)) (newline)

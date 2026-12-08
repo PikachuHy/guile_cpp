@@ -1,0 +1,1 @@
+(((wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg #t #t) (#\a #\b #\c) ("a" "b:c") (("a" "b" "c") ("a:b" "c")) (2 3 3 2 3) #t #t #t (#t #t #f) (out-of-range "abcd")))

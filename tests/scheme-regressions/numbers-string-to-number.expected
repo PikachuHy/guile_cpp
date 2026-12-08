@@ -1,0 +1,2 @@
+((radix-gt-18 38 38 630 18 -18 1/19 38 -630 0.0+1.0i 0.0-1.0i 1.0+2.0i)
+ (exact-huge-exp (ok 0) (ok 0) (err out-of-range) (err out-of-range)))

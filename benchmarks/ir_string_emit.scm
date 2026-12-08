@@ -1,0 +1,45 @@
+; ir_string_emit -- LLVM IR codegen string-port emission pattern:
+; high-frequency display (strings, symbols, fixnums, chars), write-char, newline
+; into call-with-output-string.
+(define (emit-fn p fn-id n-blocks)
+  (display "define i64 @plang_fn_" p)
+  (display fn-id p)
+  (display "(i64 %arg0, i64 %arg1) {\n" p)
+  (let loop ((b 0))
+    (if (< b n-blocks)
+        (begin
+          (display "bb_" p)
+          (display b p)
+          (display ":\n" p)
+          (let inst ((k 0))
+            (if (< k 6)
+                (let ((dst (+ (* b 6) k)))
+                  (display "  %v" p)
+                  (display dst p)
+                  (display " = " p)
+                  (display (if (even? k) 'add 'mul) p)
+                  (display " i64 %v" p)
+                  (display (if (= dst 0) 0 (- dst 1)) p)
+                  (display ", " p)
+                  (display (+ (* fn-id 13) dst) p)
+                  (write-char #\newline p)
+                  (inst (+ k 1)))))
+          (display "  br label %bb_" p)
+          (display (+ b 1) p)
+          (newline p)
+          (loop (+ b 1)))))
+  (display "  ret i64 %v0\n}\n\n" p))
+
+(define (emit-module n-fns n-blocks)
+  (call-with-output-string
+    (lambda (p)
+      (display "; ModuleID = 'bench_ir'\n" p)
+      (let loop ((i 0))
+        (if (< i n-fns)
+            (begin
+              (emit-fn p i n-blocks)
+              (loop (+ i 1))))))))
+
+(let ((ir (emit-module 1200 40)))
+  (display (string-length ir))
+  (newline))

@@ -23,16 +23,37 @@
 
 namespace guile {
 
+namespace {
+
+std::string safe_strerror(int errnum) {
+    char buf[256];
+    buf[0] = '\0';
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char* s = ::strerror_r(errnum, buf, sizeof(buf));
+    return (s && s[0] != '\0') ? std::string(s) : ("Unknown error: " + std::to_string(errnum));
+#else
+    if (::strerror_r(errnum, buf, sizeof(buf)) == 0 && buf[0] != '\0') {
+        return std::string(buf);
+    }
+    return "Unknown error: " + std::to_string(errnum);
+#endif
+}
+
+} // namespace
+
 [[noreturn]] void VM::throw_scm(SCM key, SCM args) {
     throw SchemeThrow(key, args);
 }
 
 [[noreturn]] void VM::error(SCM key, const char* subr, const std::string& msg, SCM args, SCM rest) {
-    SCM s_subr = subr ? make_string(subr) : SCM_BOOL_F;
-    SCM s_msg = make_string(msg);
-    SCM s_args = args;
-    SCM s_rest = rest;
-    throw_scm(key, list4(s_subr, s_msg, s_args, s_rest));
+    HandleScope hs(heap_);
+    Handle h_key = hs.create(key);
+    Handle h_args = hs.create(args);
+    Handle h_rest = hs.create(rest);
+    Handle h_subr = hs.create(subr ? make_string(subr) : SCM_BOOL_F);
+    Handle h_msg = hs.create(make_string(msg));
+    SCM payload = list4(h_subr, h_msg, h_args, h_rest);
+    throw_scm(h_key.get(), payload);
 }
 
 [[noreturn]] void VM::misc_error(const char* subr, const std::string& msg, SCM args) {
@@ -40,40 +61,62 @@ namespace guile {
 }
 
 [[noreturn]] void VM::wrong_type_arg(const char* subr, int pos, SCM bad_val, const char* expected) {
+    HandleScope hs(heap_);
+    Handle h_bad = hs.create(bad_val);
     std::string msg;
-    SCM margs;
-    if (expected) {
+    Handle h_margs = hs.create(SCM_EOL);
+    if (expected && pos > 0) {
         msg = "Wrong type argument in position ~A (expecting ~A): ~S";
-        margs = list3(make_integer(pos), make_string(expected), bad_val);
+        Handle h_pos = hs.create(make_integer(pos));
+        Handle h_exp = hs.create(make_string(expected));
+        h_margs.set(list3(h_pos, h_exp, h_bad));
+    } else if (expected) {
+        msg = "Wrong type argument (expecting ~A): ~S";
+        Handle h_exp = hs.create(make_string(expected));
+        h_margs.set(list2(h_exp, h_bad));
     } else if (pos > 0) {
         msg = "Wrong type argument in position ~A: ~S";
-        margs = list2(make_integer(pos), bad_val);
+        Handle h_pos = hs.create(make_integer(pos));
+        h_margs.set(list2(h_pos, h_bad));
     } else {
         msg = "Wrong type argument: ~S";
-        margs = list1(bad_val);
+        h_margs.set(list1(h_bad));
     }
-    error(sym_wrong_type_arg, subr, msg, margs, list1(bad_val));
+    SCM rest = list1(h_bad);
+    error(sym_wrong_type_arg, subr, msg, h_margs.get(), rest);
 }
 
 [[noreturn]] void VM::wrong_num_args(const char* subr, SCM proc) {
+    HandleScope hs(heap_);
+    Handle h_proc = hs.create(proc);
     std::string msg = "Wrong number of arguments to ~A";
-    SCM arg = proc.is_true() ? proc : (subr ? make_string(subr) : SCM_BOOL_F);
-    error(sym_wrong_num_args, nullptr, msg, list1(arg), SCM_BOOL_F);
+    Handle h_arg = hs.create(h_proc.get().is_true() ? h_proc.get() : (subr ? make_string(subr) : SCM_BOOL_F));
+    SCM margs = list1(h_arg);
+    error(sym_wrong_num_args, nullptr, msg, margs, SCM_BOOL_F);
 }
 
 [[noreturn]] void VM::out_of_range(const char* subr, SCM bad_val) {
-    error(sym_out_of_range, subr, "Value out of range: ~S", list1(bad_val), list1(bad_val));
+    HandleScope hs(heap_);
+    Handle h_bad = hs.create(bad_val);
+    Handle h_margs = hs.create(list1(h_bad));
+    SCM rest = list1(h_bad);
+    error(sym_out_of_range, subr, "Value out of range: ~S", h_margs.get(), rest);
 }
 
 [[noreturn]] void VM::syserror(const char* subr, int errnum, const std::string& extra) {
-    std::string emsg = std::strerror(errnum);
+    HandleScope hs(heap_);
+    std::string emsg = safe_strerror(errnum);
+    Handle h_emsg = hs.create(make_string(emsg));
+    Handle h_margs = hs.create(SCM_EOL);
     if (!extra.empty()) {
-        error(sym_system_error, subr, "~A: ~S", list2(make_string(emsg), make_string(extra)),
-              list1(make_integer(errnum)));
+        Handle h_extra = hs.create(make_string(extra));
+        h_margs.set(list2(h_emsg, h_extra));
     } else {
-        error(sym_system_error, subr, "~A", list1(make_string(emsg)),
-              list1(make_integer(errnum)));
+        h_margs.set(list1(h_emsg));
     }
+    Handle h_errnum = hs.create(make_integer(errnum));
+    SCM rest = list1(h_errnum);
+    error(sym_system_error, subr, extra.empty() ? "~A" : "~A: ~S", h_margs.get(), rest);
 }
 
 [[noreturn]] void VM::num_overflow(const char* subr) {
@@ -83,13 +126,21 @@ namespace guile {
 void VM::init_error() {
     define_proc("scm-error", 5, 0, false, [this](const SCM* args, size_t) -> SCM {
         // (scm-error key subr message args data)
-        throw_scm(args[0], list4(args[1], args[2], args[3], args[4]));
+        if (!is_symbol(args[0])) wrong_type_arg("scm-error", 1, args[0], "symbol");
+        HandleScope hs(heap_);
+        Handle h_key = hs.create(args[0]);
+        Handle h_subr = hs.create(args[1]);
+        Handle h_msg = hs.create(args[2]);
+        Handle h_args = hs.create(args[3]);
+        Handle h_data = hs.create(args[4]);
+        SCM payload = list4(h_subr, h_msg, h_args, h_data);
+        throw_scm(h_key.get(), payload);
     });
 
     define_proc("strerror", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
         int64_t e = scm_to_int64(args[0], "strerror", 1);
         if (e < INT_MIN || e > INT_MAX) out_of_range("strerror", args[0]);
-        return make_string(std::strerror(static_cast<int>(e)));
+        return make_string(safe_strerror(static_cast<int>(e)));
     });
 
     define_proc("system-error-errno", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
@@ -105,6 +156,28 @@ void VM::init_error() {
         }
         return SCM_BOOL_F;
     });
+}
+
+[[noreturn]] void VM::rethrow_cpp_exception_as_scheme(const char* subr) {
+    try {
+        throw;
+    } catch (const SchemeThrow&) {
+        throw;
+    } catch (const ContinuationEscape&) {
+        throw;
+    } catch (const std::overflow_error&) {
+        num_overflow(subr);
+    } catch (const std::bad_alloc&) {
+        out_of_range(subr, SCM_BOOL_F);
+    } catch (const std::length_error&) {
+        out_of_range(subr, SCM_BOOL_F);
+    } catch (const std::out_of_range&) {
+        out_of_range(subr, SCM_BOOL_F);
+    } catch (const std::exception& e) {
+        misc_error(subr, e.what() ? e.what() : "C++ runtime exception");
+    } catch (...) {
+        misc_error(subr, "unknown C++ exception");
+    }
 }
 
 } // namespace guile

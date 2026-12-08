@@ -1,0 +1,4 @@
+((array-tag-read-error read-error read-error)
+ (load-ext-order #t #t)
+ (simple-format-order wrong-type-arg "simple-format" 1)
+ (soft-peek-gc #\a 0 #\a 1))

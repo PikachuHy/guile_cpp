@@ -1,0 +1,1 @@
+(((("E0007") ("E0007") ("E0007") 2) ("#!/usr/bin/env guile\n(unbalanced\n!#\n(define x 1)\n(define y 2)" "(define #{foo (bar}# 1)\n(define z 2)" "(define |foo (bar| 1)\n(define w 2)")))

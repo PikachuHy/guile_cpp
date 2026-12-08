@@ -1,0 +1,5 @@
+((exact-subrs "array-dimensions" "array-ref" "array-set!" "array->list" "array-fill!" "array-copy!" "make-shared-array" "transpose-array" "enclose-array")
+ (empty-fill-validation ok ok ok ok ok)
+ (overlap-copy (1 1 2 3 4))
+ (cyclic-array-equal #t #t #f #f)
+ (uvec-array-equal #t #t #f))

@@ -1,0 +1,4 @@
+((strftime-pos wrong-type-arg "strftime" 2)
+ (tm-int-trunc out-of-range out-of-range)
+ (stime-nul misc-error misc-error misc-error misc-error)
+ (stime-gc-ok #t "GMT" #t #t #t #t #t #t #t #t))

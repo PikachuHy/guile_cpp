@@ -1,0 +1,3 @@
+((stat-flushes-port 11)
+ (posix-gc-barriers #t)
+ (readlink-ok #t))

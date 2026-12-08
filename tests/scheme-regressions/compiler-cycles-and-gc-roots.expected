@@ -1,0 +1,11 @@
+(syntax-error
+ syntax-error
+ syntax-error
+ syntax-error
+ syntax-error
+ wrong-number-of-args
+ wrong-number-of-args
+ 99
+ 60
+ 112
+ #t)

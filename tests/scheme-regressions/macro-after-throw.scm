@@ -1,0 +1,18 @@
+(define expansions 0)
+(define setting 'early)
+(defmacro stamp ()
+  (set! expansions (+ expansions 1))
+  (list 'quote setting))
+
+(define stop? #t)
+(define (gate) (if stop? (throw 'skip)))
+(define (run) (gate) (stamp))
+(define (attempt) (catch 'skip run (lambda args 'skipped)))
+
+(write (attempt)) (newline)
+(write (attempt)) (newline)
+(write expansions) (newline)
+(set! setting 'late)
+(set! stop? #f)
+(write (attempt)) (newline)
+(write expansions) (newline)

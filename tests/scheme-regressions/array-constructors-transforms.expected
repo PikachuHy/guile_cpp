@@ -1,0 +1,6 @@
+((ctor-subrs "make-array" "list->array" "list->typed-array")
+ (transpose-irritant (out-of-range "transpose-array" (5)))
+ (enclose-zero-outer 2 (200000001 0))
+ (ro-empty-map misc-error misc-error)
+ (shared-huge-overflow misc-error)
+ (gc-roots-arrays #t #t ((1.5 2.5) (3.5 4.5))))

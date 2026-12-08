@@ -1,0 +1,4 @@
+((prim-prop-validation (wrong-type-arg "primitive-property-ref") (wrong-type-arg "primitive-property-set!") (wrong-type-arg "primitive-property-del!"))
+ (pws-doc "getter doc" "getter doc" "getter doc")
+ (alist-validation (wrong-type-arg "set-procedure-properties!") my-f (wrong-type-arg "set-source-properties!") (wrong-type-arg "set-source-properties!") 42)
+ (props-hooks-gc ((a 7) (b 7)) "test.scm" 10 v1 c1 #t))

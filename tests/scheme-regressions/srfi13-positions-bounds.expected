@@ -1,0 +1,4 @@
+((srfi13-pos2 (wrong-type-arg "string-contains" 2) (wrong-type-arg "string-contains-ci" 2) (wrong-type-arg "string-prefix?" 2) (wrong-type-arg "string-suffix-length" 2) (wrong-type-arg "string=" 2) (wrong-type-arg "string-ci<" 2) (wrong-type-arg "string-compare" 2))
+ (string-replace-irritants (out-of-range "string-replace" (-1)) (out-of-range "string-replace" (99)) (out-of-range "string-replace" (1)) (out-of-range "string-replace" (-1)) (out-of-range "string-replace" (77)) (out-of-range "string-replace" (1)))
+ (string-xcopy!-contracts "abcd" (wrong-type-arg "string-xcopy!" 4) (out-of-range "string-xcopy!" (2)) (out-of-range "string-xcopy!" (10)))
+ (string-hash-bignum #t #t))

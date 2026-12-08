@@ -1,0 +1,4 @@
+((local-eval-env (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg) 3)
+ (catch-validation (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg) (err wrong-type-arg))
+ (async-proc-validation (err wrong-type-arg) (err wrong-type-arg))
+ (special-subr-gc 112 230 303 405))

@@ -1,0 +1,1 @@
+((((err json-parse-error) (err json-parse-error) "A" (err json-parse-error)) ("null" "null" "null" "null" "42" "0.5") ("/tmp/a%-1b.scm" "/tmp/a%+1b.scm" "/tmp/hello world.scm" "/tmp/a?b#c%20d.scm") (#f #f #f (obj ("a" . 1)))))

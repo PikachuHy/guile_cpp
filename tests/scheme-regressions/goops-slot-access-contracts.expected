@@ -1,0 +1,3 @@
+((#t #f #t #t #f)
+ ((err wrong-type-arg "slot-ref") (err wrong-type-arg "slot-set!") (err wrong-type-arg "slot-bound?") (err wrong-type-arg "slot-exists?"))
+ ((caught-unbound <virt-r64> v) set-ok))

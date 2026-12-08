@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" style="color:#000000">
+  <title>Guile C++ icon</title>
+  <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M72 52 Q24 128 72 204 M184 52 Q232 128 184 204" stroke-width="14"/>
+    <path d="M94 76 Q110 68 116 84 L146 174 Q151 186 162 182 M127 116 L98 184" stroke-width="18"/>
+    <path d="M146 64 V80 M138 72 H154 M170 64 V80 M162 72 H178" stroke-width="6"/>
+  </g>
+</svg>

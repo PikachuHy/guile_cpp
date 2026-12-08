@@ -33,12 +33,6 @@ static const char* const kAsciiNames[33] = {
 const char* char_to_name(uint32_t c) {
     if (c == '\n') return "newline";
     if (c == ' ')  return "space";
-    if (c == '\t') return "tab";
-    if (c == '\b') return "backspace";
-    if (c == '\r') return "return";
-    if (c == '\f') return "page";
-    if (c == '\a') return "alarm";
-    if (c == '\v') return "vtab";
     if (c == 0)    return "nul";
     if (c == 127)  return "del";
     if (c < 33)    return kAsciiNames[c];
@@ -91,29 +85,24 @@ void VM::init_chars() {
     });
 
     auto make_char_cmp = [this](const char* name, bool ci, auto cmp) {
-        define_proc(name, 2, 0, true, [this, name, ci, cmp](const SCM* args, size_t nargs) -> SCM {
-            if (!args[0].is_char()) wrong_type_arg(name, 1, args[0], "char");
-            if (!args[1].is_char()) wrong_type_arg(name, 2, args[1], "char");
+        SCM p = define_proc(name, 0, 0, true, [this, name, ci, cmp](const SCM* args, size_t nargs) -> SCM {
+            if (nargs == 0) return SCM_BOOL_T;
+            for (size_t i = 0; i < nargs; ++i) {
+                if (!args[i].is_char()) wrong_type_arg(name, static_cast<int>(i + 1), args[i], "char");
+            }
+            if (nargs == 1) return SCM_BOOL_T;
             auto norm = [ci](uint32_t c) -> uint32_t {
-                return ci ? static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(c))) : c;
+                return ci ? static_cast<uint32_t>(std::toupper(static_cast<unsigned char>(c))) : c;
             };
             uint32_t prev = norm(args[0].to_char());
-            uint32_t cur = norm(args[1].to_char());
-            if (!cmp(prev, cur)) return SCM_BOOL_F;
-            prev = cur;
-            SCM rest = nargs > 2 ? args[2] : SCM_EOL;
-            int pos = 3;
-            while (is_pair(rest)) {
-                SCM x = car(rest);
-                if (!x.is_char()) wrong_type_arg(name, pos, x, "char");
-                cur = norm(x.to_char());
+            for (size_t i = 1; i < nargs; ++i) {
+                uint32_t cur = norm(args[i].to_char());
                 if (!cmp(prev, cur)) return SCM_BOOL_F;
                 prev = cur;
-                rest = cdr(rest);
-                ++pos;
             }
             return SCM_BOOL_T;
         });
+        as_obj<SubrObj>(p)->raw_varargs = true;
     };
 
     make_char_cmp("char=?",    false, [](uint32_t a, uint32_t b) { return a == b; });
@@ -138,7 +127,7 @@ void VM::init_chars() {
     make_char_pred("char-whitespace?", [](unsigned char c) { return std::isspace(c) != 0; });
     make_char_pred("char-upper-case?", [](unsigned char c) { return std::isupper(c) != 0; });
     make_char_pred("char-lower-case?", [](unsigned char c) { return std::islower(c) != 0; });
-    make_char_pred("char-is-both?",    [](unsigned char c) { return std::isalpha(c) != 0; });
+    make_char_pred("char-is-both?",    [](unsigned char c) { return std::isupper(c) != 0 || std::islower(c) != 0; });
 
     define_proc("char->integer", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
         if (!args[0].is_char()) wrong_type_arg("char->integer", 1, args[0], "char");

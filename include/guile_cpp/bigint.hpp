@@ -144,6 +144,11 @@ public:
     static constexpr uint32_t INLINE_CAP = 4; // 4 x 64-bit = 256 bits inline
     static constexpr size_t MAX_LIMBS = (1ULL << 27); // 128M limbs (~1 GiB), safely < UINT32_MAX
 
+    struct LimbAlloc {
+        uint64_t* ptr;
+        uint32_t cap;
+    };
+
 private:
     uint64_t* ptr_ = inline_;
     uint32_t size_ = 0;
@@ -151,7 +156,7 @@ private:
     bool neg_ = false;
     uint64_t inline_[INLINE_CAP];
 
-    static uint64_t* pool_alloc(size_t n, uint32_t& out_cap);
+    static LimbAlloc pool_alloc(size_t n);
     static void pool_free(uint64_t* p, uint32_t cap) noexcept;
 
     bool is_heap() const noexcept { return cap_ > INLINE_CAP; }
@@ -171,14 +176,16 @@ public:
     explicit BigInt(uint64_t v) noexcept { set_ui(v); }
 
     BigInt(const BigInt& o) {
-        size_ = o.size_;
-        neg_ = o.neg_;
-        if (size_ > INLINE_CAP) {
-            ptr_ = pool_alloc(size_, cap_);
+        if (o.size_ > INLINE_CAP) {
+            LimbAlloc a = pool_alloc(o.size_);
+            ptr_ = a.ptr;
+            cap_ = a.cap;
         } else {
             ptr_ = inline_;
             cap_ = INLINE_CAP;
         }
+        size_ = o.size_;
+        neg_ = o.neg_;
         if (size_ > 0) std::memcpy(ptr_, o.ptr_, size_ * sizeof(uint64_t));
     }
 
@@ -202,15 +209,18 @@ public:
     }
 
     explicit BigInt(BigIntView v) {
-        size_ = static_cast<uint32_t>(v.len);
-        neg_ = v.neg && (v.len > 0);
-        if (size_ > INLINE_CAP) {
-            ptr_ = pool_alloc(size_, cap_);
+        if (v.len > INLINE_CAP) {
+            LimbAlloc a = pool_alloc(v.len);
+            ptr_ = a.ptr;
+            cap_ = a.cap;
         } else {
             ptr_ = inline_;
             cap_ = INLINE_CAP;
         }
+        size_ = static_cast<uint32_t>(v.len);
+        neg_ = v.neg && (v.len > 0);
         if (size_ > 0) std::memcpy(ptr_, v.limbs, size_ * sizeof(uint64_t));
+        normalize();
     }
 
     ~BigInt() noexcept {
@@ -220,14 +230,11 @@ public:
     BigInt& operator=(const BigInt& o) {
         if (this == &o) return *this;
         if (o.size_ > cap_) {
-            if (is_heap()) {
-                pool_free(ptr_, cap_);
-                ptr_ = inline_;
-                cap_ = INLINE_CAP;
-                size_ = 0;
-                neg_ = false;
-            }
-            ptr_ = pool_alloc(o.size_, cap_);
+            // Allocate BEFORE mutating ptr_/cap_ for strong exception safety on std::bad_alloc.
+            LimbAlloc a = pool_alloc(o.size_);
+            free_heap();
+            ptr_ = a.ptr;
+            cap_ = a.cap;
         }
         size_ = o.size_;
         neg_ = o.neg_;
@@ -273,25 +280,24 @@ public:
 
     void reserve(size_t n) {
         if (n <= cap_) return;
-        uint32_t new_cap = 0;
-        uint64_t* np = pool_alloc(std::max(n, static_cast<size_t>(cap_) * 2), new_cap);
-        if (size_ > 0) std::memcpy(np, ptr_, size_ * sizeof(uint64_t));
+        size_t req = (n <= MAX_LIMBS)
+            ? std::min(MAX_LIMBS, std::max(n, static_cast<size_t>(cap_) * 2))
+            : n;
+        LimbAlloc a = pool_alloc(req);
+        if (size_ > 0) std::memcpy(a.ptr, ptr_, size_ * sizeof(uint64_t));
         if (is_heap()) pool_free(ptr_, cap_);
-        ptr_ = np;
-        cap_ = new_cap;
+        ptr_ = a.ptr;
+        cap_ = a.cap;
     }
 
     // Allocate exact uninitialized space (discarding old contents)
     uint64_t* alloc_uninit(size_t n) {
         if (n > cap_) {
-            if (is_heap()) {
-                pool_free(ptr_, cap_);
-                ptr_ = inline_;
-                cap_ = INLINE_CAP;
-                size_ = 0;
-                neg_ = false;
-            }
-            ptr_ = pool_alloc(n, cap_);
+            // Allocate BEFORE releasing old heap buffer or touching cap_!
+            LimbAlloc a = pool_alloc(n);
+            free_heap();
+            ptr_ = a.ptr;
+            cap_ = a.cap;
         }
         size_ = static_cast<uint32_t>(n);
         return ptr_;

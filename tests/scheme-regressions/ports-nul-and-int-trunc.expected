@@ -1,0 +1,3 @@
+((nul-paths misc-error misc-error misc-error misc-error)
+ (int-truncation out-of-range out-of-range out-of-range out-of-range out-of-range out-of-range out-of-range out-of-range out-of-range out-of-range)
+ (neg-fdes-port system-error system-error))

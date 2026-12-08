@@ -1,0 +1,4 @@
+((random-nonfinite out-of-range out-of-range out-of-range out-of-range)
+ (enclosed-immutability wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg wrong-type-arg)
+ (sort-contracts wrong-type-arg wrong-type-arg wrong-type-arg (out-of-range "restricted-vector-sort!" (-1)) (out-of-range "restricted-vector-sort!" (99)) (out-of-range "restricted-vector-sort!" (1)))
+ (random-state-roundtrip #t #t))

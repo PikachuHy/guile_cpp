@@ -1,0 +1,3 @@
+((gc-hooks #t #t #t)
+ (gc-stats-ok #t #t #t #t)
+ (exit-hook-ran 1))

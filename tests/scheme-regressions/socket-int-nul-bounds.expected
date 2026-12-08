@@ -1,0 +1,3 @@
+((int-trunc (err out-of-range "inet-pton") (err out-of-range "inet-ntop") (err out-of-range "make-socket-address") (err out-of-range "make-socket-address") (err out-of-range "make-socket-address") (err out-of-range "socket") (err out-of-range "socketpair") (err out-of-range "getproto") (err out-of-range "gethost") (err out-of-range "getsockname"))
+ (nul-guards (err misc-error "inet-aton") (err misc-error "inet-pton") (err misc-error "make-socket-address") (err misc-error "getproto") (err misc-error "gethost"))
+ (socket-ops (err out-of-range "recvfrom!" (99)) (err out-of-range "recvfrom!" (-1)) (err out-of-range "recvfrom!") (err out-of-range "send") (err out-of-range "recv!") (err out-of-range "setsockopt") (err out-of-range "getsockopt") (err out-of-range "shutdown")))

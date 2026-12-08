@@ -1,0 +1,1 @@
+(((clear-jit 15 unbound-variable) (clear-in-jit (6 . unbound-variable)) (goops-1plus 21 wrong-type-arg 1) (goops-1minus 19 wrong-type-arg 1) (sas "string-append/shared" #t #t) (append! wrong-type-arg #t) (concatenate! wrong-type-arg #t) (gcd1 (6 6.0 6.0 1/2 1.5 +inf.0 wrong-type-arg))))

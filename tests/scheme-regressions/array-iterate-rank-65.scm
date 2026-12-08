@@ -1,0 +1,23 @@
+;; Each axis has length one, so there is exactly one element at either rank.
+(define (result thunk)
+  (catch #t thunk (lambda (key . args) key)))
+
+(define (visit rank)
+  (let* ((shape (make-list rank 1))
+         (origin (make-list rank 0))
+         (source (apply make-array 5 shape))
+         (dest (apply make-array #f shape)))
+    (let* ((indexed (result (lambda ()
+                              (array-index-map! dest (lambda indices (length indices)))
+                              (apply array-ref dest origin))))
+           (mapped (result (lambda ()
+                             (array-map! dest 1+ source)
+                             (apply array-ref dest origin))))
+           (visited (result (lambda ()
+                              (let ((seen '()))
+                                (array-for-each (lambda (x) (set! seen (cons x seen))) source)
+                                seen)))))
+      (list indexed mapped visited))))
+
+(write (list (visit 64) (visit 65)))
+(newline)

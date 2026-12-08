@@ -17,31 +17,44 @@
 // Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 #include "guile_cpp/vm.hpp"
+#include <cctype>
 
 namespace guile {
 
 SCM VM::make_symbol(std::string_view name) {
-    std::string key(name);
-    auto it = symbol_table.find(key);
+    auto it = symbol_table.find(name);
     if (it != symbol_table.end()) {
         return it->second;
     }
+    std::string key(name);
     uint64_t h = scm_hash_string(name);
     SCM sym = heap_.alloc_scm<SymbolObj>(key, h, true);
-    symbol_table.emplace(std::move(key), sym);
-    return sym;
+    // Reentrancy-safe emplace: if a SMOB finalizer triggered during alloc_scm interned the
+    // same name, return the canonical tabled symbol instead of an orphaned duplicate!
+    auto [ins_it, _] = symbol_table.emplace(std::move(key), sym);
+    return ins_it->second;
 }
 
 SCM VM::make_uninterned_symbol(std::string_view name) {
-    uint64_t h = scm_hash_string(name);
+    // Mix a monotonic sequence counter into uninterned symbols' hash so N same-named
+    // uninterned symbols distribute across hashq buckets instead of colliding O(N^2)!
+    uint64_t h = scm_hash_string(name) ^ (++uninterned_sym_seq_ * 0x9e3779b97f4a7c15ULL);
     return heap_.alloc_scm<SymbolObj>(std::string(name), h, false);
 }
 
 SCM VM::make_keyword(SCM sym) {
     if (!is_symbol(sym)) wrong_type_arg("symbol->keyword", 1, sym, "symbol");
     auto* so = as_obj<SymbolObj>(sym);
+    if (!so->interned) {
+        sym = make_symbol(so->name);
+        so = as_obj<SymbolObj>(sym);
+    }
     if (so->keyword.is_false()) {
-        so->keyword = heap_.alloc_scm<KeywordObj>(sym);
+        HandleScope hs(heap_);
+        Handle h_sym = hs.create(sym);
+        SCM kw = heap_.alloc_scm<KeywordObj>(h_sym.get());
+        so = as_obj<SymbolObj>(h_sym.get());
+        so->keyword.set(heap_, so, kw);
     }
     return so->keyword;
 }
@@ -62,18 +75,26 @@ void VM::init_symbols() {
 
     define_proc("make-symbol", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
         if (!is_string(args[0])) wrong_type_arg("make-symbol", 1, args[0], "string");
-        return make_uninterned_symbol(as_obj<StringObj>(args[0])->view());
+        PinnedStringView pinned(args[0]);
+        return make_uninterned_symbol(pinned.view());
     });
 
-    define_proc("symbol->string", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
-        if (!is_symbol(args[0])) wrong_type_arg("symbol->string", 1, args[0], "symbol");
-        return make_string(as_obj<SymbolObj>(args[0])->name, true);
-    });
+    auto sym_to_str_raw = [](const SCM* args, size_t) -> SCM {
+        if (!is_symbol(args[0])) vm().wrong_type_arg("symbol->string", 1, args[0], "symbol");
+        return vm().make_string(as_obj<SymbolObj>(args[0])->name, true);
+    };
+    if (SCM p = define_proc("symbol->string", 1, 0, false, sym_to_str_raw); is_subr(p)) {
+        as_obj<SubrObj>(p)->raw_fn = sym_to_str_raw;
+    }
 
-    define_proc("string->symbol", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
-        if (!is_string(args[0])) wrong_type_arg("string->symbol", 1, args[0], "string");
-        return make_symbol(as_obj<StringObj>(args[0])->view());
-    });
+    auto str_to_sym_raw = [](const SCM* args, size_t) -> SCM {
+        if (!is_string(args[0])) vm().wrong_type_arg("string->symbol", 1, args[0], "string");
+        PinnedStringView pinned(args[0]);
+        return vm().make_symbol(pinned.view());
+    };
+    if (SCM p = define_proc("string->symbol", 1, 0, false, str_to_sym_raw); is_subr(p)) {
+        as_obj<SubrObj>(p)->raw_fn = str_to_sym_raw;
+    }
 
     define_proc("string-ci->symbol", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
         if (!is_string(args[0])) wrong_type_arg("string-ci->symbol", 1, args[0], "string");
@@ -96,17 +117,19 @@ void VM::init_symbols() {
             prefix = as_obj<StringObj>(args[0])->to_std_string();
         }
         std::string name = prefix + std::to_string(++gensym_counter);
-        return make_symbol(name);
+        return make_uninterned_symbol(name);
     });
 
     define_proc("symbol-append", 0, 0, true, [this](const SCM* args, size_t nargs) -> SCM {
         std::string res;
         SCM lst = nargs > 0 ? args[0] : SCM_EOL;
+        int pos = 1;
         while (is_pair(lst)) {
             SCM s = car(lst);
-            if (!is_symbol(s)) wrong_type_arg("symbol-append", 1, s, "symbol");
+            if (!is_symbol(s)) wrong_type_arg("symbol-append", pos, s, "symbol");
             res += as_obj<SymbolObj>(s)->name;
             lst = cdr(lst);
+            ++pos;
         }
         return make_symbol(res);
     });
@@ -122,12 +145,14 @@ void VM::init_symbols() {
     });
     define_proc("symbol-fset!", 2, 0, false, [this](const SCM* args, size_t) -> SCM {
         if (!is_symbol(args[0])) wrong_type_arg("symbol-fset!", 1, args[0], "symbol");
-        as_obj<SymbolObj>(args[0])->fref = args[1];
+        auto* s = as_obj<SymbolObj>(args[0]);
+        s->fref.set(heap_, s, args[1]);
         return SCM_UNSPECIFIED;
     });
     define_proc("symbol-pset!", 2, 0, false, [this](const SCM* args, size_t) -> SCM {
         if (!is_symbol(args[0])) wrong_type_arg("symbol-pset!", 1, args[0], "symbol");
-        as_obj<SymbolObj>(args[0])->pref = args[1];
+        auto* s = as_obj<SymbolObj>(args[0]);
+        s->pref.set(heap_, s, args[1]);
         return SCM_UNSPECIFIED;
     });
 
@@ -146,9 +171,18 @@ void VM::init_symbols() {
         if (!is_symbol(args[0])) wrong_type_arg("make-keyword-from-dash-symbol", 1, args[0], "symbol");
         const std::string& nm = as_obj<SymbolObj>(args[0])->name;
         if (nm.empty() || nm[0] != '-') {
-            misc_error("make-keyword-from-dash-symbol", "symbol does not start with '-': ~S", list1(args[0]));
+            wrong_type_arg("make-keyword-from-dash-symbol", 1, args[0], "dash symbol");
         }
         return make_keyword(make_symbol(nm.substr(1)));
+    });
+    define_proc("keyword-dash-symbol", 1, 0, false, [this](const SCM* args, size_t) -> SCM {
+        if (!is_keyword(args[0])) wrong_type_arg("keyword-dash-symbol", 1, args[0], "keyword");
+        SCM sym = as_obj<KeywordObj>(args[0])->symbol;
+        std::string dash;
+        dash.reserve(1 + as_obj<SymbolObj>(sym)->name.size());
+        dash.push_back('-');
+        dash.append(as_obj<SymbolObj>(sym)->name);
+        return make_symbol(dash);
     });
 }
 

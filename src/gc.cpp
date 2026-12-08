@@ -16,963 +16,218 @@
 // along with this library; if not, write to the Free Software Foundation,
 // Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-#include "guile_cpp/vm.hpp"
-#include <csetjmp>
-#include <chrono>
-#include <algorithm>
-#include <cstdlib>
-#include <cstring>
+#include "gc_internal.hpp"
 
 namespace guile {
 
+VM& Heap::owner_vm() const noexcept {
+    return owner_vm_ ? *owner_vm_ : vm();
+}
+
 namespace {
 
-#if defined(__clang__) || defined(__GNUC__)
-__attribute__((no_sanitize("address")))
-#endif
-static inline uintptr_t read_stack_word_nosan(const uintptr_t* p) noexcept {
-    return *p;
+static inline size_t obj_total_bytes(const Obj* obj, uint32_t epoch) noexcept {
+    switch (obj->tag) {
+    case ObjTag::Pair: return sizeof(PairObj);
+    case ObjTag::Real: return sizeof(RealObj);
+    case ObjTag::Box:  return sizeof(BoxObj);
+    case ObjTag::Closure: {
+        auto* c = static_cast<const ClosureObj*>(obj);
+        return c->is_compact() ? c->compact_alloc_size() : sizeof(ClosureObj);
+    }
+    case ObjTag::String: {
+        auto* s = static_cast<const StringObj*>(obj);
+        return sizeof(StringObj) + s->gc_account_buf_bytes(epoch);
+    }
+    case ObjTag::Bignum: {
+        auto* b = static_cast<const BignumObj*>(obj);
+        size_t ext = (b->val.size() > BigInt::INLINE_CAP) ? (b->val.size() * sizeof(uint64_t)) : 0;
+        return sizeof(BignumObj) + ext;
+    }
+    case ObjTag::Vector:
+        return sizeof(VectorObj) + static_cast<const VectorObj*>(obj)->elts.capacity() * sizeof(SCM);
+    case ObjTag::WeakVector:
+        return sizeof(WeakVectorObj) + static_cast<const WeakVectorObj*>(obj)->elts.capacity() * sizeof(SCM);
+    case ObjTag::UniformVector:
+        return sizeof(UniformVectorObj) + static_cast<const UniformVectorObj*>(obj)->bytes.capacity();
+    case ObjTag::BitVector:
+        return sizeof(BitVectorObj) + static_cast<const BitVectorObj*>(obj)->words.capacity() * sizeof(uint64_t);
+    case ObjTag::HashTable:
+        return sizeof(HashTableObj) + static_cast<const HashTableObj*>(obj)->buckets.capacity() * sizeof(SCM);
+    case ObjTag::Bytecode: {
+        auto* bc = static_cast<const BytecodeObj*>(obj);
+        return sizeof(BytecodeObj) + bc->code.capacity() * sizeof(uint32_t) +
+               bc->global_epochs.capacity() * sizeof(uint64_t) +
+               bc->upval_descs.capacity() * sizeof(UpvalDesc) +
+               bc->upval_kinds.capacity() * sizeof(UpvalKind) +
+               (bc->consts.capacity() + bc->globals.capacity() + bc->global_syms.capacity() +
+                bc->upval_syms.capacity() + bc->upval_known_bc.capacity()) * sizeof(SCM);
+    }
+    case ObjTag::Variable: return sizeof(VariableObj);
+    case ObjTag::Symbol: return sizeof(SymbolObj) + static_cast<const SymbolObj*>(obj)->name.capacity();
+    case ObjTag::Port: {
+        auto* p = static_cast<const PortObj*>(obj);
+        return sizeof(PortObj) + p->str_buf.capacity() + p->read_buf.capacity() +
+               p->write_buf.capacity() + p->unread_buf.capacity() +
+               p->filename.capacity() + p->mode_str.capacity();
+    }
+    case ObjTag::Struct: {
+        auto* s = static_cast<const StructObj*>(obj);
+        if (s->is_compact()) return s->compact_alloc_size();
+        return sizeof(StructObj) + s->slots.overflow_bytes();
+    }
+    case ObjTag::Continuation: {
+        auto* k = static_cast<const ContinuationObj*>(obj);
+        return sizeof(ContinuationObj) + k->snap_capacity_bytes();
+    }
+    case ObjTag::DynamicState:
+        return sizeof(DynamicStateObj) + static_cast<const DynamicStateObj*>(obj)->values.capacity() * sizeof(SCM);
+    case ObjTag::Guardian: {
+        auto* g = static_cast<const GuardianObj*>(obj);
+        return sizeof(GuardianObj) + g->live.capacity() * sizeof(SCM) + g->zombies().size() * sizeof(SCM);
+    }
+    case ObjTag::Stack:
+        return sizeof(StackObj) + static_cast<const StackObj*>(obj)->frames.capacity() * sizeof(SCM);
+    case ObjTag::Environment: {
+        auto* en = static_cast<const EnvironmentObj*>(obj);
+        return sizeof(EnvironmentObj) + (en->strong_observers.capacity() + en->weak_observers.capacity()) * sizeof(SCM);
+    }
+    case ObjTag::Array:
+        return sizeof(ArrayObj) + static_cast<const ArrayObj*>(obj)->dims.capacity() * sizeof(ArrayDim);
+    case ObjTag::Subr:
+        return sizeof(SubrObj) + static_cast<const SubrObj*>(obj)->name.capacity();
+    case ObjTag::Regexp:
+        return sizeof(RegexpObj) + static_cast<const RegexpObj*>(obj)->pattern.capacity();
+    default: return 64;
+    }
 }
 
-static inline bool is_bump_skip(const uint8_t* p) noexcept {
-    return (*reinterpret_cast<const uint64_t*>(p) & 1ULL) != 0;
+__attribute__((noinline))
+static size_t obj_total_bytes_cold(const Obj* obj, uint32_t epoch) noexcept {
+    return obj_total_bytes(obj, epoch);
 }
-static inline size_t bump_skip_size(const uint8_t* p) noexcept {
-    return static_cast<size_t>(*reinterpret_cast<const uint64_t*>(p) >> 1);
-}
-static inline void write_bump_skip(uint8_t* p, size_t nbytes) noexcept {
-    *reinterpret_cast<uint64_t*>(p) = (static_cast<uint64_t>(nbytes) << 1) | 1ULL;
-}
-static inline size_t bump_obj_size(const Obj* o) noexcept {
-    if (o->tag == ObjTag::Pair) return sizeof(PairObj);
-    if (o->tag == ObjTag::Real) return sizeof(RealObj);
-    if (o->tag == ObjTag::Closure && (o->flags & OBJ_FLAG_COMPACT_CLOSURE)) {
-        return static_cast<const ClosureObj*>(o)->compact_alloc_size();
-    }
-    return 8;
-}
-static inline void mark_obj_only(Obj* obj) noexcept {
+
+__attribute__((always_inline))
+static inline void mark_obj_only(Obj* obj, size_t& live_bytes, uint32_t epoch) noexcept {
     if (!obj || obj->gc_mark) return;
     obj->gc_mark = 1;
+    if (obj->tag == ObjTag::Pair) [[likely]] {
+        ++BumpBlock::from_ptr(obj)->live_objs;
+        live_bytes += sizeof(PairObj);
+        return;
+    }
     if (obj->flags & OBJ_FLAG_BUMP) {
         ++BumpBlock::from_ptr(obj)->live_objs;
+        if (obj->tag == ObjTag::Struct) {
+            live_bytes += static_cast<const StructObj*>(obj)->compact_alloc_size();
+            return;
+        }
+        if (obj->tag == ObjTag::Closure) {
+            live_bytes += static_cast<const ClosureObj*>(obj)->compact_alloc_size();
+            return;
+        }
+        if (obj->tag == ObjTag::Real) {
+            live_bytes += sizeof(RealObj);
+            return;
+        }
+        if (obj->tag == ObjTag::Box) {
+            live_bytes += sizeof(BoxObj);
+            return;
+        }
     }
+    live_bytes += obj_total_bytes_cold(obj, epoch);
 }
 
 } // namespace
 
-// ============================================================================
-// Unified BumpArena Management (shared by Bytecode VM, C++ Runtime, & ARM64 JIT)
-// ============================================================================
 
-BumpBlock* Heap::allocate_new_bump_block() noexcept {
-    void* raw = nullptr;
-    if (posix_memalign(&raw, BumpBlock::BLOCK_SIZE, BumpBlock::BLOCK_SIZE) != 0 || !raw) {
-        return nullptr;
-    }
-    auto* blk = reinterpret_cast<BumpBlock*>(raw);
-    new (blk) BumpBlock();
-    blk->cursor = blk->data_start();
-    uintptr_t base = reinterpret_cast<uintptr_t>(blk);
-    uintptr_t end = base + BumpBlock::BLOCK_SIZE;
-    if (base < min_bump_addr_) min_bump_addr_ = base;
-    if (end > max_bump_addr_) max_bump_addr_ = end;
-    auto it = std::lower_bound(bump_block_bases_.begin(), bump_block_bases_.end(), base);
-    bump_block_bases_.insert(it, base);
-    return blk;
-}
-
-void Heap::free_all_bump_blocks() noexcept {
-    for (uintptr_t base : bump_block_bases_) {
-        std::free(reinterpret_cast<void*>(base));
-    }
-    bump_block_bases_.clear();
-    min_bump_addr_ = UINTPTR_MAX;
-    max_bump_addr_ = 0;
-    bump_.ptr = nullptr;
-    bump_.end = nullptr;
-    cur_hole_start_ = nullptr;
-    cur_block_ = nullptr;
-    young_blocks_ = nullptr;
-    old_blocks_ = nullptr;
-    recyclable_blocks_ = nullptr;
-    free_blocks_ = nullptr;
-    young_block_count_ = 0;
-    old_block_count_ = 0;
-    recyclable_block_count_ = 0;
-    free_block_count_ = 0;
-    live_bump_objs_ = 0;
-    remembered_set_.clear();
-    minor_worklist_.clear();
-    minor_marked_.clear();
-}
-
-BumpBlock* Heap::find_bump_block(uintptr_t w) const noexcept {
-    if (w < min_bump_addr_ || w >= max_bump_addr_ || bump_block_bases_.empty()) return nullptr;
-    uintptr_t base = w & BumpBlock::BLOCK_MASK;
-    auto it = std::lower_bound(bump_block_bases_.begin(), bump_block_bases_.end(), base);
-    if (it != bump_block_bases_.end() && *it == base) {
-        return reinterpret_cast<BumpBlock*>(base);
-    }
-    return nullptr;
-}
-
-bool Heap::blk_contains_exact_obj(BumpBlock* blk, uintptr_t w) const noexcept {
-    constexpr uintptr_t MIN_BUMP_OBJ = 24; // RealObj=24, PairObj=32, CompactClosure>=24
-    uintptr_t start = reinterpret_cast<uintptr_t>(blk->data_start());
-    uintptr_t lim = reinterpret_cast<uintptr_t>(blk->cursor);
-    if (w < start || lim < start + MIN_BUMP_OBJ || w > lim - MIN_BUMP_OBJ || (w & 7ULL) != 0) return false;
-    const uint8_t* target = reinterpret_cast<const uint8_t*>(w);
-    if (is_bump_skip(target)) return false;
-    const auto* cand = reinterpret_cast<const Obj*>(w);
-    if ((cand->flags & OBJ_FLAG_BUMP) == 0) return false;
-    if (cand->tag != ObjTag::Pair && cand->tag != ObjTag::Real &&
-        !(cand->tag == ObjTag::Closure && (cand->flags & OBJ_FLAG_COMPACT_CLOSURE))) {
-        return false;
-    }
-    if (cand->gc_mark) return true; // already verified and marked in this GC cycle
-    // Linear walk from block start to verify exact object boundary (not an interior pointer!)
-    const uint8_t* p = blk->data_start();
-    const uint8_t* end = blk->cursor;
-    while (p < target && p < end) {
-        if (is_bump_skip(p)) {
-            size_t ssz = bump_skip_size(p);
-            if (ssz == 0) return false;
-            p += ssz;
-        } else {
-            size_t osz = bump_obj_size(reinterpret_cast<const Obj*>(p));
-            p += osz;
-        }
-    }
-    return p == target;
-}
-
-bool Heap::find_next_hole(BumpBlock* blk, uint8_t* start, size_t min_bytes,
-                          uint8_t*& out_lo, uint8_t*& out_hi) noexcept {
-    uint8_t* p = start;
-    uint8_t* end = blk->cursor;
-    while (p < end) {
-        if (is_bump_skip(p)) {
-            size_t ssz = bump_skip_size(p);
-            if (ssz >= min_bytes) {
-                out_lo = p;
-                out_hi = p + ssz;
-                return true;
-            }
-            p += ssz;
-        } else {
-            p += bump_obj_size(reinterpret_cast<const Obj*>(p));
-        }
-    }
-    return false;
-}
-
-void Heap::flush_cur_block(bool keep_if_not_full) noexcept {
-    if (!cur_block_) return;
-    if (bump_.ptr && cur_hole_start_ && bump_.ptr > cur_hole_start_) {
-        size_t used = static_cast<size_t>(bump_.ptr - cur_hole_start_);
-        bump_bytes_since_gc_ += used;
-        total_bump_bytes_ += used;
-        cur_hole_start_ = bump_.ptr;
-    }
-    if (cur_block_->has_holes) {
-        if (bump_.ptr < bump_.end) {
-            write_bump_skip(bump_.ptr, static_cast<size_t>(bump_.end - bump_.ptr));
-        }
-        if (!keep_if_not_full) {
-            cur_block_->next = recyclable_blocks_;
-            recyclable_blocks_ = cur_block_;
-            ++recyclable_block_count_;
-            cur_block_ = nullptr;
-            bump_.ptr = bump_.end = cur_hole_start_ = nullptr;
-        }
-    } else {
-        cur_block_->cursor = bump_.ptr;
-        if (!keep_if_not_full) {
-            if (cur_block_->gen == BumpBlock::GEN_YOUNG) {
-                cur_block_->next = young_blocks_;
-                young_blocks_ = cur_block_;
-                ++young_block_count_;
-            } else {
-                cur_block_->next = old_blocks_;
-                old_blocks_ = cur_block_;
-                ++old_block_count_;
-            }
-            cur_block_ = nullptr;
-            bump_.ptr = bump_.end = cur_hole_start_ = nullptr;
-        }
-    }
-}
-
-uint8_t Heap::enter_young_alloc() noexcept {
-    uint8_t prev = alloc_gen_;
-    if (prev == BumpBlock::GEN_YOUNG) return prev;
-    alloc_gen_ = BumpBlock::GEN_YOUNG;
-    // Do NOT flush a partially-filled OLD cur_block_ (avoids block churn across frequent C++ subr calls!).
-    // If no active block is attached yet, pre-attach a free YOUNG block so JIT avoids an initial refill.
-    if (!cur_block_ && free_blocks_) {
-        BumpBlock* blk = free_blocks_;
-        free_blocks_ = blk->next;
-        --free_block_count_;
-        blk->next = nullptr;
-        blk->gen = BumpBlock::GEN_YOUNG;
-        blk->has_holes = 0;
-        blk->age = 0;
-        blk->live_objs = 0;
-        blk->live_bytes = 0;
-        blk->cursor = blk->data_start();
-        cur_block_ = blk;
-        cur_hole_start_ = bump_.ptr = blk->data_start();
-        bump_.end = blk->data_end();
-    }
-    return prev;
-}
-
-void Heap::leave_young_alloc(uint8_t prev_gen) noexcept {
-    if (prev_gen == BumpBlock::GEN_OLD) {
-        tenure_young_blocks();
-    }
-}
-
-void Heap::tenure_young_blocks() noexcept {
-    if (alloc_gen_ == BumpBlock::GEN_OLD && young_blocks_ == nullptr &&
-        (!cur_block_ || cur_block_->gen != BumpBlock::GEN_YOUNG)) {
-        return;
-    }
-    if (cur_block_ && cur_block_->gen == BumpBlock::GEN_YOUNG) {
-        // Flip in-place: zero copying and zero wasted space in current block!
-        cur_block_->gen = BumpBlock::GEN_OLD;
-    }
-    BumpBlock* blk = young_blocks_;
-    while (blk) {
-        BumpBlock* nxt = blk->next;
-        blk->gen = BumpBlock::GEN_OLD;
-        blk->next = old_blocks_;
-        old_blocks_ = blk;
-        ++old_block_count_;
-        blk = nxt;
-    }
-    young_blocks_ = nullptr;
-    young_block_count_ = 0;
-    for (Obj* o : remembered_set_) {
-        o->flags &= ~OBJ_FLAG_REMEMBERED;
-    }
-    remembered_set_.clear();
-    alloc_gen_ = BumpBlock::GEN_OLD;
-}
-
-void Heap::bump_refill_slow(size_t need_bytes, const JitGcFrame* jit_frame) noexcept {
-    // 1. Finish current hole or block
-    if (cur_block_) {
-        if (bump_.ptr && cur_hole_start_ && bump_.ptr > cur_hole_start_) {
-            size_t used = static_cast<size_t>(bump_.ptr - cur_hole_start_);
-            bump_bytes_since_gc_ += used;
-            total_bump_bytes_ += used;
-            cur_hole_start_ = bump_.ptr;
-        }
-        if (cur_block_->has_holes) {
-            if (bump_.ptr < bump_.end) {
-                write_bump_skip(bump_.ptr, static_cast<size_t>(bump_.end - bump_.ptr));
-            }
-            uint8_t* h_lo = nullptr;
-            uint8_t* h_hi = nullptr;
-            size_t want = std::max(need_bytes, BumpBlock::MIN_HOLE_SIZE);
-            if (find_next_hole(cur_block_, bump_.end, want, h_lo, h_hi)) {
-                cur_hole_start_ = bump_.ptr = h_lo;
-                bump_.end = h_hi;
-                return;
-            }
-            // No more usable holes in this block -> move to old_blocks_
-            cur_block_->has_holes = 0;
-            cur_block_->next = old_blocks_;
-            old_blocks_ = cur_block_;
-            ++old_block_count_;
-            cur_block_ = nullptr;
-            bump_.ptr = bump_.end = cur_hole_start_ = nullptr;
-        } else {
-            flush_cur_block(false);
-        }
-    }
-
-    // 2. YOUNG generation path (Bytecode fast loop & ARM64 JIT)
-    if (alloc_gen_ == BumpBlock::GEN_YOUNG) {
-        if (young_block_count_ >= YOUNG_BLOCK_LIMIT && gc_enabled_ && !in_gc_) {
-            collect_minor(jit_frame);
-            if (old_block_count_ >= major_block_threshold_) {
-                collect_major(jit_frame);
-            }
-        }
-        BumpBlock* blk = nullptr;
-        if (free_blocks_) {
-            blk = free_blocks_;
-            free_blocks_ = blk->next;
-            --free_block_count_;
-        } else {
-            blk = allocate_new_bump_block();
-        }
-        if (!blk) {
-            bump_.ptr = bump_.end = cur_hole_start_ = nullptr;
-            return;
-        }
-        blk->next = nullptr;
-        blk->gen = BumpBlock::GEN_YOUNG;
-        blk->has_holes = 0;
-        blk->age = 0;
-        blk->live_objs = 0;
-        blk->live_bytes = 0;
-        blk->cursor = blk->data_start();
-        cur_block_ = blk;
-        cur_hole_start_ = bump_.ptr = blk->data_start();
-        bump_.end = blk->data_end();
-        return;
-    }
-
-    // 3. OLD generation path (C++ runtime / CEK / SMOBs)
-    if (gc_enabled_ && !in_gc_ &&
-        (old_block_count_ >= major_block_threshold_ || alloc_since_gc_ >= gc_threshold_)) {
-        collect_major(jit_frame);
-    }
-
-    // Try recycling free holes from partially-full OLD blocks first (prevents fragmentation)
-    size_t want = std::max(need_bytes, BumpBlock::MIN_HOLE_SIZE);
-    while (recyclable_blocks_) {
-        BumpBlock* blk = recyclable_blocks_;
-        recyclable_blocks_ = blk->next;
-        --recyclable_block_count_;
-        blk->next = nullptr;
-        uint8_t* h_lo = nullptr;
-        uint8_t* h_hi = nullptr;
-        if (find_next_hole(blk, blk->data_start(), want, h_lo, h_hi)) {
-            blk->has_holes = 1;
-            cur_block_ = blk;
-            cur_hole_start_ = bump_.ptr = h_lo;
-            bump_.end = h_hi;
-            return;
-        }
-        blk->has_holes = 0;
-        blk->next = old_blocks_;
-        old_blocks_ = blk;
-        ++old_block_count_;
-    }
-
-    BumpBlock* blk = nullptr;
-    if (free_blocks_) {
-        blk = free_blocks_;
-        free_blocks_ = blk->next;
-        --free_block_count_;
-    } else {
-        blk = allocate_new_bump_block();
-    }
-    if (!blk) {
-        bump_.ptr = bump_.end = cur_hole_start_ = nullptr;
-        return;
-    }
-    blk->next = nullptr;
-    blk->gen = BumpBlock::GEN_OLD;
-    blk->has_holes = 0;
-    blk->live_objs = 0;
-    blk->live_bytes = 0;
-    blk->cursor = blk->data_start();
-    cur_block_ = blk;
-    cur_hole_start_ = bump_.ptr = blk->data_start();
-    bump_.end = blk->data_end();
-}
-
-__attribute__((noinline))
-PairObj* Heap::alloc_pair_slow(SCM a, SCM d) {
-    SCM roots[2] = {a, d};
-    GcRootSpan sp{roots, 2, nullptr};
-    push_root_span(&sp);
-    bump_refill_slow(sizeof(PairObj), nullptr);
-    pop_root_span();
-    uint8_t* p = bump_.ptr;
-    bump_.ptr = p + sizeof(PairObj);
-    auto* pair = reinterpret_cast<PairObj*>(p);
-    new (pair) PairObj(a, d);
-    pair->flags = OBJ_FLAG_BUMP;
-    return pair;
-}
-
-__attribute__((noinline))
-RealObj* Heap::alloc_real_slow(double v) {
-    bump_refill_slow(sizeof(RealObj), nullptr);
-    uint8_t* p = bump_.ptr;
-    bump_.ptr = p + sizeof(RealObj);
-    auto* real = reinterpret_cast<RealObj*>(p);
-    new (real) RealObj(v);
-    real->flags = OBJ_FLAG_BUMP;
-    return real;
-}
-
-__attribute__((noinline))
-ClosureObj* Heap::alloc_compact_closure_slow(SCM bc_scm, uint8_t arity_req, uint8_t nuv,
-                                             void* jit_code, bool jit_fast) {
-    size_t sz = ClosureObj::compact_size_for(nuv);
-    GcRootSpan sp{&bc_scm, 1, nullptr};
-    push_root_span(&sp);
-    bump_refill_slow(sz, nullptr);
-    pop_root_span();
-    uint8_t* p = bump_.ptr;
-    bump_.ptr = p + sz;
-    auto* cl = reinterpret_cast<ClosureObj*>(p);
-    cl->gc_next = reinterpret_cast<Obj*>(jit_code);
-    cl->tag = ObjTag::Closure;
-    cl->gc_mark = 0;
-    cl->flags = ClosureObj::make_compact_flags(arity_req, jit_fast);
-    cl->extra = ClosureObj::make_compact_extra(arity_req, nuv);
-    cl->bytecode = bc_scm;
-    if (jit_fast) {
-        if (cur_block_) cur_block_->has_jit_fast = 1;
-        any_jit_fast_closures_ = true;
-    }
-    return cl;
-}
-
-void Heap::jit_bump_refill(uint8_t* cur_ptr, const uint64_t* saved_regs, uint32_t live_mask,
-                           uintptr_t caller_fp, uintptr_t ext_fp) noexcept {
-    bump_.ptr = cur_ptr;
-    if (cur_block_) {
-        cur_block_->has_jit_fast = 1;
-        any_jit_fast_closures_ = true;
-    }
-    // Ultra-fast path: current block is a normal YOUNG block and we still have free young budget!
-    if (cur_block_ && !cur_block_->has_holes && cur_block_->gen == BumpBlock::GEN_YOUNG &&
-        alloc_gen_ == BumpBlock::GEN_YOUNG && young_block_count_ + 1 < YOUNG_BLOCK_LIMIT && free_blocks_) [[likely]] {
-        size_t used = static_cast<size_t>(cur_ptr - cur_hole_start_);
-        bump_bytes_since_gc_ += used;
-        total_bump_bytes_ += used;
-        cur_block_->cursor = cur_ptr;
-        cur_block_->next = young_blocks_;
-        young_blocks_ = cur_block_;
-        ++young_block_count_;
-        BumpBlock* blk = free_blocks_;
-        free_blocks_ = blk->next;
-        --free_block_count_;
-        blk->next = nullptr;
-        blk->gen = BumpBlock::GEN_YOUNG;
-        blk->has_holes = 0;
-        blk->age = 0;
-        blk->has_jit_fast = 0;
-        blk->live_objs = 0;
-        blk->live_bytes = 0;
-        blk->cursor = blk->data_start();
-        cur_block_ = blk;
-        cur_hole_start_ = bump_.ptr = blk->data_start();
-        bump_.end = blk->data_end();
-        return;
-    }
-    JitGcFrame jf{saved_regs, live_mask, caller_fp, ext_fp};
-    bump_refill_slow(96, &jf);
-}
-
-void Heap::invalidate_jit_closures() noexcept {
-    if (!any_jit_fast_closures_) return;
-    flush_cur_block(true);
-    auto scan_blk = [](BumpBlock* blk) noexcept {
-        if (!blk->has_jit_fast) return;
-        uint8_t* p = blk->data_start();
-        uint8_t* end = blk->cursor;
-        while (p < end) {
-            if (is_bump_skip(p)) {
-                size_t ssz = bump_skip_size(p);
-                if (ssz == 0) break;
-                p += ssz;
-            } else {
-                auto* o = reinterpret_cast<Obj*>(p);
-                if (o->tag == ObjTag::Closure && (o->flags & OBJ_FLAG_COMPACT_CLOSURE)) {
-                    o->flags &= ~OBJ_FLAG_JIT_FAST;
-                    o->gc_next = nullptr;
-                }
-                p += bump_obj_size(o);
-            }
-        }
-        blk->has_jit_fast = 0;
-    };
-    if (cur_block_) scan_blk(cur_block_);
-    for (BumpBlock* b = young_blocks_; b; b = b->next) scan_blk(b);
-    for (BumpBlock* b = old_blocks_; b; b = b->next) scan_blk(b);
-    for (BumpBlock* b = recyclable_blocks_; b; b = b->next) scan_blk(b);
-    any_jit_fast_closures_ = false;
-}
-
-void Heap::count_bump_live(size_t& pairs, size_t& closures, size_t& reals) noexcept {
-    flush_cur_block(true);
-    auto scan_blk = [&](BumpBlock* blk) noexcept {
-        uint8_t* p = blk->data_start();
-        uint8_t* end = blk->cursor;
-        while (p < end) {
-            if (is_bump_skip(p)) {
-                size_t ssz = bump_skip_size(p);
-                if (ssz == 0) break;
-                p += ssz;
-            } else {
-                auto* o = reinterpret_cast<Obj*>(p);
-                if (o->tag == ObjTag::Pair) ++pairs;
-                else if (o->tag == ObjTag::Closure) ++closures;
-                else if (o->tag == ObjTag::Real) ++reals;
-                p += bump_obj_size(o);
-            }
-        }
-    };
-    if (cur_block_) scan_blk(cur_block_);
-    for (BumpBlock* b = young_blocks_; b; b = b->next) scan_blk(b);
-    for (BumpBlock* b = old_blocks_; b; b = b->next) scan_blk(b);
-    for (BumpBlock* b = recyclable_blocks_; b; b = b->next) scan_blk(b);
-}
-
-void Heap::destroy_obj(Obj* cur) {
-    switch (cur->tag) {
-    case ObjTag::Pair: delete static_cast<PairObj*>(cur); break;
-    case ObjTag::Symbol: delete static_cast<SymbolObj*>(cur); break;
-    case ObjTag::Keyword: delete static_cast<KeywordObj*>(cur); break;
-    case ObjTag::String: delete static_cast<StringObj*>(cur); break;
-    case ObjTag::Vector: delete static_cast<VectorObj*>(cur); break;
-    case ObjTag::WeakVector: delete static_cast<WeakVectorObj*>(cur); break;
-    case ObjTag::Bignum: delete static_cast<BignumObj*>(cur); break;
-    case ObjTag::Fraction: delete static_cast<FractionObj*>(cur); break;
-    case ObjTag::Real: delete static_cast<RealObj*>(cur); break;
-    case ObjTag::Complex: delete static_cast<ComplexObj*>(cur); break;
-    case ObjTag::Subr: delete static_cast<SubrObj*>(cur); break;
-    case ObjTag::Closure: delete static_cast<ClosureObj*>(cur); break;
-    case ObjTag::Macro: delete static_cast<MacroObj*>(cur); break;
-    case ObjTag::Variable: delete static_cast<VariableObj*>(cur); break;
-    case ObjTag::Port: delete static_cast<PortObj*>(cur); break;
-    case ObjTag::Fluid: delete static_cast<FluidObj*>(cur); break;
-    case ObjTag::DynamicState: delete static_cast<DynamicStateObj*>(cur); break;
-    case ObjTag::HashTable: delete static_cast<HashTableObj*>(cur); break;
-    case ObjTag::Struct: delete static_cast<StructObj*>(cur); break;
-    case ObjTag::Continuation: delete static_cast<ContinuationObj*>(cur); break;
-    case ObjTag::ContFrame: delete static_cast<ContFrameObj*>(cur); break;
-    case ObjTag::DynWind: delete static_cast<DynWindObj*>(cur); break;
-    case ObjTag::Promise: delete static_cast<PromiseObj*>(cur); break;
-    case ObjTag::Values: delete static_cast<ValuesObj*>(cur); break;
-    case ObjTag::Hook: delete static_cast<HookObj*>(cur); break;
-    case ObjTag::Guardian: delete static_cast<GuardianObj*>(cur); break;
-    case ObjTag::Arbiter: delete static_cast<ArbiterObj*>(cur); break;
-    case ObjTag::RandomState: delete static_cast<RandomStateObj*>(cur); break;
-    case ObjTag::Regexp: delete static_cast<RegexpObj*>(cur); break;
-    case ObjTag::Dir: delete static_cast<DirObj*>(cur); break;
-    case ObjTag::UniformVector: delete static_cast<UniformVectorObj*>(cur); break;
-    case ObjTag::BitVector: delete static_cast<BitVectorObj*>(cur); break;
-    case ObjTag::Array: delete static_cast<ArrayObj*>(cur); break;
-    case ObjTag::CharSet: delete static_cast<CharSetObj*>(cur); break;
-    case ObjTag::ProcWithSetter: delete static_cast<ProcWithSetterObj*>(cur); break;
-    case ObjTag::EvalClosure: delete static_cast<EvalClosureObj*>(cur); break;
-    case ObjTag::Smob: delete static_cast<SmobObj*>(cur); break;
-    case ObjTag::Stack: delete static_cast<StackObj*>(cur); break;
-    case ObjTag::Frame: delete static_cast<FrameObj*>(cur); break;
-    case ObjTag::Environment: delete static_cast<EnvironmentObj*>(cur); break;
-    case ObjTag::Observer: delete static_cast<ObserverObj*>(cur); break;
-    case ObjTag::Mutex: delete static_cast<MutexObj*>(cur); break;
-    case ObjTag::CondVar: delete static_cast<CondVarObj*>(cur); break;
-    case ObjTag::Thread: delete static_cast<ThreadObj*>(cur); break;
-    case ObjTag::DynamicLib: delete static_cast<DynamicLibObj*>(cur); break;
-    case ObjTag::Async: delete static_cast<AsyncObj*>(cur); break;
-    case ObjTag::Box: delete static_cast<BoxObj*>(cur); break;
-    case ObjTag::Bytecode:
-        jit_forget_bytecode(static_cast<BytecodeObj*>(cur));
-        delete static_cast<BytecodeObj*>(cur);
-        break;
-    }
-}
-
-void Heap::shutdown(VM* owner) {
-    gc_enabled_ = false;
-    Obj* cur = head_;
-    head_ = nullptr;
-    while (cur) {
-        Obj* nxt = cur->gc_next;
-        if (cur->tag == ObjTag::Smob && owner != nullptr) {
-            auto* sm = static_cast<SmobObj*>(cur);
-            if (sm->smob_type < owner->smob_types_.size()) {
-                auto& info = owner->smob_types_[sm->smob_type];
-                if (info.free_fn) info.free_fn(SCM::from_obj(sm));
-            }
-        }
-        destroy_obj(cur);
-        cur = nxt;
-    }
-    free_all_bump_blocks();
-    weak_containers_.clear();
-    guardians_.clear();
-    ports_.clear();
-    non_slab_ptrs_.clear();
-    explicit_roots_.clear();
-    permanent_roots_.clear();
-    vm_marker = nullptr;
-    after_gc_callback = nullptr;
-}
-
-Heap::~Heap() {
-    Obj* cur = head_;
-    while (cur) {
-        Obj* nxt = cur->gc_next;
-        destroy_obj(cur);
-        cur = nxt;
-    }
-    head_ = nullptr;
-    free_all_bump_blocks();
-}
-
-void Heap::add_root(SCM* slot) {
-    explicit_roots_.push_back(slot);
-}
-
-void Heap::remove_root(SCM* slot) {
-    auto it = std::find(explicit_roots_.begin(), explicit_roots_.end(), slot);
-    if (it != explicit_roots_.end()) {
-        *it = explicit_roots_.back();
-        explicit_roots_.pop_back();
-    }
-}
-
-void Heap::add_permanent(SCM val) {
-    permanent_roots_.push_back(val);
-}
-
-void Heap::mark_scm(SCM x, std::vector<Obj*>& worklist) {
+void Heap::mark_scm(SCM x, std::vector<Obj*>& worklist) noexcept {
     if (!x.is_heap()) return;
     Obj* obj = x.to_obj();
     if (!obj || obj->gc_mark) return;
-    mark_obj_only(obj);
-    worklist.push_back(obj);
+    mark_obj_only(obj, live_bytes_, mark_epoch_);
+    try {
+        worklist.push_back(obj);
+    } catch (...) {
+        mark_overflow_ = true;
+    }
 }
 
-void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) {
-    switch (obj->tag) {
-    case ObjTag::Pair: {
-        auto* p = static_cast<PairObj*>(obj);
-        mark_scm(p->car, worklist);
-        mark_scm(p->cdr, worklist);
-        break;
-    }
-    case ObjTag::Symbol: {
-        auto* s = static_cast<SymbolObj*>(obj);
-        mark_scm(s->props, worklist);
-        mark_scm(s->fref, worklist);
-        mark_scm(s->pref, worklist);
-        mark_scm(s->keyword, worklist);
-        break;
-    }
-    case ObjTag::Keyword: {
-        auto* k = static_cast<KeywordObj*>(obj);
-        mark_scm(k->symbol, worklist);
-        break;
-    }
-    case ObjTag::String:
-    case ObjTag::Bignum:
-    case ObjTag::Real:
-    case ObjTag::Complex:
-    case ObjTag::RandomState:
-    case ObjTag::Regexp:
-    case ObjTag::Dir:
-    case ObjTag::UniformVector:
-    case ObjTag::BitVector:
-    case ObjTag::CharSet:
-    case ObjTag::CondVar:
-    case ObjTag::DynamicLib:
-        break;
-    case ObjTag::Vector: {
-        auto* v = static_cast<VectorObj*>(obj);
-        for (SCM e : v->elts) mark_scm(e, worklist);
-        break;
-    }
-    case ObjTag::WeakVector: {
-        // Weak vector elements and weak alist bucket spines/entries are handled in
-        // process_guardians() and clear_weak_refs() AFTER strong tracing finishes, so:
-        // 1. Externally-held handles (hash-get-handle) are traced strongly without
-        //    being shadowed by premature mark_obj_only().
-        // 2. Dead bucket spine/entry pairs are reclaimed on the same GC cycle.
-        break;
-    }
-    case ObjTag::Fraction: {
-        auto* f = static_cast<FractionObj*>(obj);
-        mark_scm(f->num, worklist);
-        mark_scm(f->den, worklist);
-        break;
-    }
-    case ObjTag::Subr: {
-        auto* s = static_cast<SubrObj*>(obj);
-        mark_scm(s->generic, worklist);
-        mark_scm(s->props, worklist);
-        break;
-    }
-    case ObjTag::Closure: {
-        auto* c = static_cast<ClosureObj*>(obj);
-        if (c->is_compact()) {
-            mark_scm(c->bytecode, worklist);
-            uint8_t nuv = c->compact_upval_cnt();
-            for (uint8_t i = 0; i < nuv; ++i) {
-                mark_scm(c->inline_upvals[i], worklist);
-            }
-            break;
-        }
-        mark_scm(c->formals, worklist);
-        mark_scm(c->body, worklist);
-        mark_scm(c->source_body, worklist);
-        mark_scm(c->env, worklist);
-        mark_scm(c->props, worklist);
-        mark_scm(c->bytecode, worklist);
-        mark_scm(c->upvals, worklist);
-        for (uint8_t i = 0; i < c->inline_upval_cnt; ++i) {
-            mark_scm(c->inline_upvals[i], worklist);
-        }
-        break;
-    }
-    case ObjTag::Box: {
-        auto* b = static_cast<BoxObj*>(obj);
-        mark_scm(b->val, worklist);
-        break;
-    }
-    case ObjTag::Bytecode: {
-        auto* bc = static_cast<BytecodeObj*>(obj);
-        mark_scm(bc->eval_closure, worklist);
-        mark_scm(bc->cached_env, worklist);
-        mark_scm(bc->source_formals, worklist);
-        mark_scm(bc->source_body, worklist);
-        for (SCM v : bc->consts) mark_scm(v, worklist);
-        for (SCM v : bc->globals) mark_scm(v, worklist);
-        for (SCM v : bc->global_syms) mark_scm(v, worklist);
-        for (SCM v : bc->upval_syms) mark_scm(v, worklist);
-        for (SCM v : bc->upval_known_bc) mark_scm(v, worklist);
-        break;
-    }
-    case ObjTag::Macro: {
-        auto* m = static_cast<MacroObj*>(obj);
-        mark_scm(m->transformer, worklist);
-        mark_scm(m->name, worklist);
-        break;
-    }
-    case ObjTag::Variable: {
-        auto* v = static_cast<VariableObj*>(obj);
-        mark_scm(v->value, worklist);
-        break;
-    }
-    case ObjTag::Port: {
-        auto* p = static_cast<PortObj*>(obj);
-        mark_scm(p->soft_vec, worklist);
-        mark_scm(p->filename_scm, worklist);
-        break;
-    }
-    case ObjTag::Fluid: {
-        auto* f = static_cast<FluidObj*>(obj);
-        mark_scm(f->default_val, worklist);
-        break;
-    }
-    case ObjTag::DynamicState: {
-        auto* ds = static_cast<DynamicStateObj*>(obj);
-        for (SCM v : ds->values) mark_scm(v, worklist);
-        break;
-    }
-    case ObjTag::HashTable: {
-        auto* ht = static_cast<HashTableObj*>(obj);
-        if (ht->weak == WeakKind::None) {
-            for (SCM b : ht->buckets) mark_scm(b, worklist);
-        }
-        // Weak hash table bucket spines/entries are handled in process_guardians()
-        // and clear_weak_refs() after strong tracing finishes.
-        break;
-    }
-    case ObjTag::Struct: {
-        auto* st = static_cast<StructObj*>(obj);
-        mark_scm(st->vtable, worklist);
-        mark_scm(st->entity_proc, worklist);
-        mark_scm(st->entity_setter, worklist);
-        mark_scm(st->gf_cache_tag, worklist);
-        mark_scm(st->gf_cache_cls0, worklist);
-        mark_scm(st->gf_cache_cls1, worklist);
-        mark_scm(st->gf_cache_clo, worklist);
-        // Trace pointer ('p') and self ('s') slots according to layout
-        if (is_struct(st->vtable)) {
-            auto* vt = as_obj<StructObj>(st->vtable);
-            if (!vt->slots.empty()) {
-                SCM layout = SCM(vt->slots[VTABLE_INDEX_LAYOUT]);
-                if (is_symbol(layout)) {
-                    const std::string& desc = as_obj<SymbolObj>(layout)->name;
-                    size_t nfields = desc.size() / 2;
-                    for (size_t i = 0; i < st->slots.size(); ++i) {
-                        char ftype = 'p';
-                        if (st->has_tail && i == st->tail_start) {
-                            continue; // tail length word is raw integer
-                        }
-                        size_t fi = i;
-                        if (st->has_tail && i > st->tail_start) {
-                            fi = nfields - 1;
-                        }
-                        if (fi * 2 < desc.size()) {
-                            ftype = desc[fi * 2];
-                        }
-                        if (ftype == 'p' || ftype == 's') {
-                            mark_scm(SCM(st->slots[i]), worklist);
+void Heap::trace_obj(Obj* obj, std::vector<Obj*>& worklist) noexcept {
+    for_each_ref<RefVisitMode::MajorStrong>(*this, obj, [&](SCM s) { mark_scm(s, worklist); });
+}
+
+void Heap::drain_worklist(std::vector<Obj*>& worklist) noexcept {
+    while (true) {
+        while (!worklist.empty()) {
+            Obj* obj = worklist.back();
+            worklist.pop_back();
+            // Fast inline cdr-chaining for PairObj (~85% of live heap objects): zero worklist push/pop on spine!
+            while (obj->tag == ObjTag::Pair) {
+                auto* p = static_cast<PairObj*>(obj);
+                SCM a = p->car;
+                SCM d = p->cdr;
+                if (a.is_heap()) {
+                    Obj* ao = a.to_obj();
+                    if (ao && !ao->gc_mark) {
+                        mark_obj_only(ao, live_bytes_, mark_epoch_);
+                        try {
+                            worklist.push_back(ao);
+                        } catch (...) {
+                            mark_overflow_ = true;
                         }
                     }
                 }
+                if (!d.is_heap()) goto next_item;
+                Obj* dobj = d.to_obj();
+                if (!dobj || dobj->gc_mark) goto next_item;
+                mark_obj_only(dobj, live_bytes_, mark_epoch_);
+                obj = dobj;
             }
+            trace_obj(obj, worklist);
+        next_item:;
         }
-        break;
-    }
-    case ObjTag::Continuation: {
-        auto* k = static_cast<ContinuationObj*>(obj);
-        mark_scm(k->cont_frame, worklist);
-        mark_scm(k->dynwind_chain, worklist);
-        mark_scm(k->stack_id, worklist);
-        const SCM* sp = k->snap_stack_data();
-        size_t sn = k->snap_stack_size();
-        for (size_t i = 0; i < sn; ++i) mark_scm(sp[i], worklist);
-        const VmFrameSnap* fp = k->snap_frames_data();
-        size_t fn = k->snap_frames_size();
-        for (size_t i = 0; i < fn; ++i) {
-            mark_scm(fp[i].closure, worklist);
-            mark_scm(fp[i].bytecode, worklist);
-        }
-        break;
-    }
-    case ObjTag::ContFrame: {
-        auto* cf = static_cast<ContFrameObj*>(obj);
-        mark_scm(cf->next, worklist);
-        mark_scm(cf->expr, worklist);
-        mark_scm(cf->env, worklist);
-        mark_scm(cf->aux, worklist);
-        mark_scm(cf->aux2, worklist);
-        mark_scm(cf->aux3, worklist);
-        for (SCM v : cf->vals) mark_scm(v, worklist);
-        break;
-    }
-    case ObjTag::DynWind: {
-        auto* dw = static_cast<DynWindObj*>(obj);
-        mark_scm(dw->a, worklist);
-        mark_scm(dw->b, worklist);
-        mark_scm(dw->c, worklist);
-        mark_scm(dw->d, worklist);
-        mark_scm(dw->parent, worklist);
-        break;
-    }
-    case ObjTag::Promise: {
-        auto* pr = static_cast<PromiseObj*>(obj);
-        mark_scm(pr->expr_or_val, worklist);
-        mark_scm(pr->env, worklist);
-        break;
-    }
-    case ObjTag::Values: {
-        auto* vl = static_cast<ValuesObj*>(obj);
-        mark_scm(vl->values, worklist);
-        break;
-    }
-    case ObjTag::Hook: {
-        auto* hk = static_cast<HookObj*>(obj);
-        mark_scm(hk->procs, worklist);
-        break;
-    }
-    case ObjTag::Guardian: {
-        auto* g = static_cast<GuardianObj*>(obj);
-        // Only zombies are strongly marked; live entries are checked in process_guardians()
-        for (SCM z : g->zombies) mark_scm(z, worklist);
-        break;
-    }
-    case ObjTag::Arbiter: {
-        auto* a = static_cast<ArbiterObj*>(obj);
-        mark_scm(a->name, worklist);
-        break;
-    }
-    case ObjTag::Array: {
-        auto* ar = static_cast<ArrayObj*>(obj);
-        mark_scm(ar->base_vec, worklist);
-        break;
-    }
-    case ObjTag::ProcWithSetter: {
-        auto* ps = static_cast<ProcWithSetterObj*>(obj);
-        mark_scm(ps->getter, worklist);
-        mark_scm(ps->setter, worklist);
-        break;
-    }
-    case ObjTag::EvalClosure: {
-        auto* ec = static_cast<EvalClosureObj*>(obj);
-        mark_scm(ec->module, worklist);
-        break;
-    }
-    case ObjTag::Smob: {
-        auto* sm = static_cast<SmobObj*>(obj);
-        auto& info = vm().smob_info(sm->smob_type);
-        if (info.mark) {
-            std::function<void(SCM)> cb = [&](SCM s) { mark_scm(s, worklist); };
-            info.mark(SCM::from_obj(sm), cb);
-        }
-        break;
-    }
-    case ObjTag::Stack: {
-        auto* st = static_cast<StackObj*>(obj);
-        mark_scm(st->id, worklist);
-        for (SCM f : st->frames) mark_scm(f, worklist);
-        break;
-    }
-    case ObjTag::Frame: {
-        auto* fr = static_cast<FrameObj*>(obj);
-        mark_scm(fr->proc, worklist);
-        mark_scm(fr->args, worklist);
-        mark_scm(fr->source, worklist);
-        mark_scm(fr->next, worklist);
-        mark_scm(fr->prev, worklist);
-        break;
-    }
-    case ObjTag::Environment: {
-        auto* en = static_cast<EnvironmentObj*>(obj);
-        mark_scm(en->table, worklist);
-        mark_scm(en->local, worklist);
-        mark_scm(en->imported, worklist);
-        mark_scm(en->child_obs_1, worklist);
-        mark_scm(en->child_obs_2, worklist);
-        for (SCM o : en->strong_observers) mark_scm(o, worklist);
-        // weak_observers are NOT marked here; dead tokens are pruned in clear_weak_refs()
-        break;
-    }
-    case ObjTag::Observer: {
-        auto* obs = static_cast<ObserverObj*>(obj);
-        mark_scm(obs->env, worklist);
-        mark_scm(obs->proc, worklist);
-        break;
-    }
-    case ObjTag::Mutex: {
-        auto* m = static_cast<MutexObj*>(obj);
-        mark_scm(m->owner, worklist);
-        break;
-    }
-    case ObjTag::Thread: {
-        auto* t = static_cast<ThreadObj*>(obj);
-        mark_scm(t->result, worklist);
-        break;
-    }
-    case ObjTag::Async: {
-        auto* a = static_cast<AsyncObj*>(obj);
-        mark_scm(a->thunk, worklist);
-        break;
-    }
-    }
-}
-
-void Heap::drain_worklist(std::vector<Obj*>& worklist) {
-    while (!worklist.empty()) {
-        Obj* obj = worklist.back();
-        worklist.pop_back();
-        // Fast inline cdr-chaining for PairObj (~85% of live heap objects): zero worklist push/pop on spine!
-        while (obj->tag == ObjTag::Pair) {
-            auto* p = static_cast<PairObj*>(obj);
-            SCM a = p->car;
-            SCM d = p->cdr;
-            if (a.is_heap()) {
-                Obj* ao = a.to_obj();
-                if (ao && !ao->gc_mark) {
-                    mark_obj_only(ao);
-                    worklist.push_back(ao);
+        if (!mark_overflow_) break;
+        // Classic Boehm/JVM mark-stack overflow rescan: zero-alloc sweep over all marked heap objects!
+        mark_overflow_ = false;
+        auto rescan_bump = [&](BumpBlock* blist) noexcept {
+            for (BumpBlock* b = blist; b; b = b->next) {
+                uint8_t* p = b->data_start();
+                uint8_t* end = b->cursor;
+                while (p < end) {
+                    if (is_bump_skip(p)) {
+                        size_t ssz = bump_skip_size(p);
+                        if (ssz == 0) break;
+                        p += ssz;
+                    } else {
+                        auto* o = reinterpret_cast<Obj*>(p);
+                        if (o->gc_mark) trace_obj(o, worklist);
+                        p += bump_obj_size(o);
+                    }
                 }
             }
-            if (!d.is_heap()) goto next_item;
-            Obj* dobj = d.to_obj();
-            if (!dobj || dobj->gc_mark) goto next_item;
-            mark_obj_only(dobj);
-            obj = dobj;
+        };
+        rescan_bump(young_blocks_);
+        rescan_bump(old_blocks_);
+        rescan_bump(recyclable_blocks_);
+        auto rescan_obj = [&](Obj* o) noexcept {
+            if (o->gc_mark) trace_obj(o, worklist);
+        };
+        closure_pool_.for_each_live(rescan_obj);
+        var_pool_.for_each_live(rescan_obj);
+        frac_pool_.for_each_live(rescan_obj);
+        bignum_pool_.for_each_live(rescan_obj);
+        eval_closure_pool_.for_each_live(rescan_obj);
+        dynwind_pool_.for_each_live(rescan_obj);
+        continuation_pool_.for_each_live(rescan_obj);
+        string_pool_.for_each_live(rescan_obj);
+        symbol_pool_.for_each_live(rescan_obj);
+        struct_pool_.for_each_live(rescan_obj);
+        vector_pool_.for_each_live(rescan_obj);
+        hashtable_pool_.for_each_live(rescan_obj);
+        for (Obj* cur = head_; cur; cur = cur->gc_next) {
+            if (cur->gc_mark) trace_obj(cur, worklist);
         }
-        trace_obj(obj, worklist);
-    next_item:;
     }
 }
 
@@ -981,7 +236,7 @@ static bool is_alive(SCM x) noexcept {
     return x.to_obj()->gc_mark != 0;
 }
 
-void Heap::process_guardians(std::vector<Obj*>& worklist) {
+void Heap::process_guardians(std::vector<Obj*>& worklist) noexcept {
     // Unified fixed-point over weak_containers_ (ephemerons) AND guardians_.
     // Must iterate together until quiescence:
     // - A guardian resurrecting a key (or weak table) must mark its weak-table value & spine (no UAF).
@@ -993,6 +248,8 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
             if (wk == WeakKind::KeyAlist) {
                 for (SCM b : buckets) {
                     SCM p = b;
+                    SCM slow = b;
+                    bool step_slow = false;
                     while (is_pair(p)) {
                         SCM entry = car(p);
                         if (is_pair(entry) && is_alive(car(entry)) && !is_alive(cdr(entry))) {
@@ -1000,11 +257,18 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
                             changed = true;
                         }
                         p = cdr(p);
+                        if (step_slow) {
+                            slow = cdr(slow);
+                            if (p == slow) break;
+                        }
+                        step_slow = !step_slow;
                     }
                 }
             } else if (wk == WeakKind::ValueAlist) {
                 for (SCM b : buckets) {
                     SCM p = b;
+                    SCM slow = b;
+                    bool step_slow = false;
                     while (is_pair(p)) {
                         SCM entry = car(p);
                         if (is_pair(entry) && is_alive(cdr(entry)) && !is_alive(car(entry))) {
@@ -1012,6 +276,11 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
                             changed = true;
                         }
                         p = cdr(p);
+                        if (step_slow) {
+                            slow = cdr(slow);
+                            if (p == slow) break;
+                        }
+                        step_slow = !step_slow;
                     }
                 }
             }
@@ -1019,6 +288,8 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
         auto mark_surviving_weak_buckets = [&](std::vector<SCM>& buckets, WeakKind wk, bool& changed) {
             for (SCM b : buckets) {
                 SCM p = b;
+                SCM slow = b;
+                bool step_slow = false;
                 while (is_pair(p)) {
                     auto* node = as_obj<PairObj>(p);
                     SCM entry = node->car;
@@ -1030,15 +301,20 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
                         else if (wk == WeakKind::ValueAlist && !va) keep = false;
                         else if (wk == WeakKind::DoublyWeakAlist && (!ka || !va)) keep = false;
                         if (keep) {
-                            if (!node->gc_mark) { mark_obj_only(node); changed = true; }
+                            if (!node->gc_mark) { mark_obj_only(node, live_bytes_, mark_epoch_); changed = true; }
                             auto* ep = as_obj<PairObj>(entry);
-                            if (!ep->gc_mark) { mark_obj_only(ep); changed = true; }
+                            if (!ep->gc_mark) { mark_obj_only(ep, live_bytes_, mark_epoch_); changed = true; }
                         }
                     } else {
-                        if (!node->gc_mark) { mark_obj_only(node); changed = true; }
+                        if (!node->gc_mark) { mark_obj_only(node, live_bytes_, mark_epoch_); changed = true; }
                         if (!is_alive(entry)) { mark_scm(entry, worklist); changed = true; }
                     }
                     p = node->cdr;
+                    if (step_slow) {
+                        slow = cdr(slow);
+                        if (p == slow) { p = SCM_EOL; break; }
+                    }
+                    step_slow = !step_slow;
                 }
                 // Preserve non-pair slot values and improper-list tails!
                 if (!p.is_null() && !is_alive(p)) {
@@ -1049,15 +325,14 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
         };
 
         auto mark_src_pos_filenames = [&](bool& changed) {
-            auto& spm = vm().src_pos_map;
+            auto& spm = owner_vm().src_pos_map;
             if (spm.empty()) return;
             bool local = false;
             for (const auto& kv : spm) {
                 if (kv.first->gc_mark && kv.second.filename.is_heap()) {
                     Obj* fo = kv.second.filename.to_obj();
                     if (fo && !fo->gc_mark) {
-                        mark_obj_only(fo);
-                        worklist.push_back(fo);
+                        mark_scm(kv.second.filename, worklist);
                         local = true;
                     }
                 }
@@ -1080,10 +355,10 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
                         if (!cur->gc_mark) continue;
                         if (cur->tag == ObjTag::HashTable) {
                             auto* ht = static_cast<HashTableObj*>(cur);
-                            process_weak_buckets(ht->buckets, ht->weak, eph_changed);
+                            process_weak_buckets(ht->buckets.gc_raw_vec(), ht->weak, eph_changed);
                         } else if (cur->tag == ObjTag::WeakVector) {
                             auto* wv = static_cast<WeakVectorObj*>(cur);
-                            if (wv->kind != WeakKind::Vector) process_weak_buckets(wv->elts, wv->kind, eph_changed);
+                            if (wv->kind != WeakKind::Vector) process_weak_buckets(wv->elts.gc_raw_vec(), wv->kind, eph_changed);
                         }
                     }
                     if (eph_changed) {
@@ -1097,136 +372,520 @@ void Heap::process_guardians(std::vector<Obj*>& worklist) {
                     if (!cur->gc_mark) continue;
                     if (cur->tag == ObjTag::HashTable) {
                         auto* ht = static_cast<HashTableObj*>(cur);
-                        if (ht->weak != WeakKind::None) mark_surviving_weak_buckets(ht->buckets, ht->weak, spine_changed);
+                        if (ht->weak != WeakKind::None) mark_surviving_weak_buckets(ht->buckets.gc_raw_vec(), ht->weak, spine_changed);
                     } else if (cur->tag == ObjTag::WeakVector) {
                         auto* wv = static_cast<WeakVectorObj*>(cur);
-                        if (wv->kind != WeakKind::Vector) mark_surviving_weak_buckets(wv->elts, wv->kind, spine_changed);
+                        if (wv->kind != WeakKind::Vector) mark_surviving_weak_buckets(wv->elts.gc_raw_vec(), wv->kind, spine_changed);
                     }
                 }
                 if (spine_changed) {
                     outer_changed = true;
-                    if (!worklist.empty()) drain_worklist(worklist);
+                    if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
                 }
             }
 
             // 2. Process all currently live guardians
             if (!guardians_.empty()) {
-                std::vector<SCM> new_zombies;
+                // 2a. Greedy guardians first: zero-allocation in-place compaction on g->live!
+                bool greedy_changed = false;
+                bool has_non_greedy = false;
                 for (GuardianObj* g : guardians_) {
                     if (!g->gc_mark || g->destroyed) continue;
-                    std::vector<SCM> still_live;
-                    still_live.reserve(g->live.size());
-                    for (SCM item : g->live) {
+                    if (!g->greedy) {
+                        if (!g->live.empty()) has_non_greedy = true;
+                        continue;
+                    }
+                    auto& raw_live = g->live.gc_raw_vec();
+                    size_t write_idx = 0;
+                    for (size_t i = 0; i < raw_live.size(); ++i) {
+                        SCM item = raw_live[i];
                         if (!is_alive(item)) {
-                            g->zombies.push_back(item);
-                            new_zombies.push_back(item);
+                            try {
+                                g->push_zombie(item);
+                            } catch (...) {
+                                // OOM pushing zombie: keep item in g->live; phase 2 marks all unmarked items.
+                                raw_live[write_idx++] = item;
+                            }
+                            greedy_changed = true;
                         } else {
-                            still_live.push_back(item);
+                            raw_live[write_idx++] = item;
                         }
                     }
-                    g->live.swap(still_live);
+                    g->live.shrink_to(write_idx);
                 }
-                if (!new_zombies.empty()) {
-                    outer_changed = true;
-                    for (SCM z : new_zombies) {
-                        mark_scm(z, worklist);
+                if (greedy_changed) {
+                    // Two-phase wave marking: mark newly zombified items AFTER all guardians in this
+                    // wave observed pre-wave liveness (fixes multi-registration / multi-guardian same-wave!).
+                    for (GuardianObj* g : guardians_) {
+                        if (!g->gc_mark || g->destroyed || !g->greedy) continue;
+                        for (SCM z : g->zombies()) {
+                            if (!is_alive(z)) mark_scm(z, worklist);
+                        }
+                        for (SCM item : g->live.gc_raw_vec()) {
+                            if (!is_alive(item)) mark_scm(item, worklist);
+                        }
                     }
-                    drain_worklist(worklist);
+                    outer_changed = true;
+                    if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
+                }
+
+                // 2b. Non-greedy guardians: do not collect an unmarked item Y if it is
+                //     transitively reachable (via strong refs) from another DISTINCT unmarked
+                //     object X != Y in any live non-greedy guardian's live list.
+                //     Track up to 2 distinct root sources per visited node (O(V+E) total) so a
+                //     self-referential object (e.g., a recursive closure via its module) never
+                //     shields itself!
+                if (has_non_greedy) {
+                    try {
+                        std::unordered_set<Obj*> root_set;
+                        std::vector<Obj*> roots;
+                        for (GuardianObj* g : guardians_) {
+                            if (!g->gc_mark || g->destroyed || g->greedy) continue;
+                            for (SCM item : g->live) {
+                                if (!is_alive(item) && item.is_heap()) {
+                                    Obj* o = item.to_obj();
+                                    if (o && root_set.insert(o).second) {
+                                        roots.push_back(o);
+                                    }
+                                }
+                            }
+                        }
+                        // Build ephemeron adjacency from live weak KeyAlist/ValueAlist tables so
+                        // non-greedy shielding respects ephemeron reachability (e.g. object-properties).
+                        std::unordered_map<Obj*, std::vector<Obj*>> eph_edges;
+                        if (roots.size() > 1) {
+                            auto add_eph_buckets = [&](const std::vector<SCM>& bkts, WeakKind kind) {
+                                if (kind != WeakKind::KeyAlist && kind != WeakKind::ValueAlist) return;
+                                for (SCM bucket : bkts) {
+                                    SCM p = bucket, slow = bucket;
+                                    bool step = false;
+                                    while (is_pair(p)) {
+                                        SCM entry = car(p);
+                                        if (is_pair(entry)) {
+                                            SCM k = car(entry), val = cdr(entry);
+                                            if (kind == WeakKind::KeyAlist && k.is_heap() && val.is_heap() &&
+                                                !is_alive(k) && !is_alive(val)) {
+                                                eph_edges[k.to_obj()].push_back(val.to_obj());
+                                            } else if (kind == WeakKind::ValueAlist && val.is_heap() && k.is_heap() &&
+                                                       !is_alive(val) && !is_alive(k)) {
+                                                eph_edges[val.to_obj()].push_back(k.to_obj());
+                                            }
+                                        }
+                                        p = cdr(p);
+                                        if (step) slow = cdr(slow);
+                                        step = !step;
+                                        if (p == slow) break;
+                                    }
+                                }
+                            };
+                            for (Obj* wc : weak_containers_) {
+                                if (!wc->gc_mark) continue;
+                                if (wc->tag == ObjTag::HashTable) {
+                                    auto* ht = static_cast<HashTableObj*>(wc);
+                                    add_eph_buckets(ht->buckets.gc_raw_vec(), ht->weak);
+                                } else if (wc->tag == ObjTag::WeakVector) {
+                                    auto* wv = static_cast<WeakVectorObj*>(wc);
+                                    add_eph_buckets(wv->elts.gc_raw_vec(), wv->kind);
+                                }
+                            }
+                        }
+                        // Map node -> first root that reached it, or nullptr if reached by 2+ distinct roots.
+                        std::unordered_map<Obj*, Obj*> reached_by;
+                        if (roots.size() > 1) {
+                            std::vector<std::pair<Obj*, Obj*>> bfs;
+                            auto push_child = [&](Obj* co, Obj* src) {
+                                if (!co || co->gc_mark) return;
+                                auto it = reached_by.find(co);
+                                if (it == reached_by.end()) {
+                                    reached_by.emplace(co, src);
+                                    bfs.emplace_back(co, src);
+                                } else if (it->second != nullptr && it->second != src) {
+                                    it->second = nullptr; // reached by >= 2 distinct roots
+                                    bfs.emplace_back(co, nullptr);
+                                }
+                            };
+                            auto visit_node = [&](Obj* node, Obj* src) {
+                                for_each_ref<RefVisitMode::MajorStrong>(*this, node, [&](SCM child) {
+                                    if (child.is_heap()) push_child(child.to_obj(), src);
+                                });
+                                auto eit = eph_edges.find(node);
+                                if (eit != eph_edges.end()) {
+                                    for (Obj* co : eit->second) push_child(co, src);
+                                }
+                            };
+                            for (Obj* r : roots) visit_node(r, r);
+                            while (!bfs.empty()) {
+                                auto [cur, src] = bfs.back();
+                                bfs.pop_back();
+                                visit_node(cur, src);
+                            }
+                        }
+                        auto is_shielded = [&](Obj* o) noexcept -> bool {
+                            auto it = reached_by.find(o);
+                            return it != reached_by.end() && it->second != o;
+                        };
+                        bool ng_changed = false;
+                        bool ng_oom = false;
+                        for (GuardianObj* g : guardians_) {
+                            if (!g->gc_mark || g->destroyed || g->greedy) continue;
+                            auto& raw_live = g->live.gc_raw_vec();
+                            size_t write_idx = 0;
+                            for (size_t i = 0; i < raw_live.size(); ++i) {
+                                SCM item = raw_live[i];
+                                if (!is_alive(item) &&
+                                    (!item.is_heap() || !is_shielded(item.to_obj()))) {
+                                    try {
+                                        g->push_zombie(item);
+                                    } catch (...) {
+                                        raw_live[write_idx++] = item;
+                                        ng_oom = true;
+                                    }
+                                    ng_changed = true;
+                                } else {
+                                    raw_live[write_idx++] = item;
+                                }
+                            }
+                            g->live.shrink_to(write_idx);
+                        }
+                        if (ng_changed) {
+                            for (GuardianObj* g : guardians_) {
+                                if (!g->gc_mark || g->destroyed || g->greedy) continue;
+                                for (SCM z : g->zombies()) {
+                                    if (!is_alive(z)) mark_scm(z, worklist);
+                                }
+                                if (ng_oom) {
+                                    for (SCM item : g->live.gc_raw_vec()) {
+                                        if (!is_alive(item) && (!item.is_heap() || !is_shielded(item.to_obj()))) {
+                                            mark_scm(item, worklist);
+                                        }
+                                    }
+                                }
+                            }
+                            outer_changed = true;
+                            if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
+                        } else if (!roots.empty()) {
+                            // All remaining unmarked non-greedy guarded items shield one another in
+                            // closed reference cycle(s) (or are dominated by a cycle). Build the root
+                            // reachability graph and pick a cycle-breaker strictly from a source SCC
+                            // (in-degree 0 from other unmarked roots) so dominated leaves are never
+                            // zombified ahead of the cycle that references them!
+                            Obj* breaker = roots.front();
+                            if (roots.size() > 1) {
+                                const size_t nr = roots.size();
+                                std::unordered_map<Obj*, size_t> root_idx;
+                                root_idx.reserve(nr * 2);
+                                for (size_t i = 0; i < nr; ++i) root_idx.emplace(roots[i], i);
+                                std::vector<std::vector<size_t>> adj(nr);
+                                for (size_t i = 0; i < nr; ++i) {
+                                    std::unordered_set<Obj*> seen;
+                                    std::vector<Obj*> st;
+                                    auto push_n = [&](Obj* co) {
+                                        if (!co || co->gc_mark) return;
+                                        if (seen.insert(co).second) st.push_back(co);
+                                    };
+                                    auto expand_n = [&](Obj* node) {
+                                        for_each_ref<RefVisitMode::MajorStrong>(*this, node, [&](SCM ch) {
+                                            if (ch.is_heap()) push_n(ch.to_obj());
+                                        });
+                                        auto eit = eph_edges.find(node);
+                                        if (eit != eph_edges.end()) {
+                                            for (Obj* co : eit->second) push_n(co);
+                                        }
+                                    };
+                                    expand_n(roots[i]);
+                                    while (!st.empty()) {
+                                        Obj* cur = st.back();
+                                        st.pop_back();
+                                        auto rit = root_idx.find(cur);
+                                        if (rit != root_idx.end() && rit->second != i) {
+                                            adj[i].push_back(rit->second);
+                                        }
+                                        expand_n(cur);
+                                    }
+                                }
+                                // Kosaraju's SCC to identify a source SCC (zero incoming edges from other SCCs)
+                                std::vector<uint8_t> vis(nr, 0);
+                                std::vector<size_t> order;
+                                order.reserve(nr);
+                                std::vector<std::pair<size_t, size_t>> dfs;
+                                for (size_t i = 0; i < nr; ++i) {
+                                    if (vis[i]) continue;
+                                    vis[i] = 1;
+                                    dfs.emplace_back(i, 0);
+                                    while (!dfs.empty()) {
+                                        auto& top = dfs.back();
+                                        if (top.second < adj[top.first].size()) {
+                                            size_t nxt = adj[top.first][top.second++];
+                                            if (!vis[nxt]) { vis[nxt] = 1; dfs.emplace_back(nxt, 0); }
+                                        } else {
+                                            order.push_back(top.first);
+                                            dfs.pop_back();
+                                        }
+                                    }
+                                }
+                                // In Kosaraju, the last node finished in the forward DFS belongs to a source SCC!
+                                if (!order.empty()) {
+                                    breaker = roots[order.back()];
+                                }
+                            }
+                            bool brk_changed = false;
+                            for (GuardianObj* g : guardians_) {
+                                if (!g->gc_mark || g->destroyed || g->greedy) continue;
+                                auto& raw_live = g->live.gc_raw_vec();
+                                size_t write_idx = 0;
+                                for (size_t i = 0; i < raw_live.size(); ++i) {
+                                    SCM item = raw_live[i];
+                                    if (!is_alive(item) && item.is_heap() && item.to_obj() == breaker) {
+                                        try {
+                                            g->push_zombie(item);
+                                        } catch (...) {
+                                            raw_live[write_idx++] = item;
+                                        }
+                                        brk_changed = true;
+                                    } else {
+                                        raw_live[write_idx++] = item;
+                                    }
+                                }
+                                g->live.shrink_to(write_idx);
+                            }
+                            if (brk_changed) {
+                                mark_scm(SCM::from_obj(breaker), worklist);
+                                outer_changed = true;
+                                if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
+                            }
+                        }
+                    } catch (...) {
+                        // OOM fallback: two-phase wave rescue of all remaining unmarked non-greedy items
+                        for (GuardianObj* g : guardians_) {
+                            if (!g->gc_mark || g->destroyed || g->greedy) continue;
+                            size_t write_idx = 0;
+                            for (size_t i = 0; i < g->live.size(); ++i) {
+                                SCM item = g->live[i];
+                                if (!is_alive(item)) {
+                                    try {
+                                        g->push_zombie(item);
+                                    } catch (...) {
+                                        g->live.gc_raw_vec()[write_idx++] = item;
+                                    }
+                                    outer_changed = true;
+                                } else {
+                                    g->live.gc_raw_vec()[write_idx++] = item;
+                                }
+                            }
+                            g->live.shrink_to(write_idx);
+                        }
+                        for (GuardianObj* g : guardians_) {
+                            if (!g->gc_mark || g->destroyed || g->greedy) continue;
+                            for (SCM z : g->zombies()) {
+                                if (!is_alive(z)) {
+                                    mark_scm(z, worklist);
+                                    outer_changed = true;
+                                }
+                            }
+                            for (SCM item : g->live.gc_raw_vec()) {
+                                if (!is_alive(item)) {
+                                    mark_scm(item, worklist);
+                                    outer_changed = true;
+                                }
+                            }
+                        }
+                        if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
+                    }
                 }
             }
         }
+        // GuardianSweepInvariant: every item remaining in live guardians' live/zombies lists
+        // MUST be marked before sweep(), so sweep() can never free an object still in g->live.
+        for (GuardianObj* g : guardians_) {
+            if (!g->gc_mark || g->destroyed) continue;
+            for (SCM item : g->live) {
+                if (!is_alive(item)) {
+                    if (gc_verify_) {
+                        std::fprintf(stderr, "FATAL GC: unmarked object left in GuardianObj::live before sweep!\n");
+                        std::abort();
+                    }
+                    mark_scm(item, worklist);
+                }
+            }
+            for (SCM item : g->zombies()) {
+                if (!is_alive(item)) {
+                    if (gc_verify_) {
+                        std::fprintf(stderr, "FATAL GC: unmarked object left in GuardianObj::zombies before sweep!\n");
+                        std::abort();
+                    }
+                    mark_scm(item, worklist);
+                }
+            }
+        }
+        if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
     }
 
     // Mark filename SCM strings for live entries in compact native src_pos_map
-    auto& spm = vm().src_pos_map;
+    auto& spm = owner_vm().src_pos_map;
     if (!spm.empty()) {
         for (const auto& kv : spm) {
             if (kv.first->gc_mark && kv.second.filename.is_heap()) {
-                Obj* fo = kv.second.filename.to_obj();
-                if (fo && !fo->gc_mark) {
-                    mark_obj_only(fo);
-                    worklist.push_back(fo);
-                }
+                mark_scm(kv.second.filename, worklist);
             }
         }
-        if (!worklist.empty()) drain_worklist(worklist);
+        if (!worklist.empty() || mark_overflow_) drain_worklist(worklist);
     }
 }
 
-void Heap::clear_weak_refs() {
+void Heap::recycle_dead_fluids() noexcept {
+    // Runs strictly AFTER the Major GC fixed-point loop has converged (including
+    // guardian/ephemeron resurrection and JIT cluster marking) so no resurrected
+    // FluidObj or DynamicStateObj can ever have its ID recycled or slots cleared!
+    // Must ALWAYS compact dyn_states_ even when fluids_ is empty so swept DynamicStateObj*
+    // pointers are never left dangling in dyn_states_!
+    if (fluids_.empty() && dyn_states_.empty()) return;
+    std::vector<size_t> dead_fluid_ids;
+    if (!fluids_.empty()) {
+        size_t live_f = 0;
+        for (size_t i = 0; i < fluids_.size(); ++i) {
+            FluidObj* f = fluids_[i];
+            if (f->gc_mark) {
+                fluids_[live_f++] = f;
+            } else {
+                try {
+                    dead_fluid_ids.push_back(f->id);
+                } catch (...) {
+                    // Best-effort under OOM: skip recycling this ID, still compact fluids_ & dyn_states_!
+                }
+            }
+        }
+        fluids_.resize(live_f);
+    }
+    size_t live_ds = 0;
+    for (size_t i = 0; i < dyn_states_.size(); ++i) {
+        DynamicStateObj* ds = dyn_states_[i];
+        if (!ds->gc_mark) continue;
+        dyn_states_[live_ds++] = ds;
+        if (!dead_fluid_ids.empty()) {
+            for (size_t fid : dead_fluid_ids) {
+                if (fid < ds->values.size()) ds->values.gc_raw_vec()[fid] = SCM_UNDEFINED;
+            }
+            while (!ds->values.empty() && ds->values.back().is_undefined()) {
+                ds->values.pop_back();
+            }
+        }
+    }
+    dyn_states_.resize(live_ds);
+    if (!dead_fluid_ids.empty()) {
+        try {
+            auto& ffree = owner_vm().free_fluid_ids;
+            ffree.insert(ffree.end(), dead_fluid_ids.begin(), dead_fluid_ids.end());
+        } catch (...) {
+            // Best-effort under OOM: never abort noexcept GC.
+        }
+    }
+}
+
+void Heap::clear_weak_refs() noexcept {
+    // Single-source zero-allocation weak-alist bucket pruner:
+    // 1. Breaks any spine cycle deterministically via Floyd's tortoise-and-hare before unlinking
+    //    so dead cyclic chains never double-decrement *count_io and never risk OOM early-exit UAF!
+    // 2. Returns whether any entry was removed (so weak HashTableObj bumps structural_epoch and
+    //    weak module obarrays invalidate module/symbol/JIT epochs).
+    auto prune_weak_alist_buckets = [&](std::vector<SCM>& buckets, WeakKind kind,
+                                        size_t* count_io, bool is_mod_obarray) -> bool {
+        bool any_pruned = false;
+        VM* vm_ptr = is_mod_obarray ? &owner_vm() : nullptr;
+        for (SCM& bucket : buckets) {
+            // Break any spine cycle first with O(1) space (zero allocation)
+            if (is_pair(bucket)) {
+                SCM slow = bucket;
+                SCM fast = bucket;
+                bool has_cycle = false;
+                while (is_pair(fast) && is_pair(cdr(fast))) {
+                    slow = cdr(slow);
+                    fast = cdr(cdr(fast));
+                    if (slow == fast) { has_cycle = true; break; }
+                }
+                if (has_cycle) {
+                    SCM entry_pt = bucket;
+                    while (entry_pt != slow) {
+                        entry_pt = cdr(entry_pt);
+                        slow = cdr(slow);
+                    }
+                    SCM tail = entry_pt;
+                    while (cdr(tail) != entry_pt) tail = cdr(tail);
+                    as_obj<PairObj>(tail)->cdr.set_raw_init(SCM_EOL);
+                }
+            }
+            SCM prev = SCM_EOL;
+            SCM p = bucket;
+            while (is_pair(p)) {
+                SCM entry = car(p);
+                bool keep = true;
+                if (is_pair(entry)) {
+                    bool ka = is_alive(car(entry));
+                    bool va = is_alive(cdr(entry));
+                    if (kind == WeakKind::KeyAlist && !ka) keep = false;
+                    else if (kind == WeakKind::ValueAlist && !va) keep = false;
+                    else if (kind == WeakKind::DoublyWeakAlist && (!ka || !va)) keep = false;
+                }
+                SCM nxt = cdr(p);
+                if (!keep) {
+                    any_pruned = true;
+                    if (vm_ptr && is_pair(entry) && is_symbol(car(entry)) && is_alive(car(entry))) {
+                        ++as_obj<SymbolObj>(car(entry))->def_epoch;
+                    }
+                    if (prev.is_null()) bucket = nxt;
+                    else as_obj<PairObj>(prev)->cdr.set_raw_init(nxt);
+                    if (count_io && *count_io > 0) --(*count_io);
+                } else {
+                    mark_obj_only(as_obj<PairObj>(p), live_bytes_, mark_epoch_);
+                    if (is_pair(entry)) mark_obj_only(as_obj<PairObj>(entry), live_bytes_, mark_epoch_);
+                    prev = p;
+                }
+                p = nxt;
+            }
+        }
+        return any_pruned;
+    };
+
+    bool any_weak_mod_pruned = false;
     for (Obj* cur : weak_containers_) {
         if (!cur->gc_mark) continue;
         if (cur->tag == ObjTag::WeakVector) {
             auto* wv = static_cast<WeakVectorObj*>(cur);
             if (wv->kind == WeakKind::Vector) {
-                for (SCM& e : wv->elts) {
+                for (SCM& e : wv->elts.gc_raw_vec()) {
                     if (!is_alive(e)) e = SCM_BOOL_F;
                 }
             } else {
-                for (SCM& bucket : wv->elts) {
-                    SCM prev = SCM_EOL;
-                    SCM p = bucket;
-                    while (is_pair(p)) {
-                        SCM entry = car(p);
-                        bool keep = true;
-                        if (is_pair(entry)) {
-                            bool ka = is_alive(car(entry));
-                            bool va = is_alive(cdr(entry));
-                            if (wv->kind == WeakKind::KeyAlist && !ka) keep = false;
-                            else if (wv->kind == WeakKind::ValueAlist && !va) keep = false;
-                            else if (wv->kind == WeakKind::DoublyWeakAlist && (!ka || !va)) keep = false;
-                        }
-                        SCM nxt = cdr(p);
-                        if (!keep) {
-                            if (prev.is_null()) bucket = nxt;
-                            else set_cdr(prev, nxt);
-                        } else {
-                            mark_obj_only(as_obj<PairObj>(p));
-                            if (is_pair(entry)) mark_obj_only(as_obj<PairObj>(entry));
-                            prev = p;
-                        }
-                        p = nxt;
-                    }
-                }
+                prune_weak_alist_buckets(wv->elts.gc_raw_vec(), wv->kind, nullptr, false);
             }
         } else if (cur->tag == ObjTag::Environment) {
             auto* en = static_cast<EnvironmentObj*>(cur);
             if (!en->weak_observers.empty()) {
-                std::vector<SCM> kept;
-                kept.reserve(en->weak_observers.size());
-                for (SCM o : en->weak_observers) {
-                    if (is_alive(o)) kept.push_back(o);
+                auto& raw = en->weak_observers.gc_raw_vec();
+                size_t w = 0;
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (is_alive(raw[i])) raw[w++] = raw[i];
                 }
-                en->weak_observers.swap(kept);
+                raw.resize(w);
             }
         } else if (cur->tag == ObjTag::HashTable) {
             auto* ht = static_cast<HashTableObj*>(cur);
             if (ht->weak == WeakKind::None) continue;
-            for (SCM& bucket : ht->buckets) {
-                SCM prev = SCM_EOL;
-                SCM p = bucket;
-                while (is_pair(p)) {
-                    SCM entry = car(p);
-                    bool keep = true;
-                    if (is_pair(entry)) {
-                        bool ka = is_alive(car(entry));
-                        bool va = is_alive(cdr(entry));
-                        if (ht->weak == WeakKind::KeyAlist && !ka) keep = false;
-                        else if (ht->weak == WeakKind::ValueAlist && !va) keep = false;
-                        else if (ht->weak == WeakKind::DoublyWeakAlist && (!ka || !va)) keep = false;
-                    }
-                    SCM nxt = cdr(p);
-                    if (!keep) {
-                        if (prev.is_null()) bucket = nxt;
-                        else set_cdr(prev, nxt);
-                        if (ht->count > 0) --ht->count;
-                    } else {
-                        mark_obj_only(as_obj<PairObj>(p));
-                        if (is_pair(entry)) mark_obj_only(as_obj<PairObj>(entry));
-                        prev = p;
-                    }
-                    p = nxt;
-                }
+            if (prune_weak_alist_buckets(ht->buckets.gc_raw_vec(), ht->weak, &ht->count, ht->is_module_obarray)) {
+                ++ht->structural_epoch;
+                if (ht->is_module_obarray) any_weak_mod_pruned = true;
+            }
+        }
+    }
+    if (any_weak_mod_pruned) {
+        owner_vm().invalidate_module_graph();
+    }
+    auto& links = owner_vm().env_cell_upval_links;
+    if (!links.empty()) {
+        for (auto it = links.begin(); it != links.end(); ) {
+            if (!is_alive(it->first) || !is_alive(it->second.first)) {
+                it = links.erase(it);
+            } else {
+                ++it;
             }
         }
     }
@@ -1257,10 +916,8 @@ void Heap::sweep_bump_arena() noexcept {
         blk->next = nullptr;
         if (blk->live_objs == 0) {
             // 100% dead block -> O(1) instant recycle!
-            blk->gen = BumpBlock::GEN_FREE;
-            blk->has_holes = 0;
-            blk->live_bytes = 0;
-            blk->cursor = blk->data_start();
+            blk->reset_for_alloc(BumpBlock::GEN_FREE);
+            GUILE_ASAN_POISON(blk->data_start(), BumpBlock::BLOCK_SIZE - sizeof(BumpBlock));
             blk->next = free_blocks_;
             free_blocks_ = blk;
             ++free_block_count_;
@@ -1272,7 +929,10 @@ void Heap::sweep_bump_arena() noexcept {
             size_t live_bytes = 0;
             size_t free_hole_bytes = 0;
 
+            const bool blk_has_jit = (blk->has_jit_fast != 0);
+            bool still_has_jit_fast = false;
             while (p < end) {
+                __builtin_prefetch(p + 256, 0, 1);
                 if (is_bump_skip(p)) {
                     size_t ssz = bump_skip_size(p);
                     if (ssz == 0) break;
@@ -1281,7 +941,7 @@ void Heap::sweep_bump_arena() noexcept {
                     continue;
                 }
                 auto* o = reinterpret_cast<Obj*>(p);
-                size_t osz = bump_obj_size(o);
+                size_t osz = (o->tag == ObjTag::Pair) ? sizeof(PairObj) : bump_obj_size(o);
                 if (o->gc_mark) {
                     if (dead_start) {
                         size_t dlen = static_cast<size_t>(p - dead_start);
@@ -1290,6 +950,14 @@ void Heap::sweep_bump_arena() noexcept {
                         dead_start = nullptr;
                     }
                     o->gc_mark = 0;
+                    if (blk_has_jit && o->tag == ObjTag::Closure && (o->flags & OBJ_FLAG_JIT_FAST)) {
+                        if (o->gc_next && jit_gc_is_zombie_code_addr(reinterpret_cast<uintptr_t>(o->gc_next))) {
+                            o->flags &= ~OBJ_FLAG_JIT_FAST;
+                            o->gc_next = nullptr;
+                        } else {
+                            still_has_jit_fast = true;
+                        }
+                    }
                     live_bytes += osz;
                     ++live_bump_objs_;
                     p += osz;
@@ -1299,6 +967,7 @@ void Heap::sweep_bump_arena() noexcept {
                     p += osz;
                 }
             }
+            blk->has_jit_fast = still_has_jit_fast ? 1 : 0;
             size_t tail_free = static_cast<size_t>(blk->data_end() - last_live_end);
             if (tail_free >= BumpBlock::MIN_HOLE_SIZE) {
                 write_bump_skip(last_live_end, tail_free);
@@ -1310,7 +979,7 @@ void Heap::sweep_bump_arena() noexcept {
             blk->gen = BumpBlock::GEN_OLD;
             blk->live_objs = 0;
             blk->live_bytes = static_cast<uint32_t>(live_bytes);
-            if (free_hole_bytes >= (BumpBlock::BLOCK_SIZE >> 2)) {
+            if (free_hole_bytes >= (BumpBlock::BLOCK_SIZE >> 1)) {
                 blk->has_holes = 1;
                 blk->next = recyclable_blocks_;
                 recyclable_blocks_ = blk;
@@ -1325,41 +994,44 @@ void Heap::sweep_bump_arena() noexcept {
         blk = nxt;
     }
 
-    // Release excess free blocks back to OS if > 64 blocks (8 MB) cached (O(N) removal!)
-    static constexpr size_t MAX_CACHED_FREE_BLOCKS = 64;
-    if (free_block_count_ > MAX_CACHED_FREE_BLOCKS) {
-        std::vector<uintptr_t> to_free;
-        to_free.reserve(free_block_count_ - MAX_CACHED_FREE_BLOCKS);
-        while (free_block_count_ > MAX_CACHED_FREE_BLOCKS && free_blocks_) {
+    // Release excess free blocks back to OS if > 384 blocks (48 MB) cached (zero-alloc fixed batch!)
+    static constexpr size_t MAX_CACHED_FREE_BLOCKS = 384;
+    while (free_block_count_ > MAX_CACHED_FREE_BLOCKS && free_blocks_) {
+        uintptr_t batch[64];
+        size_t bn = 0;
+        while (bn < 64 && free_block_count_ > MAX_CACHED_FREE_BLOCKS && free_blocks_) {
             BumpBlock* b = free_blocks_;
             free_blocks_ = b->next;
             --free_block_count_;
-            to_free.push_back(reinterpret_cast<uintptr_t>(b));
+            batch[bn++] = reinterpret_cast<uintptr_t>(b);
         }
-        std::sort(to_free.begin(), to_free.end());
+        std::sort(batch, batch + bn);
         size_t w = 0, fi = 0;
         for (size_t i = 0; i < bump_block_bases_.size(); ++i) {
             uintptr_t base = bump_block_bases_[i];
-            while (fi < to_free.size() && to_free[fi] < base) ++fi;
-            if (fi < to_free.size() && to_free[fi] == base) {
+            while (fi < bn && batch[fi] < base) ++fi;
+            if (fi < bn && batch[fi] == base) {
                 ++fi;
             } else {
                 bump_block_bases_[w++] = base;
             }
         }
         bump_block_bases_.resize(w);
-        for (uintptr_t base : to_free) {
-            std::free(reinterpret_cast<void*>(base));
+        for (size_t i = 0; i < bn; ++i) {
+            auto* fblk = reinterpret_cast<BumpBlock*>(batch[i]);
+            (void)fblk;
+            GUILE_ASAN_UNPOISON(fblk->data_start(), BumpBlock::BLOCK_SIZE - sizeof(BumpBlock));
+            std::free(reinterpret_cast<void*>(batch[i]));
         }
         min_bump_addr_ = bump_block_bases_.empty() ? UINTPTR_MAX : bump_block_bases_.front();
         max_bump_addr_ = bump_block_bases_.empty() ? 0 : (bump_block_bases_.back() + BumpBlock::BLOCK_SIZE);
     }
 }
 
-void Heap::sweep() {
+void Heap::sweep() noexcept {
     // Prune dead entries from native src_pos_map BEFORE sweep_bump_arena() clears gc_mark!
     {
-        auto& spm = vm().src_pos_map;
+        auto& spm = owner_vm().src_pos_map;
         if (!spm.empty()) {
             for (auto it = spm.begin(); it != spm.end(); ) {
                 if (!it->first->gc_mark) it = spm.erase(it);
@@ -1369,20 +1041,23 @@ void Heap::sweep() {
     }
 
     sweep_bump_arena();
-    vm().goops_cmethod_closures.clear();
+    owner_vm().goops_cmethod_closures.clear();
 
     size_t freed = 0;
-    freed += cont_pool_.sweep();
     freed += closure_pool_.sweep();
     freed += var_pool_.sweep();
     freed += frac_pool_.sweep();
     freed += bignum_pool_.sweep();
-    freed += box_pool_.sweep();
     freed += eval_closure_pool_.sweep();
     freed += dynwind_pool_.sweep();
     freed += continuation_pool_.sweep();
     freed += string_pool_.sweep();
+    // Compact surviving StringBufs whose backing capacity vastly exceeds their surviving slices' span
+    // (or aggressively in GUILE_GC_ZEAL=1 mode to expose unpinned string_view bugs immediately).
+    compact_strings(gc_zeal_);
     freed += symbol_pool_.sweep();
+    freed += struct_pool_.sweep();
+    freed += vector_pool_.sweep();
 
     // Prune dead weak containers, guardians & ports while gc_mark bits are still intact
     if (!weak_containers_.empty()) {
@@ -1392,6 +1067,7 @@ void Heap::sweep() {
         }
         weak_containers_.resize(w);
     }
+    freed += hashtable_pool_.sweep();
     if (!guardians_.empty()) {
         size_t w = 0;
         for (size_t i = 0; i < guardians_.size(); ++i) {
@@ -1407,19 +1083,58 @@ void Heap::sweep() {
         ports_.resize(w);
     }
 
+    // Two-phase deferred finalization: objects needing finalization (open ports, smobs with free_fn)
+    // are kept alive on head_ until finalized outside GC (in run_pending_finalizers), then reclaimed
+    // on the following GC cycle. This prevents blocking I/O, allocations, or UAF inside sweep().
     Obj** pp = &head_;
     while (*pp) {
         Obj* cur = *pp;
         if (cur->gc_mark) {
             cur->gc_mark = 0;
             pp = &cur->gc_next;
+        } else if (cur->tag == ObjTag::Smob) {
+            auto* sm = static_cast<SmobObj*>(cur);
+            auto* info = owner_vm().smob_info_opt(sm->smob_type);
+            if (info && info->free_fn && !sm->fin_queued && !sm->finalized) {
+                // Mark children_swept BEFORE attempting queue push so even on OOM a future
+                // conservative match on `sm` will never trace its already-swept children!
+                sm->children_swept = true;
+                try {
+                    pending_finalizers_.push_back(cur);
+                    sm->fin_queued = true;
+                } catch (...) {
+                    // OOM queueing finalizer: keep object on head_ for next GC cycle.
+                }
+                pp = &cur->gc_next;
+            } else {
+                *pp = cur->gc_next;
+                destroy_obj(cur);
+                ++freed;
+            }
+        } else if (cur->tag == ObjTag::Port) {
+            auto* p = static_cast<PortObj*>(cur);
+            bool needs_fin = !p->closed && !p->finalized &&
+                             (p->kind == PortKind::File && p->fd >= 0 &&
+                              ((p->owns_fd && p->revealed == 0) ||
+                               (p->is_output && !p->write_buf.empty())));
+            if (needs_fin) {
+                // Clear already-swept child refs so any nested Major GC never sees stale SCMs
+                p->filename_scm.set_raw_init(SCM_BOOL_F);
+                p->soft_vec.set_raw_init(SCM_BOOL_F);
+                try {
+                    pending_finalizers_.push_back(cur);
+                    p->finalized = true;
+                } catch (...) {
+                    // OOM queueing finalizer: keep object on head_ for next GC cycle.
+                }
+                pp = &cur->gc_next;
+            } else {
+                *pp = cur->gc_next;
+                destroy_obj(cur);
+                ++freed;
+            }
         } else {
             *pp = cur->gc_next;
-            if (cur->tag == ObjTag::Smob) {
-                auto* sm = static_cast<SmobObj*>(cur);
-                auto& info = vm().smob_info(sm->smob_type);
-                if (info.free_fn) info.free_fn(SCM::from_obj(sm));
-            }
             destroy_obj(cur);
             ++freed;
         }
@@ -1428,448 +1143,64 @@ void Heap::sweep() {
     else live_count_ = 0;
 }
 
-// ============================================================================
-// Unified Generational Minor GC (shared by Bytecode VM & ARM64 JIT!)
-// ============================================================================
-
-__attribute__((noinline))
-void Heap::collect_minor(const JitGcFrame* jit_frame) noexcept {
-    if (in_gc_ || !young_blocks_) return;
-    if (jit_frame) {
-        collect_minor_impl(jit_frame, nullptr, nullptr, nullptr);
+void Heap::run_pending_finalizers(bool run_smobs) noexcept {
+    if (pending_finalizers_.empty() || running_finalizers_ || in_gc_) return;
+    struct FinGuard {
+        bool& f;
+        explicit FinGuard(bool& flag) noexcept : f(flag) { f = true; }
+        ~FinGuard() noexcept { f = false; }
+    } fg{running_finalizers_};
+    if (!run_smobs) {
+        // Inside ARM64 JIT bump-refill (jit_frame != nullptr): pure POSIX PortObj finalizers
+        // are always safe synchronously, while SMOB free_fn callbacks are deferred to safe
+        // async / non-JIT GC boundaries so they can never invalidate the live JIT frame!
+        size_t write_idx = 0;
+        for (size_t i = 0; i < pending_finalizers_.size(); ++i) {
+            Obj* cur = pending_finalizers_[i];
+            if (!cur) continue;
+            if (cur->tag == ObjTag::Port) {
+                try {
+                    static_cast<PortObj*>(cur)->finalize_gc();
+                } catch (...) {}
+            } else {
+                pending_finalizers_[write_idx++] = cur;
+            }
+        }
+        pending_finalizers_.resize(write_idx);
         return;
     }
-    // Capture caller registers & stack boundary BEFORE touching any GC internals
-    // so collect_minor_impl's own locals/spills live strictly below scan_lo!
-    jmp_buf caller_regs;
-    setjmp(caller_regs);
-    volatile uintptr_t sp_marker = 0;
-    const uintptr_t* lo1 = reinterpret_cast<const uintptr_t*>(const_cast<uintptr_t*>(&sp_marker));
-    const uintptr_t* r_lo = reinterpret_cast<const uintptr_t*>(&caller_regs);
-    const uintptr_t* r_hi = reinterpret_cast<const uintptr_t*>(&caller_regs + 1);
-    const uintptr_t* scan_lo = lo1;
-    if (stack_base_) {
-        const uintptr_t* base = reinterpret_cast<const uintptr_t*>(stack_base_);
-        if (lo1 < base) scan_lo = (r_lo < lo1) ? r_lo : lo1;
-        else scan_lo = (r_hi > lo1 + 1) ? r_hi : (lo1 + 1);
-    }
-    collect_minor_impl(nullptr, scan_lo, r_lo, r_hi);
-}
-
-__attribute__((noinline))
-void Heap::collect_minor_impl(const JitGcFrame* jit_frame, const uintptr_t* scan_lo,
-                              const uintptr_t* regs_lo, const uintptr_t* regs_hi) noexcept {
-    if (in_gc_ || !young_blocks_) return;
-    in_gc_ = true;
-    auto t0 = std::chrono::steady_clock::now();
-
-    minor_worklist_.clear();
-    minor_marked_.clear();
-
-    auto mark_young_obj = [&](Obj* obj) noexcept {
-        if (!obj || obj->gc_mark) return;
-        if ((obj->flags & OBJ_FLAG_BUMP) == 0) return;
-        BumpBlock* blk = BumpBlock::from_ptr(obj);
-        if (blk->gen != BumpBlock::GEN_YOUNG) return;
-        obj->gc_mark = 1;
-        ++blk->live_objs;
-        minor_worklist_.push_back(obj);
-        minor_marked_.push_back(obj);
-    };
-    auto mark_young_scm = [&](SCM x) noexcept {
-        if (x.is_heap()) mark_young_obj(x.to_obj());
-    };
-
-    // 1. Exact JIT roots (if called from ARM64 JIT trampoline: validate exact young bump objects!)
-    if (jit_frame) {
-        auto try_mark_jit_word = [&](uint64_t w) noexcept {
-            if (w != 0 && (w & 7ULL) == 0 && w >= min_bump_addr_ && w < max_bump_addr_) {
-                BumpBlock* blk = find_bump_block(w);
-                if (blk && blk->gen == BumpBlock::GEN_YOUNG && blk_contains_exact_obj(blk, w)) {
-                    mark_young_obj(reinterpret_cast<Obj*>(w));
+    // Keep remaining unrun finalizable objects inside pending_finalizers_ so if a custom
+    // SMOB free_fn allocates or triggers Major GC, collect_major_impl still marks them!
+    std::reverse(pending_finalizers_.begin(), pending_finalizers_.end());
+    while (!pending_finalizers_.empty()) {
+        // Keep `cur` at pending_finalizers_.back() while running its finalizer so any
+        // nested Major GC triggered by a SMOB free_fn cannot sweep `cur` while in use!
+        Obj* cur = pending_finalizers_.back();
+        if (!cur) {
+            pending_finalizers_.pop_back();
+            continue;
+        }
+        try {
+            if (cur->tag == ObjTag::Port) {
+                static_cast<PortObj*>(cur)->finalize_gc();
+            } else if (cur->tag == ObjTag::Smob) {
+                auto* sm = static_cast<SmobObj*>(cur);
+                if (!sm->finalized) {
+                    sm->finalized = true;
+                    auto& info = owner_vm().smob_info(sm->smob_type);
+                    if (info.free_fn) info.free_fn(SCM::from_obj(sm));
                 }
             }
-        };
-        for (uint32_t i = 0; i < 23; ++i) {
-            if ((jit_frame->live_mask >> i) & 1u) {
-                try_mark_jit_word(jit_frame->saved_regs[i]);
+        } catch (...) {
+            // Finalizer errors must never abort GC or leak running_finalizers_
+        }
+        // Remove `cur` from pending_finalizers_ (it may no longer be at back() if nested GC pushed more).
+        for (size_t i = pending_finalizers_.size(); i > 0; --i) {
+            if (pending_finalizers_[i - 1] == cur) {
+                pending_finalizers_.erase(pending_finalizers_.begin() + static_cast<ptrdiff_t>(i - 1));
+                break;
             }
         }
-        uintptr_t fp = jit_frame->caller_fp;
-        uintptr_t ext_fp = jit_frame->ext_fp;
-        int guard = 0;
-        while (fp != 0 && fp != ext_fp && guard++ < 65536) {
-            uintptr_t prev_fp = *reinterpret_cast<uintptr_t*>(fp);
-            if (prev_fp <= fp || prev_fp > ext_fp) break;
-            for (uintptr_t p = fp + 16; p < prev_fp; p += 8) {
-                try_mark_jit_word(*reinterpret_cast<uint64_t*>(p));
-            }
-            fp = prev_fp;
-        }
-    } else {
-        // Called from Bytecode VM: conservatively scan caller C stack & registers ONLY for GEN_YOUNG bump objects
-        auto scan_young_range = [&](const uintptr_t* lo, const uintptr_t* hi) noexcept {
-            if (lo > hi) std::swap(lo, hi);
-            for (const uintptr_t* p = lo; p < hi; ++p) {
-                uintptr_t w = read_stack_word_nosan(p);
-                if (w >= min_bump_addr_ && w < max_bump_addr_ && (w & 7ULL) == 0) {
-                    BumpBlock* blk = find_bump_block(w);
-                    if (blk && blk->gen == BumpBlock::GEN_YOUNG && blk_contains_exact_obj(blk, w)) {
-                        mark_young_obj(reinterpret_cast<Obj*>(w));
-                    }
-                }
-            }
-        };
-        if (regs_lo && regs_hi) scan_young_range(regs_lo, regs_hi);
-        if (stack_base_ && scan_lo) {
-            const uintptr_t* hi = reinterpret_cast<const uintptr_t*>(stack_base_);
-            uintptr_t diff = (hi > scan_lo) ? (reinterpret_cast<uintptr_t>(hi) - reinterpret_cast<uintptr_t>(scan_lo))
-                                            : (reinterpret_cast<uintptr_t>(scan_lo) - reinterpret_cast<uintptr_t>(hi));
-            if (diff < (64ULL << 20)) {
-                scan_young_range(scan_lo, hi);
-            }
-        }
-    }
-
-    // 2. Bytecode VM stack & frames (zero-allocation direct scan)
-    struct MinorCtx { decltype(mark_young_scm)* fn; } mctx{&mark_young_scm};
-    bytecode_scan_roots([](SCM x, void* ud) noexcept {
-        (*static_cast<MinorCtx*>(ud)->fn)(x);
-    }, &mctx);
-
-    // 3. Explicit roots & RAII root spans
-    for (SCM* slot : explicit_roots_) {
-        if (slot) mark_young_scm(*slot);
-    }
-    for (GcRootSpan* sp = root_spans_; sp; sp = sp->prev) {
-        for (size_t i = 0; i < sp->count; ++i) {
-            mark_young_scm(sp->data[i]);
-        }
-    }
-
-    // 4. Remembered set (OLD objects mutated or allocated while young gen was active)
-    const bool can_age = remembered_set_.empty();
-    for (Obj* owner : remembered_set_) {
-        owner->flags &= ~OBJ_FLAG_REMEMBERED;
-        switch (owner->tag) {
-        case ObjTag::Pair: {
-            auto* p = static_cast<PairObj*>(owner);
-            mark_young_scm(p->car);
-            mark_young_scm(p->cdr);
-            break;
-        }
-        case ObjTag::Vector: {
-            auto* v = static_cast<VectorObj*>(owner);
-            for (SCM e : v->elts) mark_young_scm(e);
-            break;
-        }
-        case ObjTag::Variable: {
-            mark_young_scm(static_cast<VariableObj*>(owner)->value);
-            break;
-        }
-        case ObjTag::Box: {
-            mark_young_scm(static_cast<BoxObj*>(owner)->val);
-            break;
-        }
-        case ObjTag::Closure: {
-            auto* c = static_cast<ClosureObj*>(owner);
-            if (c->is_compact()) {
-                uint8_t nuv = c->compact_upval_cnt();
-                for (uint8_t i = 0; i < nuv; ++i) mark_young_scm(c->inline_upvals[i]);
-            } else {
-                mark_young_scm(c->formals);
-                mark_young_scm(c->body);
-                mark_young_scm(c->source_body);
-                mark_young_scm(c->env);
-                mark_young_scm(c->props);
-                mark_young_scm(c->upvals);
-                for (uint8_t i = 0; i < c->inline_upval_cnt; ++i) mark_young_scm(c->inline_upvals[i]);
-            }
-            break;
-        }
-        case ObjTag::Continuation: {
-            auto* k = static_cast<ContinuationObj*>(owner);
-            mark_young_scm(k->cont_frame);
-            mark_young_scm(k->dynwind_chain);
-            mark_young_scm(k->stack_id);
-            const SCM* sp = k->snap_stack_data();
-            size_t sn = k->snap_stack_size();
-            for (size_t i = 0; i < sn; ++i) mark_young_scm(sp[i]);
-            const VmFrameSnap* fp = k->snap_frames_data();
-            size_t fn = k->snap_frames_size();
-            for (size_t i = 0; i < fn; ++i) {
-                mark_young_scm(fp[i].closure);
-            }
-            break;
-        }
-        case ObjTag::DynWind: {
-            auto* dw = static_cast<DynWindObj*>(owner);
-            mark_young_scm(dw->a);
-            mark_young_scm(dw->b);
-            mark_young_scm(dw->c);
-            mark_young_scm(dw->d);
-            mark_young_scm(dw->parent);
-            break;
-        }
-        case ObjTag::Values: {
-            mark_young_scm(static_cast<ValuesObj*>(owner)->values);
-            break;
-        }
-        case ObjTag::ContFrame: {
-            auto* cf = static_cast<ContFrameObj*>(owner);
-            mark_young_scm(cf->next);
-            mark_young_scm(cf->expr);
-            mark_young_scm(cf->env);
-            mark_young_scm(cf->aux);
-            mark_young_scm(cf->aux2);
-            mark_young_scm(cf->aux3);
-            for (SCM val : cf->vals) mark_young_scm(val);
-            break;
-        }
-        case ObjTag::Struct: {
-            auto* st = static_cast<StructObj*>(owner);
-            mark_young_scm(st->vtable);
-            mark_young_scm(st->entity_proc);
-            mark_young_scm(st->entity_setter);
-            mark_young_scm(st->gf_cache_tag);
-            mark_young_scm(st->gf_cache_cls0);
-            mark_young_scm(st->gf_cache_cls1);
-            mark_young_scm(st->gf_cache_clo);
-            for (uint64_t sl : st->slots) {
-                SCM s(sl);
-                if (s.is_heap() && sl >= min_bump_addr_ && sl < max_bump_addr_) {
-                    BumpBlock* blk = find_bump_block(sl);
-                    if (blk && blk->gen == BumpBlock::GEN_YOUNG && blk_contains_exact_obj(blk, sl)) {
-                        mark_young_obj(reinterpret_cast<Obj*>(sl));
-                    }
-                }
-            }
-            break;
-        }
-        case ObjTag::HashTable: {
-            auto* ht = static_cast<HashTableObj*>(owner);
-            for (SCM b : ht->buckets) mark_young_scm(b);
-            break;
-        }
-        case ObjTag::WeakVector: {
-            auto* wv = static_cast<WeakVectorObj*>(owner);
-            for (SCM e : wv->elts) mark_young_scm(e);
-            break;
-        }
-        case ObjTag::Fluid:
-            mark_young_scm(static_cast<FluidObj*>(owner)->default_val);
-            break;
-        case ObjTag::DynamicState:
-            for (SCM v : static_cast<DynamicStateObj*>(owner)->values) mark_young_scm(v);
-            break;
-        case ObjTag::Bytecode: {
-            auto* bc = static_cast<BytecodeObj*>(owner);
-            mark_young_scm(bc->eval_closure);
-            mark_young_scm(bc->cached_env);
-            mark_young_scm(bc->source_formals);
-            mark_young_scm(bc->source_body);
-            for (SCM v : bc->consts) mark_young_scm(v);
-            for (SCM v : bc->globals) mark_young_scm(v);
-            for (SCM v : bc->global_syms) mark_young_scm(v);
-            for (SCM v : bc->upval_syms) mark_young_scm(v);
-            for (SCM v : bc->upval_known_bc) mark_young_scm(v);
-            break;
-        }
-        case ObjTag::Macro: {
-            auto* m = static_cast<MacroObj*>(owner);
-            mark_young_scm(m->transformer);
-            mark_young_scm(m->name);
-            break;
-        }
-        case ObjTag::Port: {
-            auto* p = static_cast<PortObj*>(owner);
-            mark_young_scm(p->soft_vec);
-            mark_young_scm(p->filename_scm);
-            break;
-        }
-        case ObjTag::Promise: {
-            auto* pr = static_cast<PromiseObj*>(owner);
-            mark_young_scm(pr->expr_or_val);
-            mark_young_scm(pr->env);
-            break;
-        }
-        case ObjTag::Hook:
-            mark_young_scm(static_cast<HookObj*>(owner)->procs);
-            break;
-        case ObjTag::Guardian: {
-            auto* g = static_cast<GuardianObj*>(owner);
-            for (SCM l : g->live) mark_young_scm(l);
-            for (SCM z : g->zombies) mark_young_scm(z);
-            break;
-        }
-        case ObjTag::Arbiter:
-            mark_young_scm(static_cast<ArbiterObj*>(owner)->name);
-            break;
-        case ObjTag::Array:
-            mark_young_scm(static_cast<ArrayObj*>(owner)->base_vec);
-            break;
-        case ObjTag::ProcWithSetter: {
-            auto* ps = static_cast<ProcWithSetterObj*>(owner);
-            mark_young_scm(ps->getter);
-            mark_young_scm(ps->setter);
-            break;
-        }
-        case ObjTag::EvalClosure:
-            mark_young_scm(static_cast<EvalClosureObj*>(owner)->module);
-            break;
-        case ObjTag::Stack: {
-            auto* st = static_cast<StackObj*>(owner);
-            mark_young_scm(st->id);
-            for (SCM f : st->frames) mark_young_scm(f);
-            break;
-        }
-        case ObjTag::Frame: {
-            auto* fr = static_cast<FrameObj*>(owner);
-            mark_young_scm(fr->proc);
-            mark_young_scm(fr->args);
-            mark_young_scm(fr->source);
-            mark_young_scm(fr->next);
-            mark_young_scm(fr->prev);
-            break;
-        }
-        case ObjTag::Environment: {
-            auto* en = static_cast<EnvironmentObj*>(owner);
-            mark_young_scm(en->table);
-            mark_young_scm(en->local);
-            mark_young_scm(en->imported);
-            mark_young_scm(en->child_obs_1);
-            mark_young_scm(en->child_obs_2);
-            for (SCM o : en->strong_observers) mark_young_scm(o);
-            for (SCM o : en->weak_observers) mark_young_scm(o);
-            break;
-        }
-        case ObjTag::Observer: {
-            auto* obs = static_cast<ObserverObj*>(owner);
-            mark_young_scm(obs->env);
-            mark_young_scm(obs->proc);
-            break;
-        }
-        case ObjTag::Mutex:
-            mark_young_scm(static_cast<MutexObj*>(owner)->owner);
-            break;
-        case ObjTag::Thread:
-            mark_young_scm(static_cast<ThreadObj*>(owner)->result);
-            break;
-        case ObjTag::Async:
-            mark_young_scm(static_cast<AsyncObj*>(owner)->thunk);
-            break;
-        case ObjTag::Subr: {
-            auto* su = static_cast<SubrObj*>(owner);
-            mark_young_scm(su->generic);
-            break;
-        }
-        case ObjTag::Keyword:
-            mark_young_scm(static_cast<KeywordObj*>(owner)->symbol);
-            break;
-        case ObjTag::Smob: {
-            auto* sm = static_cast<SmobObj*>(owner);
-            auto& info = vm().smob_info(sm->smob_type);
-            if (info.mark) {
-                std::function<void(SCM)> cb = [&](SCM s) { mark_young_scm(s); };
-                info.mark(SCM::from_obj(sm), cb);
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    remembered_set_.clear();
-
-    // 5. Drain young-only worklist (inline cdr-chaining for PairObj + upvals for CompactClosure)
-    while (!minor_worklist_.empty()) {
-        Obj* obj = minor_worklist_.back();
-        minor_worklist_.pop_back();
-        while (obj->tag == ObjTag::Pair) {
-            auto* p = static_cast<PairObj*>(obj);
-            mark_young_scm(p->car);
-            SCM d = p->cdr;
-            if (!d.is_heap()) goto next_minor_item;
-            Obj* dobj = d.to_obj();
-            if (!dobj || dobj->gc_mark || (dobj->flags & OBJ_FLAG_BUMP) == 0) goto next_minor_item;
-            BumpBlock* dblk = BumpBlock::from_ptr(dobj);
-            if (dblk->gen != BumpBlock::GEN_YOUNG) goto next_minor_item;
-            dobj->gc_mark = 1;
-            ++dblk->live_objs;
-            minor_marked_.push_back(dobj);
-            obj = dobj;
-        }
-        if (obj->tag == ObjTag::Closure && (obj->flags & OBJ_FLAG_COMPACT_CLOSURE)) {
-            auto* c = static_cast<ClosureObj*>(obj);
-            uint8_t nuv = c->compact_upval_cnt();
-            for (uint8_t i = 0; i < nuv; ++i) {
-                mark_young_scm(c->inline_upvals[i]);
-            }
-        }
-    next_minor_item:;
-    }
-
-    // 6. Clear gc_mark on ONLY the marked young survivors (O(live young set)!)
-    for (Obj* o : minor_marked_) {
-        o->gc_mark = 0;
-    }
-
-    // 7. Recycle 100%-empty young blocks in O(1).
-    //    All-or-nothing survivor aging: either ALL surviving young blocks stay GEN_YOUNG
-    //    (0 promoted -> no OLD->YOUNG edges possible), OR ALL surviving young blocks promote
-    //    together to GEN_OLD (0 left in GEN_YOUNG -> no OLD->YOUNG edges possible)!
-    constexpr size_t MAX_KEPT_SURVIVORS = 12;
-    constexpr uint8_t MAX_SURVIVOR_AGE = 32;
-    size_t surv_count = 0;
-    bool all_can_age = can_age;
-    for (BumpBlock* b = young_blocks_; b; b = b->next) {
-        if (b->live_objs > 0) {
-            ++surv_count;
-            if (b->age >= MAX_SURVIVOR_AGE) all_can_age = false;
-        }
-    }
-    const bool keep_all_survivors = all_can_age && surv_count <= MAX_KEPT_SURVIVORS;
-
-    BumpBlock* blk = young_blocks_;
-    young_blocks_ = nullptr;
-    young_block_count_ = 0;
-    while (blk) {
-        BumpBlock* nxt = blk->next;
-        if (blk->live_objs == 0) {
-            blk->gen = BumpBlock::GEN_FREE;
-            blk->has_holes = 0;
-            blk->age = 0;
-            blk->live_bytes = 0;
-            blk->cursor = blk->data_start();
-            blk->next = free_blocks_;
-            free_blocks_ = blk;
-            ++free_block_count_;
-        } else if (keep_all_survivors) {
-            ++blk->age;
-            blk->live_objs = 0;
-            blk->next = young_blocks_;
-            young_blocks_ = blk;
-            ++young_block_count_;
-        } else {
-            blk->gen = BumpBlock::GEN_OLD;
-            blk->age = 0;
-            blk->live_objs = 0;
-            blk->next = old_blocks_;
-            old_blocks_ = blk;
-            ++old_block_count_;
-        }
-        blk = nxt;
-    }
-
-    bump_bytes_since_gc_ = 0;
-    ++gc_times_;
-    ++minor_gc_times_;
-    auto t1 = std::chrono::steady_clock::now();
-    gc_time_sec_ += std::chrono::duration<double>(t1 - t0).count();
-    in_gc_ = false;
-
-    if (after_gc_callback) {
-        after_gc_callback();
     }
 }
 
@@ -1878,48 +1209,62 @@ void Heap::collect_minor_impl(const JitGcFrame* jit_frame, const uintptr_t* scan
 // ============================================================================
 
 __attribute__((noinline))
-void Heap::collect_major(const JitGcFrame* jit_frame) {
+void Heap::collect_major(const JitGcFrame* jit_frame) noexcept {
     if (in_gc_) return;
-    // Capture caller registers & stack boundary BEFORE touching any GC internals
+    // Capture caller registers & real hardware C stack pointer BEFORE touching any GC internals
     // (head_, non_slab_ptrs_, ns_lo/ns_hi, SlabPool bounds, worklist) so NONE of
     // collect_major_impl's locals or callee-saved registers can ever self-pin dead objects!
+    // Reading real SP/RSP covers all callee-saved registers spilled in collect_major's prologue
+    // while never returning an ASan detect_stack_use_after_return fake-stack address.
     jmp_buf caller_regs;
+    std::memset(&caller_regs, 0, sizeof(caller_regs));
     setjmp(caller_regs);
-    volatile uintptr_t sp_marker = 0;
-    const uintptr_t* lo1 = reinterpret_cast<const uintptr_t*>(const_cast<uintptr_t*>(&sp_marker));
     const uintptr_t* r_lo = reinterpret_cast<const uintptr_t*>(&caller_regs);
     const uintptr_t* r_hi = reinterpret_cast<const uintptr_t*>(&caller_regs + 1);
-    const uintptr_t* scan_lo = lo1;
-    if (stack_base_) {
-        const uintptr_t* base = reinterpret_cast<const uintptr_t*>(stack_base_);
-        if (lo1 < base) scan_lo = (r_lo < lo1) ? r_lo : lo1;
-        else scan_lo = (r_hi > lo1 + 1) ? r_hi : (lo1 + 1);
-    }
+    const uintptr_t* scan_lo = current_hw_sp();
     collect_major_impl(jit_frame, scan_lo, r_lo, r_hi);
 }
 
 __attribute__((noinline))
 void Heap::collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan_lo,
-                              const uintptr_t* regs_lo, const uintptr_t* regs_hi) {
+                              const uintptr_t* regs_lo, const uintptr_t* regs_hi) noexcept {
     if (in_gc_) return;
-    in_gc_ = true;
-    ++vm().mod_cache_epoch;
-    auto t0 = std::chrono::steady_clock::now();
+    if (no_gc_depth_ != 0) {
+        std::fprintf(stderr, "FATAL [DisallowGC]: major GC triggered inside DisallowGC scope (depth=%u)\n",
+                     no_gc_depth_);
+        std::abort();
+    }
+    {
+        InGcGuard gc_guard{in_gc_};
+        ++owner_vm().mod_cache_epoch;
+        ++mark_epoch_;
+        live_bytes_ = 0;
+        jit_gc_begin_major();
+        uintptr_t jp_lo = 0, jp_hi = 0;
+        jit_code_pool_bounds(jp_lo, jp_hi);
+        auto t0 = std::chrono::steady_clock::now();
 
     // Flush active bump block so every allocated object has exact block cursor / skip sentinels
     flush_cur_block(false);
 
     std::vector<Obj*> worklist;
-    worklist.reserve(2048);
+    mark_overflow_ = false;
+    try { worklist.reserve(2048); } catch (...) {}
 
-    // Build sorted address table for non-slab objects once per GC.
+    // Build sorted address table for non-slab objects once per GC (with OOM linear-scan fallback).
     // Defense-in-depth: store odd-offset bounds (ns_lo_m1, ns_hi_p1) so even if a bound
     // were ever inspected conservatively, (w & 7) != 0 prevents false pointer matches.
     non_slab_ptrs_.clear();
-    for (Obj* cur = head_; cur; cur = cur->gc_next) {
-        non_slab_ptrs_.push_back(reinterpret_cast<uintptr_t>(cur));
+    bool non_slab_linear = false;
+    try {
+        for (Obj* cur = head_; cur; cur = cur->gc_next) {
+            non_slab_ptrs_.push_back(reinterpret_cast<uintptr_t>(cur));
+        }
+        std::sort(non_slab_ptrs_.begin(), non_slab_ptrs_.end());
+    } catch (...) {
+        non_slab_ptrs_.clear();
+        non_slab_linear = true;
     }
-    std::sort(non_slab_ptrs_.begin(), non_slab_ptrs_.end());
     const bool has_non_slab = !non_slab_ptrs_.empty();
     uintptr_t ns_lo_m1 = has_non_slab ? (non_slab_ptrs_.front() - 1) : UINTPTR_MAX;
     uintptr_t ns_hi_p1 = has_non_slab ? (non_slab_ptrs_.back() + 1) : 0;
@@ -1930,24 +1275,32 @@ void Heap::collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan
                 return blk->gen != BumpBlock::GEN_FREE && blk_contains_exact_obj(blk, w);
             }
         }
-        if (cont_pool_.contains_live(w)) return true;
         if (closure_pool_.contains_live(w)) return true;
         if (var_pool_.contains_live(w)) return true;
         if (frac_pool_.contains_live(w)) return true;
         if (bignum_pool_.contains_live(w)) return true;
-        if (box_pool_.contains_live(w)) return true;
         if (eval_closure_pool_.contains_live(w)) return true;
         if (dynwind_pool_.contains_live(w)) return true;
         if (continuation_pool_.contains_live(w)) return true;
         if (string_pool_.contains_live(w)) return true;
         if (symbol_pool_.contains_live(w)) return true;
+        if (struct_pool_.contains_live(w)) return true;
+        if (vector_pool_.contains_live(w)) return true;
+        if (hashtable_pool_.contains_live(w)) return true;
+        if (non_slab_linear) {
+            for (Obj* cur = head_; cur; cur = cur->gc_next) {
+                if (reinterpret_cast<uintptr_t>(cur) == w) return true;
+            }
+            return false;
+        }
         if (has_non_slab && w > ns_lo_m1 && w < ns_hi_p1) {
             return std::binary_search(non_slab_ptrs_.begin(), non_slab_ptrs_.end(), w);
         }
         return false;
     };
 
-    // 0. If invoked from ARM64 JIT, mark exact JIT live registers & frames first
+    blk_obj_bitmap_idx_.clear();
+    // 0. If invoked from ARM64 JIT, mark exact JIT live registers & return addresses first
     if (jit_frame) {
         for (uint32_t i = 0; i < 23; ++i) {
             if ((jit_frame->live_mask >> i) & 1u) {
@@ -1957,13 +1310,37 @@ void Heap::collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan
                 }
             }
         }
+        if (jp_lo < jp_hi) {
+            uintptr_t fp = jit_frame->caller_fp;
+            uintptr_t ext_fp = jit_frame->ext_fp;
+            int guard = 0;
+            while (fp != 0 && fp != ext_fp && guard++ < 65536) {
+                uintptr_t prev_fp = read_stack_word_nosan(reinterpret_cast<const uintptr_t*>(fp));
+                uintptr_t lr = read_stack_word_nosan(reinterpret_cast<const uintptr_t*>(fp + 8));
+                if (lr >= jp_lo && lr < jp_hi) jit_gc_mark_code_addr(lr);
+                if (prev_fp <= fp || prev_fp > ext_fp) break;
+                fp = prev_fp;
+            }
+        }
     }
 
     // 1. Conservatively scan caller registers & stack [scan_lo, stack_base_]
-    auto scan_range = [&](const uintptr_t* lo, const uintptr_t* hi) {
+    auto is_skipped_stack_addr = [&](uintptr_t addr) noexcept -> bool {
+        for (GcSkipStackRange* r = skip_stack_ranges_; r; r = r->next) {
+            if (addr >= r->lo && addr < r->hi) return true;
+        }
+        return false;
+    };
+    auto scan_range = [&](const uintptr_t* lo, const uintptr_t* hi, bool check_skip = false) {
         if (lo > hi) std::swap(lo, hi);
         for (const uintptr_t* p = lo; p < hi; ++p) {
+            if (check_skip && skip_stack_ranges_ && is_skipped_stack_addr(reinterpret_cast<uintptr_t>(p))) {
+                continue;
+            }
             uintptr_t w = read_stack_word_nosan(p);
+            if (jp_lo < jp_hi && w >= jp_lo && w < jp_hi) {
+                jit_gc_mark_code_addr(w);
+            }
             if (w != 0 && (w & 7ULL) == 0 && is_valid_heap_ptr(w)) {
                 mark_scm(SCM(w), worklist);
             }
@@ -1972,7 +1349,7 @@ void Heap::collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan
 
     // Scan caller register buffer captured before GC internals touched any heap pointers
     if (regs_lo && regs_hi) {
-        scan_range(regs_lo, regs_hi);
+        scan_range(regs_lo, regs_hi, false);
     }
 
     // Scan caller stack (covers C++ frames, Bytecode frames, and any suspended JIT frames + spilled regs!)
@@ -1981,36 +1358,52 @@ void Heap::collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan
         uintptr_t diff = (hi > scan_lo) ? (reinterpret_cast<uintptr_t>(hi) - reinterpret_cast<uintptr_t>(scan_lo))
                                         : (reinterpret_cast<uintptr_t>(scan_lo) - reinterpret_cast<uintptr_t>(hi));
         if (diff < (64ULL << 20)) {
-            scan_range(scan_lo, hi);
+            scan_range(scan_lo, hi, true);
         }
     }
 
-    // 2. Explicit roots, permanent roots, and RAII root spans
-    for (SCM* slot : explicit_roots_) {
-        if (slot) mark_scm(*slot, worklist);
-    }
+    // 2. Permanent roots, handle stack, and RAII root spans
     for (SCM v : permanent_roots_) {
         mark_scm(v, worklist);
     }
-    for (GcRootSpan* sp = root_spans_; sp; sp = sp->prev) {
+    for (SCM hv : handle_stack_) {
+        mark_scm(hv, worklist);
+    }
+    // Keep queued-but-unrun finalizable shells alive until run_pending_finalizers() completes.
+    // Do NOT push onto worklist: their children may already have been swept in the earlier GC.
+    for (Obj* fin : pending_finalizers_) {
+        if (fin && !fin->gc_mark) {
+            mark_obj_only(fin, live_bytes_, mark_epoch_);
+        }
+    }
+    for (GcRootSpan* sp = root_spans_; sp; sp = sp->next) {
         for (size_t i = 0; i < sp->count; ++i) {
             mark_scm(sp->data[i], worklist);
         }
     }
 
-    // 3. VM internal roots
+    // 3, 4 & 5. Joint fixed-point over VM internal roots, transitive closure,
+    // JIT cluster deopt/member BytecodeObj roots, ephemerons, and guardians so
+    // any closure/bytecode resurrected by a guardian or weak-key ephemeron also
+    // marks its entire JitCluster's sibling members and DeoptPoint bytecodes!
     if (vm_marker) {
         std::function<void(SCM)> cb = [&](SCM s) { mark_scm(s, worklist); };
         vm_marker(cb);
+        do {
+            do {
+                drain_worklist(worklist);
+                jit_gc_mark_cluster_roots(cb);
+            } while (!worklist.empty() || mark_overflow_);
+            process_guardians(worklist);
+            jit_gc_mark_cluster_roots(cb);
+        } while (!worklist.empty() || mark_overflow_);
+    } else {
+        drain_worklist(worklist);
+        process_guardians(worklist);
     }
 
-    // 4. Mark transitive closure
-    drain_worklist(worklist);
-
-    // 5. Ephemerons & guardians
-    process_guardians(worklist);
-
-    // 6. Clear weak references
+    // 6. Recycle dead fluids & clear weak references (strictly post-fixed-point!)
+    recycle_dead_fluids();
     clear_weak_refs();
 
     // Clear remembered set BEFORE sweep() frees dead remembered objects!
@@ -2019,30 +1412,96 @@ void Heap::collect_major_impl(const JitGcFrame* jit_frame, const uintptr_t* scan
         o->flags &= ~OBJ_FLAG_REMEMBERED;
     }
     remembered_set_.clear();
+    remembered_set_overflow_ = false;
+    owner_vm().src_pos_has_young = false;
 
-    // 7. Sweep unmarked objects (unified BumpArena + SlabPools + head_)
+    blk_obj_bitmap_idx_.clear();
+    // 7. Sweep unmarked objects (unified BumpArena + SlabPools + head_) and reclaim dead JIT zombie clusters
     sweep();
+    jit_gc_sweep_zombies();
+    if (gc_verify_) {
+        // Post-major-GC heap integrity verification (GUILE_GC_VERIFY=1):
+        // Check bump blocks walk cleanly to cursor, gc_mark == 0, live_objs == 0, and has_jit_fast accuracy.
+        auto verify_bump_list = [&](BumpBlock* blist, uint8_t expected_gen) noexcept {
+            for (BumpBlock* b = blist; b; b = b->next) {
+                if (b->gen != expected_gen || b->live_objs != 0) {
+                    std::fprintf(stderr, "FATAL [GUILE_GC_VERIFY]: corrupt bump block gen=%u live_objs=%u\n",
+                                 static_cast<unsigned>(b->gen), b->live_objs);
+                    std::abort();
+                }
+                uint8_t* p = b->data_start();
+                uint8_t* end = b->cursor;
+                while (p < end) {
+                    if (is_bump_skip(p)) {
+                        size_t ssz = bump_skip_size(p);
+                        if (ssz == 0 || p + ssz > end) {
+                            std::fprintf(stderr, "FATAL [GUILE_GC_VERIFY]: corrupt skip header ssz=%zu\n", ssz);
+                            std::abort();
+                        }
+                        p += ssz;
+                    } else {
+                        auto* o = reinterpret_cast<Obj*>(p);
+                        if (o->gc_mark != 0) {
+                            std::fprintf(stderr, "FATAL [GUILE_GC_VERIFY]: stale gc_mark post-major on bump obj %p\n",
+                                         static_cast<void*>(o));
+                            std::abort();
+                        }
+                        if (o->tag == ObjTag::Closure && (o->flags & OBJ_FLAG_JIT_FAST) && !b->has_jit_fast) {
+                            std::fprintf(stderr, "FATAL [GUILE_GC_VERIFY]: JIT_FAST closure in block with has_jit_fast=0\n");
+                            std::abort();
+                        }
+                        size_t osz = bump_obj_size(o);
+                        if (osz == 0 || p + osz > end) {
+                            std::fprintf(stderr, "FATAL [GUILE_GC_VERIFY]: corrupt bump obj size=%zu\n", osz);
+                            std::abort();
+                        }
+                        p += osz;
+                    }
+                }
+            }
+        };
+        verify_bump_list(old_blocks_, BumpBlock::GEN_OLD);
+        verify_bump_list(recyclable_blocks_, BumpBlock::GEN_OLD);
+        if (young_blocks_ != nullptr || young_block_count_ != 0) {
+            std::fprintf(stderr, "FATAL [GUILE_GC_VERIFY]: young blocks survived Major GC!\n");
+            std::abort();
+        }
+    }
 
     // 8. Adjust thresholds dynamically
     alloc_since_gc_ = 0;
-    external_bytes_since_gc_ = 0;
+    bytes_since_gc_ = 0;
     bump_bytes_since_gc_ = 0;
+    gc_requested_ = false;
     size_t total_live = live_count_ + live_bump_objs_;
-    gc_threshold_ = std::max<size_t>(min_gc_threshold_, total_live * 2);
-    major_block_threshold_ = std::max<size_t>(64, (old_block_count_ + recyclable_block_count_) * 2);
+    gc_threshold_ = std::max<size_t>(min_gc_threshold_, total_live * 4);
+    major_block_threshold_ = std::max<size_t>(1024, (old_block_count_ + recyclable_block_count_) * 4);
     ++gc_times_;
 
     auto t1 = std::chrono::steady_clock::now();
     gc_time_sec_ += std::chrono::duration<double>(t1 - t0).count();
-    in_gc_ = false;
+    } // InGcGuard releases in_gc_
+
+    // Run deferred port/smob finalizers safely outside GC; defer SMOB free_fn callbacks when
+    // triggered from inside an active ARM64 JIT frame (drained by after_gc_async / next non-JIT GC).
+    run_pending_finalizers(jit_frame == nullptr);
 
     if (after_gc_callback) {
-        after_gc_callback();
+        try {
+            after_gc_callback();
+        } catch (...) {
+            // Never let after_gc_callback propagate out of noexcept GC.
+        }
     }
 }
 
-void Heap::collect() {
+void Heap::collect() noexcept {
     collect_major(nullptr);
+}
+
+void Heap::collect_major_from_scan_lo(const uintptr_t* scan_lo) noexcept {
+    if (in_gc_) return;
+    collect_major_impl(nullptr, scan_lo, nullptr, nullptr);
 }
 
 } // namespace guile

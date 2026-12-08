@@ -1,0 +1,2 @@
+((gns-safety #t #f 10 (err goops-error) #t #f 10 (err goops-error))
+ (gf-hooks (unbound x) (missing no-such-slot)))

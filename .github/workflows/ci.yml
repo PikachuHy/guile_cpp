@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build Release (0 warnings)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Gate 0 Static Invariants
+        run: python3 -c "import sys; sys.path.insert(0, 'tools'); import verify_all as va; sys.exit(0 if va.step_static_invariants() else 1)"
+
+      - name: CTest (C++ Unit Tests + Embed Example)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Scheme Regressions (VM / JIT / JIT-0) & LSP E2E
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'tools'); import verify_all as va; ok = va.step_scheme_regressions() and va.step_lsp_tests(); sys.exit(0 if ok else 1)"
+
+      - name: Official Guile 1.8.8 Test Suite
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'tools'); import verify_all as va; sys.exit(0 if va.step_official_suite(10) else 1)"
+
+      - name: Relocated Install Smoke Test
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/guile_cpp_dist"
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/guile_cpp_dist/bin/guile" --version)
+          (cd "$RUNNER_TEMP" && test "$("$RUNNER_TEMP/guile_cpp_dist/bin/guile" -q -c '(display (+ 1/3 1/6))')" = "1/2")
+          STAGE_REAL=$(cd "$RUNNER_TEMP/guile_cpp_dist" && pwd -P)
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/guile_cpp_dist/bin/guile" -q -c "(exit (if (string-prefix? \"$STAGE_REAL\" (%library-dir)) 0 1))")
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/guile_cpp_dist/bin/guile-lsp" --help >/dev/null)
+
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { name: gcc, cc: gcc, cxx: g++ }
+          - { name: clang, cc: clang, cxx: clang++ }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (if needed)
+        if: matrix.compiler.name == 'clang'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Configure & Build Release
+        env:
+          CC: ${{ matrix.compiler.cc }}
+          CXX: ${{ matrix.compiler.cxx }}
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+
+      - name: CTest (C++ Unit Tests + Embed Example)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Scheme Regressions (Bytecode VM) & LSP E2E
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'tools'); import verify_all as va; ok = va.step_scheme_regressions(vm_only=True) and va.step_lsp_tests(); sys.exit(0 if ok else 1)"
+
+      - name: Official Guile 1.8.8 Test Suite (--no-jit)
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'tools'); import verify_all as va; sys.exit(0 if va.step_official_suite(10, vm_only=True) else 1)"
+
+      - name: Relocated Install Smoke Test
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/guile_cpp_dist"
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/guile_cpp_dist/bin/guile" --version)
+          (cd "$RUNNER_TEMP" && test "$("$RUNNER_TEMP/guile_cpp_dist/bin/guile" -q -c '(display (+ 1/3 1/6))')" = "1/2")
+          STAGE_REAL=$(cd "$RUNNER_TEMP/guile_cpp_dist" && pwd -P)
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/guile_cpp_dist/bin/guile" -q -c "(exit (if (string-prefix? \"$STAGE_REAL\" (%library-dir)) 0 1))")
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/guile_cpp_dist/bin/guile-lsp" --help >/dev/null)
+
+  vscode-extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Typecheck, Build & Package VS Code Extension
+        run: |
+          cd editors/vscode
+          npm install --no-audit --no-fund
+          npm run compile
+          npx tsc --noEmit
+          python3 package_vsix.py

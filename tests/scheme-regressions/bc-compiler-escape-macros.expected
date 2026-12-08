@@ -1,0 +1,1 @@
+(((42 hello) (42 42) ((quote done) 1) 2 (3 3) (unbound-variable unbound-variable) 99 ((quasiquote (a (unquote-splicing 1 2) b)) (quasiquote #((unquote-splicing 1 2)))) (syntax-error syntax-error) (10 999) #t (ok 1) (no yes) 1))

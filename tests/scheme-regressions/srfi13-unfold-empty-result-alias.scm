@@ -1,0 +1,8 @@
+(use-modules (srfi srfi-13))
+(define (observe unfold)
+  (let* ((base (string-copy "A"))
+         (result (unfold zero? integer->char 1- 0 base)))
+    (string-set! result 0 #\B)
+    (list (eq? result base) base)))
+(write (map observe (list string-unfold string-unfold-right)))
+(newline)

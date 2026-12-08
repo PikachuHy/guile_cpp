@@ -1,0 +1,17 @@
+;; Reading one character leaves the rest in the file port's input buffer.
+(let* ((name (string-copy "/tmp/guile-truncate-XXXXXX"))
+       (port (mkstemp! name)))
+  (delete-file name)
+  (dynamic-wind
+    (lambda () #t)
+    (lambda ()
+      (display "abcdef" port)
+      (force-output port)
+      (seek port 0 SEEK_SET)
+      (write (read-char port)) (newline)
+      (write (ftell port)) (newline)
+      (truncate-file port 4)
+      (write (ftell port)) (newline)
+      (let ((c (read-char port)))
+        (write (if (eof-object? c) 'eof c)) (newline)))
+    (lambda () (close-port port))))

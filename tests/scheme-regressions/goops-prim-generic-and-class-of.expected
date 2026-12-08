@@ -1,0 +1,2 @@
+((prim-generic-idempotent 7 30)
+ (plain-struct-class #t <plain-r67> (plain one) (plain two)))

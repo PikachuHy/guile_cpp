@@ -1,0 +1,3 @@
+((compact-uses #f #f #f)
+ (diamond-cycle 1 #f)
+ (eval-closure-def #t ok-r71))

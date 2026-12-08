@@ -1,0 +1,4 @@
+((select-neg-fd (err system-error "select") (err system-error "select") (err system-error "select"))
+ (select-false-secs-usecs (err wrong-type-arg "select") (err wrong-type-arg "select"))
+ (select-ready #t #t)
+ (sigaction-gc #t))
